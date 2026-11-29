@@ -54,10 +54,38 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
     None
 }
 
+/// Memory from [`reserve`], let go when dropped unless its caller keeps it
+/// ([`Reservation::into_address`]) once what goes with it is set up: a
+/// failed setup of memory by address no longer leaves the arena behind
+/// (after fxceless #1525).
+pub(crate) struct Reservation(usize);
+
+impl Reservation {
+    pub(crate) fn address(&self) -> usize {
+        self.0
+    }
+
+    /// Kept for the life of the process.
+    pub(crate) fn into_address(self) -> usize {
+        let address = self.0;
+        std::mem::forget(self);
+        address
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: `reserve`'s allocation, not handed on.
+        let released = unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        debug_assert_ne!(released, 0);
+    }
+}
+
 /// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
 /// address reaches, `MEMORY_PAGES`), write-watched as the title's own
 /// pools are (copies then take only written pages).
-pub(crate) fn reserve(len: usize) -> Option<usize> {
+pub(crate) fn reserve(len: usize) -> Option<Reservation> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
         PAGE_READWRITE, VirtualAlloc2,
@@ -84,7 +112,7 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             1,
         )
     } as usize;
-    (at != 0).then_some(at)
+    (at != 0).then(|| Reservation(at))
 }
 
 impl Upload {
@@ -99,7 +127,7 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
+                let at = reserve(blocks * BLOCK)?.into_address();
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });
@@ -146,6 +174,18 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reservation_not_kept_is_let_go() {
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let reservation = reserve(BLOCK).unwrap();
+        let address = reservation.address();
+        drop(reservation);
+        // SAFETY: VirtualQuery only looks at the address.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) }, 0);
+        assert_eq!(info.State, MEM_FREE);
+    }
 
     #[test]
     fn blocks_lie_below_40_bits_and_are_used_again_zeroed() {

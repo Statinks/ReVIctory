@@ -11341,7 +11341,7 @@ impl Meter {
                          written since, unlike, or not known), {flipped} slots made from their new view after its upload had run \
                          ({missed} written again first); {} uploads left \
                          out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
-                         {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
+                         {} looks for textures to let go, {:.2} ms each, the longest {:.1}; {} host copies let go as their title memory                          was no longer committed ({} MB, VICTORY_DEAD_SWEEP)",
                         bytes >> 20,
                         whole >> 20,
                         u8::from(crate::texture::keep_levels()),
@@ -11351,7 +11351,9 @@ impl Meter {
                         crate::resource::SWEPT_US[1].load(Ordering::Relaxed) as f64
                             / 1e3
                             / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64,
-                        crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
+                        crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3,
+                        crate::resource::DEAD_GONE[0].load(Ordering::Relaxed),
+                        crate::resource::DEAD_GONE[1].load(Ordering::Relaxed) >> 20
                     );
                 }
                 {

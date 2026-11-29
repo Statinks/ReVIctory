@@ -2527,6 +2527,18 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 /// The kernel's page.
 const KERNEL_PAGE: usize = 4096;
 
+/// The most [`Shadow::take_landed`] reads and compares at a time, through a
+/// thread's buffer of that size (`VICTORY_COMPARE_PIECES`, on: 1 MiB; `0`:
+/// the whole run at once, as before, through a buffer as large as the
+/// largest run the thread ever compared). After memstack patch 0024
+/// ("Compare in pieces", skornuta): with 12 refreshing threads each kept a
+/// buffer of up to 16 MiB.
+fn compare_piece() -> Option<usize> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var_os("VICTORY_COMPARE_PIECES").is_none_or(|v| v != "0"))
+        .then_some(1 << 20)
+}
+
 /// Whether a refresh looks if what counts as written is only what a landing
 /// put there, and then sends nothing of it up (`VICTORY_LAND_ECHO=0`: it copies
 /// and sends it, as before).
@@ -5153,13 +5165,22 @@ impl Shadow {
                     self.copy(from, to);
                     continue;
                 }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                // Read and compared a piece at a time ([`compare_piece`]):
+                // the thread's buffer is no larger than a piece. The pieces
+                // end on 4 KiB edges, so each page is compared as before.
+                let piece = compare_piece().unwrap_or(to - from);
                 let mut at = from;
+                let mut read = (from, from);
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
+                    if next > read.1 {
+                        let end = (at + piece).next_multiple_of(KERNEL_PAGE).min(to).max(next);
+                        title.resize(end - at, 0);
+                        // (Pages that are not there read as zeros.)
+                        crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, end - at, false);
+                        read = (at, end);
+                    }
+                    let title = &title[at - read.0..next - read.0];
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
@@ -5174,6 +5195,11 @@ impl Shadow {
                     }
                     at = next;
                 }
+            }
+            if let Some(piece) = compare_piece()
+                && title.capacity() > piece
+            {
+                *title = Vec::new();
             }
         });
         to - from

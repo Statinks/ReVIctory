@@ -39,6 +39,14 @@ pub(super) fn on() -> bool {
     super::soft::level() == 0
 }
 
+/// Whether this path's title maps leave the pages a range shows already as
+/// they are (`VICTORY_MAP_SAME_1155=1`; off by default).
+pub(super) fn same_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_MAP_SAME_1155").is_some_and(|v| v == "1"));
+    *ON
+}
+
 /// `XMemMapPhysicalPages` as at 11:55: maps `n` pages at `address`, in place
 /// of what is mapped there; null `pages` unmaps. Returns `address`, or null
 /// if a page or the host fails.
@@ -67,14 +75,29 @@ pub(super) fn map_physical_pages(address: *mut c_void, n: usize, pages: *const u
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
-    let Some(pages) = pages else {
-        return address;
-    };
-    let slices: Vec<Option<Slice>> = {
+    let slices: Option<Vec<Option<Slice>>> = pages.as_ref().map(|pages| {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    });
+    // With `VICTORY_MAP_SAME_1155=1`: the pages already shown at these
+    // addresses, in one view or inside larger ones, are left as they are
+    // (after Marvisak #3845). Off by default: the 11:55 path unmaps and maps
+    // again always.
+    if same_on()
+        && n > 0
+        && let Some(slices) = &slices
+        && slices
+            .iter()
+            .enumerate()
+            .all(|(k, s)| s.as_ref().is_some_and(|s| super::view_shows(&physical, base + k * PAGE, s)))
+    {
+        super::SAME_MAPS.fetch_add(1, Ordering::Relaxed);
+        return address;
+    }
+    let _changing = victory_gpu::title_memory_remapping();
+    unmap(&mut physical, base, n * PAGE);
+    let (Some(pages), Some(slices)) = (pages, slices) else {
+        return address;
     };
     let mut i = 0;
     while i < n {
