@@ -1380,17 +1380,17 @@ pub extern "system" fn XMemMapPhysicalPages(
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     });
-    // The same pages at the same address as one view shows them now:
-    // nothing to unmap and map again (`VICTORY_MAP_SAME`, on; `0`: both, as
-    // before). Each is a call waiting for the process's address-space lock.
+    // The same pages at the same addresses as the views show them now, in
+    // one view or inside larger ones: nothing to unmap and map again
+    // (`VICTORY_MAP_SAME`, on; `0`: both, as before). Each is a call waiting
+    // for the process's address-space lock, and unmapping a page of a larger
+    // view splits it and tells the GPU side the range shows new memory
+    // (after Marvisak #3845).
     if let Some(slices) = &slices
         && n > 0
         && map_same()
-        && physical.views.get(&base).is_some_and(|(len, shown)| {
-            *len == n * PAGE
-                && slices.iter().enumerate().all(|(k, s)| {
-                    s.as_ref().is_some_and(|s| Arc::ptr_eq(&s.section, &shown.section) && s.index == shown.index + k)
-                })
+        && slices.iter().enumerate().all(|(k, s)| {
+            s.as_ref().is_some_and(|s| view_shows(&physical, base + k * PAGE, s) && soft::slice_at(base + k * PAGE).is_none())
         })
     {
         SAME_MAPS.fetch_add(1, Ordering::Relaxed);
@@ -1433,6 +1433,14 @@ pub extern "system" fn XMemMapPhysicalPages(
 fn map_same() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_SAME").is_none_or(|v| v != "0"));
     *ON
+}
+
+/// Whether a view shows `slice` at the page `at`, alone or inside a larger
+/// view ([`map_same`]).
+fn view_shows(physical: &Physical, at: usize, slice: &Slice) -> bool {
+    physical
+        .slice_at(at)
+        .is_some_and(|shown| Arc::ptr_eq(&shown.section, &slice.section) && shown.index == slice.index)
 }
 
 /// Title maps left as they were since the copier's last line ([`map_same`]).
@@ -2780,14 +2788,13 @@ fn prepare(physical: &mut Physical, ops: Vec<Op>) -> Vec<Op> {
     }
     let mut ops = if map_runs() { change_runs(physical, ops) } else { ops };
     if map_same() {
-        // A page that shows already, alone, the slice asked: left as it is.
+        // A page that shows already the slice asked, alone or inside a larger
+        // view: left as it is (an earlier op's unmapping of a page of that
+        // view maps what stays of it again).
         let before = ops.len();
         ops.retain(|op| {
             let Some(slice) = &op.slice else { return true };
-            !physical
-                .views
-                .get(&op.at)
-                .is_some_and(|(len, shown)| *len == PAGE && Arc::ptr_eq(&shown.section, &slice.section) && shown.index == slice.index)
+            !view_shows(physical, op.at, slice)
         });
         SAME_MAPS.fetch_add((before - ops.len()) as u64, Ordering::Relaxed);
     }
@@ -4140,6 +4147,49 @@ mod tests {
     fn copier_tests() -> std::sync::MutexGuard<'static, ()> {
         static ALONE: Mutex<()> = Mutex::new(());
         ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn mapping_the_pages_already_shown_keeps_the_view() {
+        let pages = allocate(3);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        let second = a.wrapping_byte_add(PAGE);
+        // SAFETY: mapped read-write.
+        unsafe { second.cast::<u8>().write(3) };
+
+        // Each page again at its own address, scattered and as a run inside
+        // the view.
+        let addresses: Vec<_> = (0..3).map(|k| a.wrapping_byte_add(k * PAGE)).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, pages.as_ptr()), 1);
+        let whole = || {
+            let view = physical().views.get(&(a as usize)).map(|v| v.0);
+            assert_eq!(view, Some(3 * PAGE), "the one view stays whole");
+        };
+        whole();
+        assert_eq!(XMemMapPhysicalPages(second, 2, pages[1..].as_ptr()), second);
+        // (The 11:55 path maps again unless asked not to.)
+        if !legacy::on() || legacy::same_on() {
+            whole();
+        }
+        // SAFETY: still mapped.
+        assert_eq!(unsafe { second.cast::<u8>().read() }, 3);
+
+        // Another page there still replaces it.
+        assert_eq!(XMemMapPhysicalPages(second, 1, pages.as_ptr()), second);
+        // SAFETY: mapped read-write.
+        unsafe { a.cast::<u8>().write(8) };
+        // SAFETY: mapped, and showing page 0 as `a` does.
+        assert_eq!(unsafe { second.cast::<u8>().read() }, 8);
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     /// `n` pages of one new allocation.
