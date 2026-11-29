@@ -7082,20 +7082,6 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
-            // (Its flags looked at under the resource's lock, without a new
-            // reference to the copy.)
-            if !aliased && crate::resource::host_copy_with(*resource as This, |t| t.flags() & 0x7 == 0) == Some(true) {
-                // (A texture the title writes: no target, depth or unordered
-                // access, `crate::texture::title_written`.)
-                // Of a texture the title placed, the levels the view shows.
-                let first = match (&placed, view) {
-                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
-                    _ => 0,
-                };
-                crate::texture::upload_from(list, *resource as This, first);
-            }
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -7105,7 +7091,25 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            // One host copy for the flags, the upload and the state, the
+            // list's own after its first read of the texture (no lock or
+            // count the threads reading it share). (After
+            // Marvisak/VIctory#3405.)
+            let _ = list.with_host_copy(*resource as This, |copy| {
+                // (A texture the title writes: no target, depth or unordered
+                // access, `crate::texture::title_written`.)
+                if !aliased && copy.flags() & 0x7 == 0 {
+                    // Of a texture the title placed, the levels the view shows.
+                    let first = match (&placed, view) {
+                        (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                        _ => 0,
+                    };
+                    crate::texture::upload_from(list, *resource as This, first);
+                }
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(*resource as This, false, false);
+                crate::list::ensure_held_state(list, copy, state);
+            });
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)

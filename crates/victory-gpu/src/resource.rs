@@ -1254,6 +1254,12 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Changes with every write of `made` (under its lock, [`Hosted::wrote`])
+    /// to a value no write stored before ([`HOST_GENERATIONS`]); 0 until the
+    /// first. A list that read the host copy at a generation reads the same
+    /// copy while the generation is unchanged, without the lock
+    /// ([`crate::host::HostList::with_host_copy`]).
+    generation: std::sync::atomic::AtomicU64,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1722,6 +1728,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        r.host.wrote();
         *r.host.replaced.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::downgrade(&old.0));
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
@@ -2168,6 +2175,7 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        r.host.wrote();
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2791,6 +2799,7 @@ fn repack_sparse(budget: u64, used: u64, sparse_holes: u64, block: u64) {
         }
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         let Some(old) = made.take() else { return true };
+        r.host.wrote();
         moved += old.0.bytes;
         // Under the lock, as in `want_level`.
         crate::texture::unstage(at as This);
@@ -2933,6 +2942,7 @@ pub(crate) fn shrink_held(most: u64) {
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         let Some((base, without)) = made.as_ref().and_then(|(host, _)| title_excess(r, host)) else { return true };
         let Some(old) = made.take() else { return true };
+        r.host.wrote();
         crate::vram::SHRUNK[0].fetch_add(1, Relaxed);
         crate::vram::SHRUNK[1].fetch_add(old.0.bytes.saturating_sub(without), Relaxed);
         // Under the lock, as in `want_level`.
@@ -3320,6 +3330,7 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.wrote();
                 made.take()
             } else {
                 None
@@ -3674,6 +3685,59 @@ pub(crate) fn host_copy_with<T>(this: This, f: impl FnOnce(&std::sync::Arc<HostT
     hosted_with(this, true, |(host, _)| f(host))
 }
 
+/// [`host_copy_with`], also giving the generation of `this`'s host copy it
+/// was read at ([`Hosted::generation`], read under the same lock).
+#[cfg(windows)]
+pub(crate) fn host_copy_at<T>(this: This, f: impl FnOnce(&std::sync::Arc<HostTexture>) -> T) -> Option<(u64, T)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return None;
+    }
+    let generation = &resource(this).host.generation;
+    hosted_with(this, true, |(host, _)| (generation.load(Relaxed), f(host)))
+}
+
+/// The generation of `this`'s host copy now (0 for a null resource, or one
+/// never given a copy): while it is the one a [`host_copy_at`] read gave,
+/// the host copy is the one that read found.
+#[cfg(windows)]
+pub(crate) fn host_generation(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    resource(this).host.generation.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A use of `this`'s host copy that did not take its lock
+/// ([`crate::host::HostList::with_host_copy`]): its time of last use, as
+/// [`hosted_with`] marks it, for [`let_go_idle`].
+#[cfg(windows)]
+pub(crate) fn host_used(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    let r = resource(this);
+    let now = crate::host::moment();
+    if r.host.used.load(Relaxed) != now {
+        r.host.used.store(now, Relaxed);
+    }
+}
+
+/// The generations [`Hosted::wrote`] hands out: each once.
+#[cfg(windows)]
+static HOST_GENERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+impl Hosted {
+    /// `made` was written (its lock held): a new generation. Every write of
+    /// it goes through here.
+    fn wrote(&self) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        self.generation.store(HOST_GENERATIONS.fetch_add(1, Relaxed), Release);
+    }
+}
+
 /// A title texture's host copy if it is made; not made here.
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -4026,6 +4090,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            generation: std::sync::atomic::AtomicU64::new(0),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -4089,6 +4154,7 @@ impl Drop for Resource {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        self.host.wrote();
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()

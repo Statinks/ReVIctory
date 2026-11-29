@@ -859,6 +859,23 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+/// [`ensure_state`] of a title texture's host copy the caller holds
+/// ([`crate::host::HostList::with_host_copy`]).
+#[cfg(windows)]
+pub(crate) fn ensure_held_state(
+    list: &crate::host::HostList,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    state: u32,
+) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    if let Some((before, state)) = list.transition_copy(copy, state) {
+        let barrier = crate::host::transition(&copy.texture, State(before as i32), State(state as i32));
+        // SAFETY: an open list and a live texture (the caller and the
+        // list's states hold it).
+        unsafe { list.list.barriers(&[barrier]) };
+    }
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
