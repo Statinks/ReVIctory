@@ -7682,6 +7682,18 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        self.transition_legal(resource, wanted).map(|(texture, before, _)| (texture, before))
+    }
+
+    /// [`HostList::transition`], also giving the (legal) state the texture
+    /// takes: from the copy's flags, kept when it was made, not asked of the
+    /// driver again ([`legal_state`]) by callers recording the barrier.
+    /// (After Marvisak/VIctory#3405.)
+    pub(crate) fn transition_legal(
+        &self,
+        resource: crate::object::This,
+        wanted: u32,
+    ) -> Option<(&'static ID3D12Resource, u32, u32)> {
         // The copy looked at under the resource's lock: a new reference is
         // taken only when the list's states do not hold it yet (a draw's
         // textures were each taken and let go again by every translating
@@ -7702,7 +7714,7 @@ impl HostList {
                 if before != legal {
                     self.changed_something();
                 }
-                return (before != legal).then_some((texture, before));
+                return (before != legal).then_some((texture, before, legal));
             }
         }
         self.transition_held(resource, wanted)
@@ -7710,7 +7722,7 @@ impl HostList {
 
     /// [`HostList::transition`] with a reference to the copy taken, for the
     /// list's states to hold.
-    fn transition_held(&self, resource: crate::object::This, wanted: u32) -> Option<(&'static ID3D12Resource, u32)> {
+    fn transition_held(&self, resource: crate::object::This, wanted: u32) -> Option<(&'static ID3D12Resource, u32, u32)> {
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
@@ -7728,7 +7740,7 @@ impl HostList {
                 if before != wanted {
                     self.changed_something();
                 }
-                (before != wanted).then_some((texture, before))
+                (before != wanted).then_some((texture, before, wanted))
             }
         }
     }
