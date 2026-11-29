@@ -3292,14 +3292,51 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    let mut look = |at: usize, gives: Option<u64>| {
-        if given >= most {
-            return false;
+    // Copies whose title memory is no longer committed ([`dead_sweep`]):
+    // a part of the table at each look, from where the last one stopped,
+    // whatever the card's room; let go first, past `most`.
+    let pressured = (most > 0 && most != u64::MAX) || idle_ms < 60_000;
+    let dead_ms: u64 = if pressured { 5_000 } else { 15_000 };
+    let mut dead: Vec<usize> = Vec::new();
+    // (Not with the table of streamed pages, whose pages are mapped when
+    // touched: one not touched yet would read as not committed.)
+    if dead_sweep() && crate::soft::soft_pages_level() == 0 {
+        static DEAD_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dead_part: usize = if pressured { 2048 } else { 1024 };
+        const PROBES: usize = 512;
+        let (mut seen, mut probes, mut next) = (0usize, 0usize, 0usize);
+        in_parts(&TEXTURES, &TEXTURES_WANTED, parts, DEAD_FROM.load(Relaxed), dead_part, |at| {
+            seen += 1;
+            next = at + 1;
+            // SAFETY: as below.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used != 0
+                && fills(&r.desc)
+                && !r.data().is_null()
+                && !crate::texture::host_wrote(at)
+                && crate::host::long_ago(used, dead_ms, IDLE_FRAMES)
+            {
+                probes += 1;
+                if !crate::texture::committed(r.data().cast_const(), 1) {
+                    dead.push(at);
+                }
+            }
+            probes < PROBES
+        });
+        DEAD_FROM.store(if seen == dead_part || probes >= PROBES { next } else { 0 }, Relaxed);
+    }
+    let mut look = |at: usize, gives: Option<u64>, unmapped: bool| {
+        if !unmapped {
+            if given >= most {
+                return false;
+            }
+            looked += 1;
+            if part == PART {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            }
         }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
+        let idle_ms = if unmapped { dead_ms } else { idle_ms };
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -3331,6 +3368,10 @@ pub(crate) fn let_go_idle() {
             crate::late::let_go(at, host.base);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
+            if unmapped {
+                DEAD_GONE[0].fetch_add(1, Relaxed);
+                DEAD_GONE[1].fetch_add(host.bytes, Relaxed);
+            }
             if let Some(&backing) = as_backed.get(&at) {
                 crate::vram::LET_GO_AS[backing as usize][0].fetch_add(1, Relaxed);
                 crate::vram::LET_GO_AS[backing as usize][1].fetch_add(host.bytes, Relaxed);
@@ -3345,10 +3386,13 @@ pub(crate) fn let_go_idle() {
         }
         true
     };
-    if part > 0 {
-        in_parts(&TEXTURES, &TEXTURES_WANTED, parts, from, part, |at| look(at, None));
+    if !dead.is_empty() {
+        in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &dead, |&at| at, |&at| look(at, None, true));
     }
-    in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &by_age, |c| c.0, |&(at, gives)| look(at, gives));
+    if part > 0 {
+        in_parts(&TEXTURES, &TEXTURES_WANTED, parts, from, part, |at| look(at, None, false));
+    }
+    in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &by_age, |c| c.0, |&(at, gives)| look(at, gives, false));
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -3366,6 +3410,23 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// Since the start: host copies [`let_go_idle`] let go because their title
+/// memory was no longer committed ([`dead_sweep`]), and their bytes.
+#[cfg(windows)]
+pub(crate) static DEAD_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether [`let_go_idle`] also lets go, whatever the card's room, the host
+/// copies of textures the title fills, the host never wrote, and nothing
+/// used for 5 s (15 s with room to spare), whose title memory is no longer
+/// committed: the title unmapped it, so the copy shows what is gone
+/// (`VICTORY_DEAD_SWEEP`, on; `0`: off). After Vesper's `VESPER_DEAD_SWEEP`
+/// (vesper/main, resource.rs `let_go_idle`): up to 2,048 textures looked at
+/// and 512 asked about at each look, from where the last one stopped.
+#[cfg(windows)]
+fn dead_sweep() -> bool {
+    crate::toggled!("VICTORY_DEAD_SWEEP")
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
