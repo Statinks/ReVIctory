@@ -1603,6 +1603,13 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// The host copies of title textures the list read, by title texture,
+    /// with the generation each was read at
+    /// ([`crate::resource::host_generation`]): a read while the generation
+    /// is the same borrows the list's (no lock or count shared with the
+    /// threads reading the same textures). Held until reset, as `states`
+    /// holds them ([`HostList::with_host_copy`]).
+    read_copies: Mutex<ReadCopies>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -1705,6 +1712,15 @@ const STAMPS: u32 = 4096;
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
+
+/// [`HostList::read_copies`]: by title texture, the generation and copy
+/// read last; the copies read before it (a texture given up or replaced
+/// meanwhile), kept until the reset too.
+#[derive(Default)]
+struct ReadCopies {
+    by_texture: std::collections::HashMap<usize, (u64, std::sync::Arc<crate::resource::HostTexture>)>,
+    before: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
 
 type States = std::collections::HashMap<
     usize,
@@ -4945,6 +4961,7 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                read_copies: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
                 pipelines,
@@ -7624,6 +7641,7 @@ impl HostList {
         *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.read_copies.lock().unwrap_or_else(|e| e.into_inner()) = ReadCopies::default();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -7682,6 +7700,18 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        self.transition_legal(resource, wanted).map(|(texture, before, _)| (texture, before))
+    }
+
+    /// [`HostList::transition`], also giving the (legal) state the texture
+    /// takes: from the copy's flags, kept when it was made, not asked of the
+    /// driver again ([`legal_state`]) by callers recording the barrier.
+    /// (After Marvisak/VIctory#3405.)
+    pub(crate) fn transition_legal(
+        &self,
+        resource: crate::object::This,
+        wanted: u32,
+    ) -> Option<(&'static ID3D12Resource, u32, u32)> {
         // The copy looked at under the resource's lock: a new reference is
         // taken only when the list's states do not hold it yet (a draw's
         // textures were each taken and let go again by every translating
@@ -7702,24 +7732,81 @@ impl HostList {
                 if before != legal {
                     self.changed_something();
                 }
-                return (before != legal).then_some((texture, before));
+                return (before != legal).then_some((texture, before, legal));
             }
         }
         self.transition_held(resource, wanted)
     }
 
+    /// `f` of title texture `resource`'s host copy, if it has one: the copy
+    /// the list read before while `resource`'s host copy is the same one
+    /// (its generation unchanged), lent from the list's own; else looked up
+    /// (made if need be) and kept for the next read. A copy given up or
+    /// replaced, or a title texture released and another made at its
+    /// address, has a new generation, so a list never borrows a copy that
+    /// is not `resource`'s now. The copy lent stays alive: the list holds
+    /// it until it is reset, after its last submission finished.
+    /// (After Marvisak/VIctory#3405.)
+    ///
+    /// A call inside `f` (another read through the same list) takes the
+    /// shared path rather than waiting on the list's own lock.
+    pub(crate) fn with_host_copy<R>(
+        &self,
+        resource: crate::object::This,
+        f: impl FnOnce(&std::sync::Arc<crate::resource::HostTexture>) -> R,
+    ) -> Option<R> {
+        let mut copies = match self.read_copies.try_lock() {
+            Ok(c) => c,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return crate::resource::host_copy_with(resource, f);
+            }
+        };
+        let generation = crate::resource::host_generation(resource);
+        let copies = &mut *copies;
+        if generation != 0
+            && let Some((seen, copy)) = copies.by_texture.get(&(resource as usize))
+            && *seen == generation
+        {
+            // (Its use marked as `crate::resource::host_copy` marks it.)
+            crate::resource::host_used(resource);
+            return Some(f(copy));
+        }
+        let (generation, copy) = crate::resource::host_copy_at(resource, std::sync::Arc::clone)?;
+        let (_, copy) = match copies.by_texture.entry(resource as usize) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let (_, before) = o.insert((generation, copy));
+                copies.before.push(before);
+                o.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(v) => v.insert((generation, copy)),
+        };
+        Some(f(copy))
+    }
+
     /// [`HostList::transition`] with a reference to the copy taken, for the
     /// list's states to hold.
-    fn transition_held(&self, resource: crate::object::This, wanted: u32) -> Option<(&'static ID3D12Resource, u32)> {
+    fn transition_held(&self, resource: crate::object::This, wanted: u32) -> Option<(&'static ID3D12Resource, u32, u32)> {
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+        self.transition_copy(&copy, wanted).map(|(before, wanted)| (texture, before, wanted))
+    }
+
+    /// [`HostList::transition`] of a host copy the caller holds: the state
+    /// it leaves and the (legal) state it takes, if that is a change. The
+    /// list's states hold the copy from here on.
+    pub(crate) fn transition_copy(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<(u32, u32)> {
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((wanted, wanted, copy.clone()));
                 self.changed_something();
                 None
             }
@@ -7728,7 +7815,7 @@ impl HostList {
                 if before != wanted {
                     self.changed_something();
                 }
-                (before != wanted).then_some((texture, before))
+                (before != wanted).then_some((before, wanted))
             }
         }
     }
