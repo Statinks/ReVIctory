@@ -54,6 +54,7 @@ const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
 const GET_RENDER_RESOLUTION: u64 = 0x1_0003;
+const GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
 const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
 
 #[repr(C)]
@@ -62,6 +63,18 @@ struct Header {
     kind: u64,
     next: *mut Header,
 }
+
+/// A jitter phase count query: render and output widths, and where the
+/// count goes.
+#[repr(C)]
+struct GetJitterPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out_phase_count: *mut i32,
+}
+
+const _: () = assert!(size_of::<GetJitterPhaseCount>() == 0x20);
 
 /// An upscaler context: flags, largest render and output sizes, a message
 /// callback.
@@ -793,6 +806,19 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             code,
             "FidelityFX provider refused the render-resolution query"
         );
+    }
+    if kind == GET_JITTER_PHASE_COUNT && code == OK {
+        // The title divides by the count (0xc0000094 on 0); at least 1.
+        // SAFETY: a jitter phase count query, by its type.
+        let out = unsafe { (*desc.cast::<GetJitterPhaseCount>()).out_phase_count };
+        if !out.is_null() {
+            // SAFETY: the title's output pointer, just written by the provider.
+            unsafe {
+                if out.read_unaligned() <= 0 {
+                    out.write_unaligned(1);
+                }
+            }
+        }
     }
     code
 }
