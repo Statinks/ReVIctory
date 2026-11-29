@@ -4458,7 +4458,7 @@ mod joints;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
-mod place;
+pub(crate) mod place;
 pub(crate) mod prep;
 pub(crate) mod preludes;
 pub(crate) mod rec;
