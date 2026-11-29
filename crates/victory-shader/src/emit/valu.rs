@@ -47,7 +47,7 @@ impl Lower<'_> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -60,8 +60,13 @@ impl Lower<'_> {
     }
 
     /// DPP: src0 as read from another lane, and which lanes write their
-    /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    /// result (none: all). A source lane outside the row or outside EXEC
+    /// (`guard`, and lanes a branch took elsewhere) is invalid unless FI
+    /// says inactive lanes are read: DPP8 then reads 0, DPP16 reads 0 with
+    /// bound_ctrl and otherwise leaves the destination as it was
+    /// ([`super::dpp_exec_on`]; `VICTORY_DPP_EXEC=0`: read whatever the
+    /// source lane holds, as before).
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -81,9 +86,10 @@ impl Lower<'_> {
         let (sixteen_mask, low) = (k(self, !15), k(self, 15));
         let row = self.s.m.bin(c, Bin::And, lane, sixteen_mask);
         let pos = self.s.m.bin(c, Bin::And, lane, low);
-        // Source lane, and whether it lies in the row.
-        let (src, inside, masks, zero) = match dpp {
-            Dpp::Lanes { sel, .. } => {
+        // Source lane, whether it lies in the row, the destination masks,
+        // whether an invalid source reads 0 (else the write is off), and FI.
+        let (src, inside, masks, zero, fi) = match dpp {
+            Dpp::Lanes { sel, fi } => {
                 let (seven, not7, three) = (k(self, 7), k(self, !7), k(self, 3));
                 let p = self.s.m.bin(c, Bin::And, lane, seven);
                 let sh = self.s.m.bin(c, Bin::Mul, p, three);
@@ -91,14 +97,14 @@ impl Lower<'_> {
                 let pick = self.s.m.bin(c, Bin::LShr, sel, sh);
                 let pick = self.s.m.bin(c, Bin::And, pick, seven);
                 let base = self.s.m.bin(c, Bin::And, lane, not7);
-                (self.s.m.bin(c, Bin::Or, base, pick), None, None, false)
+                (self.s.m.bin(c, Bin::Or, base, pick), None, None, true, fi)
             }
             Dpp::Row {
                 ctrl,
                 row_mask,
                 bank_mask,
                 bound_ctrl,
-                ..
+                fi,
             } => {
                 let n = u32::from(ctrl & 15);
                 let (src, inside) = match ctrl {
@@ -147,25 +153,46 @@ impl Lower<'_> {
                     _ => return Err("a DPP lane pattern"),
                 };
                 let masks = (row_mask != 0xF || bank_mask != 0xF).then_some((row_mask, bank_mask));
-                (src, inside, masks, bound_ctrl)
+                (src, inside, masks, bound_ctrl, fi)
             }
+        };
+        let quad_lanes = match dpp {
+            Dpp::Row { ctrl: ctrl @ 0..=0xFF, .. } => {
+                Some([0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            }
+            _ => None,
+        };
+        let active = if fi || !super::dpp_exec_on() {
+            None
+        } else {
+            self.src_lane_active(src, guard, quad_lanes)
+        };
+        let valid = match (inside, active) {
+            (Some(i), Some(a)) => Some(self.s.m.bin(c, Bin::And, i, a)),
+            (i, a) => i.or(a),
         };
         let mut r = if mesh_quad {
             self.quad_pick(x, src)
-        } else if let Dpp::Row { ctrl, .. } = dpp
+        } else if let Some(lanes) = quad_lanes
             && self.helpers_read(quad)
         {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            self.quad_read(x, lanes)
         } else {
-            self.read_lane(x, src)
+            // An invalid source is not read: a lane a branch took elsewhere
+            // has no value on the host here.
+            let at = match valid {
+                Some(ok) => self.s.m.select(c, ok, src, lane),
+                None => src,
+            };
+            self.read_lane(x, at)
         };
         let mut enable = None;
-        if let Some(inside) = inside {
+        if let Some(ok) = valid {
             if zero {
                 let z = k(self, 0);
-                r = self.s.m.select(c, inside, r, z);
+                r = self.s.m.select(c, ok, r, z);
             } else {
-                enable = Some(inside);
+                enable = Some(ok);
             }
         }
         if let Some((rows, banks)) = masks {

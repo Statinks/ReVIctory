@@ -610,6 +610,15 @@ enum MaskData {
     None,
 }
 
+/// Whether DPP16, DPP8 and `ds_swizzle_b32` read nothing from a source lane
+/// outside EXEC, as on the console (the default; `VICTORY_DPP_EXEC=0`: they
+/// read the source lane whatever its EXEC bit, as before, without the
+/// ballot or quad read each such instruction then costs).
+pub(super) fn dpp_exec_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DPP_EXEC").is_none_or(|v| v != "0"))
+}
+
 /// What a value holding a lane mask read as a number stops with.
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// A lane test of a constant mask where host lanes are not the console's.
@@ -6005,6 +6014,55 @@ impl<'a> Lower<'a> {
         Ok(Some(g))
     }
 
+    /// Whether lane `src` of this wave runs the instruction under the
+    /// console's EXEC: in `guard` (EXEC narrowed without a branch) and here
+    /// on the host (lanes a branch took elsewhere are not). `None`: every
+    /// lane does, as in a pixel shader without a guard, where helper lanes
+    /// count (a ballot leaves them out). `quad`: the lane of its quad each
+    /// lane reads, when the read stays in the quad (a pixel program reads
+    /// through quad operations, which reach helper lanes).
+    fn src_lane_active(&mut self, src: V, guard: Option<V>, quad: Option<[u8; 4]>) -> Option<V> {
+        let c = self.cur;
+        if self.s.pixel
+            && let Some(lanes) = quad
+        {
+            let g = guard?;
+            let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+            let active = self.s.m.select(c, g, one, zero);
+            let picked = self.quad_read(active, lanes);
+            return Some(self.s.m.cmp(c, pred::NE, picked, zero));
+        }
+        let bit = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        // The ballot is by the host's lane; mesh code reads its own quad by
+        // the console's (`lane_index`).
+        let lane = if self.s.mesh.is_some() {
+            let host = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
+            let base = self.s.m.bin(c, Bin::And, host, not3);
+            let q = self.s.m.bin(c, Bin::And, src, three);
+            self.s.m.bin(c, Bin::Or, base, q)
+        } else {
+            src
+        };
+        let (k31, k32, one, z) = (
+            self.s.m.i32(31),
+            self.s.m.i32(32),
+            self.s.m.i32(1),
+            self.s.m.i32(0),
+        );
+        let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+        let word = self.s.m.select(c, low, lo, hi);
+        let sh = self.s.m.bin(c, Bin::And, lane, k31);
+        let t = self.s.m.bin(c, Bin::LShr, word, sh);
+        let t = self.s.m.bin(c, Bin::And, t, one);
+        Some(self.s.m.cmp(c, pred::NE, t, z))
+    }
+
     fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
@@ -6280,18 +6338,37 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if mesh_quad {
-                self.quad_pick(x, src)
-            } else if self.helpers_read(quad) {
-                let lanes = if offset & 0x8000 != 0 {
+            let lanes = quad.then(|| {
+                if offset & 0x8000 != 0 {
                     [0, 1, 2, 3].map(|i| (offset >> (2 * i) & 3) as u8)
                 } else {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
-                };
+                }
+            });
+            // A source lane outside EXEC gives 0; one a branch took
+            // elsewhere is not read (the host has no value of it there).
+            let active = if dpp_exec_on() {
+                self.src_lane_active(src, guard, lanes)
+            } else {
+                None
+            };
+            let mut r = if mesh_quad {
+                self.quad_pick(x, src)
+            } else if let Some(lanes) = lanes
+                && self.helpers_read(quad)
+            {
                 self.quad_read(x, lanes)
             } else {
-                self.read_lane(x, src)
+                let at = match active {
+                    Some(ok) => self.s.m.select(c, ok, src, lane),
+                    None => src,
+                };
+                self.read_lane(x, at)
             };
+            if let Some(ok) = active {
+                let zero = k(self, 0);
+                r = self.s.m.select(c, ok, r, zero);
+            }
             let reg = dst_reg.ok_or("a swizzle result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
