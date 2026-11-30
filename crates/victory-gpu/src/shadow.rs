@@ -7199,12 +7199,13 @@ fn tail_share() -> bool {
 }
 
 /// The most bytes a tail grows to by taking in the windows it overlaps
-/// ([`tail_share`]): `VICTORY_TAIL_MERGE_MB`, 16 unless set (8 at the least).
+/// ([`tail_share`]): `VICTORY_TAIL_MERGE_MB`, 16 unless set (8 at the least;
+/// 0: tails do not grow, and only take windows that reach far enough).
 fn tail_merge_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_TAIL_MERGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16);
-        mb.max(8) << 20
+        if mb == 0 { 0 } else { mb.max(8) << 20 }
     })
 }
 
@@ -7512,7 +7513,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         key
     };
     // A new tail takes in the windows it overlaps ([`tail_share`]).
-    let merged = unsized_ask && tail_share();
+    let merged = unsized_ask && tail_share() && tail_merge_most() > 0;
     let (start, len) = if merged {
         let most = tail_merge_most();
         let near: Vec<(u64, u64)> = {
