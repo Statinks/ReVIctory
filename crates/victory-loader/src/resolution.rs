@@ -437,8 +437,9 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 ///
 /// `pc_fsr`: the image was patched for the PC FSR upscaler
 /// (`VICTORY_FSR_4K`, the runner's `fsr_4k`), which picks renderer 7 and
-/// sets the scene's scale itself. Then only the wide display's output
-/// (`VICTORY_DISPLAY_WIDE`) is applied here, nothing without it, and none
+/// sets the scene's scale itself. Then only an output other than the stock
+/// 4K (the wide display's, or a title mode by `VICTORY_OUTPUT`) is applied
+/// here, nothing without one, and none
 /// of the scale or upscaler switches (they would undo or fight its patch).
 ///
 /// # Safety
@@ -447,7 +448,10 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, pc_fsr: bool) {
     let wide = wide_on();
-    if pc_fsr && !wide {
+    // With the PC FSR only an output other than the stock 4K is ours to set
+    // (a wide one, or another of the title's modes): the FSR patch made the
+    // scene's scale for it.
+    if pc_fsr && !wide && asked_output().is_none_or(|size| size == (3840, 2160)) {
         return;
     }
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
@@ -586,6 +590,16 @@ mod tests {
         assert_eq!(WIDE_MODE.at + WIDE_MODE.bytes.len(), 0x615c100, "the 4K entry follows untouched");
         assert_eq!((WIDE_MODE.at - 0x615c0c0) / 16, 3, "the fourth of MODES");
         assert_eq!(MODES[3], (2560, 1440));
+    }
+
+    /// The PC FSR on the title's own 2560x1440 mode (borderless 1:1 on a
+    /// 1440-high screen): the presets' scenes of even sides.
+    #[test]
+    fn fsr_scenes_at_1440p() {
+        let at = |ratio: f32| wide_fsr_scene(2560, 1440, ratio).map(|s| s.1);
+        assert_eq!(at(2.0 / 3.0), Some((1696, 954)));
+        assert_eq!(at(1.0 / 1.7), Some((1504, 846)));
+        assert_eq!(at(0.5), Some((1280, 720)));
     }
 
     /// Even scene sides from 2/3 up, as the title truncates them in f32.

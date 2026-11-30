@@ -72,7 +72,7 @@ fn use_fsr(
     let scene = fsr_4k::prepare_fsr_4k(prepared, preset, output)?;
     if wide.is_some() {
         println!(
-            "fsr            {} on the wide output: a {}x{} scene upscaled to {}x{}",
+            "fsr            {} on a non-4K output: a {}x{} scene upscaled to {}x{}",
             preset.name(),
             scene[0],
             scene[1],
@@ -179,6 +179,11 @@ pub fn run(
         fsr.is_some()
     };
     let wide = wide_display(console)?;
+    // The output the PC FSR upscales to when it is not the stock 4K: the wide
+    // display's, or another of the title's own modes asked for with
+    // VICTORY_OUTPUT (2560x1440 on a 1440-high screen, so borderless shows
+    // it 1:1 with black bars instead of scaling 4K over a wider window).
+    let fsr_output = wide.or_else(|| victory_loader::resolution::asked_output().filter(|&size| size != (3840, 2160)));
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -191,7 +196,7 @@ pub fn run(
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let mut fsr_cache = None;
     if let Some(preset) = fsr {
-        match use_fsr(&mut prepared, preset, console, &cfg, from_menu, wide) {
+        match use_fsr(&mut prepared, preset, console, &cfg, from_menu, fsr_output) {
             Ok(cache) => fsr_cache = Some(cache),
             // The menu's choice for this start cannot be had (another console
             // mode, no DLL folder): the game's own upscaling, from an
@@ -451,7 +456,7 @@ pub fn run(
     // display's output (VICTORY_DISPLAY_WIDE), whose scene scale the FSR
     // patch already put in the image.
     #[cfg(windows)]
-    if execute && (fsr.is_none() || wide.is_some()) {
+    if execute && (fsr.is_none() || fsr_output.is_some()) {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size, fsr.is_some()) };
