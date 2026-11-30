@@ -1158,13 +1158,15 @@ fn log_memory() {
     // the title made and never used.
     let reused = crate::shadow::window_reused();
     let (shared, sharing) = crate::shadow::window_shared();
+    let (tailed, tail_sharing) = crate::shadow::tail_shared();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); since the start {} asks \
          took a longer window from their start instead of {:.0} MB of their own, and {} shorter windows \
          ({:.0} MB) went when a longer one was made (VICTORY_WINDOW_REUSE); {} asks took a window from \
          a lower start instead of {:.0} MB of their own, and {} of the windows that went ({:.0} MB) were \
-         from another start (VICTORY_WINDOW_SHARE={}); host lists never reset since they were made: {}",
+         from another start (VICTORY_WINDOW_SHARE={}); {} tails grew over the windows they overlapped, by \
+         {:.0} MB (VICTORY_TAIL_SHARE={}); host lists never reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         reused[0],
@@ -1176,6 +1178,9 @@ fn log_memory() {
         shared[2],
         mb(shared[3]),
         u8::from(sharing),
+        tailed[0],
+        mb(tailed[1]),
+        u8::from(tail_sharing),
         lists[3],
     );
     if memory_categories() {

@@ -7181,6 +7181,76 @@ fn inside(keys: impl Iterator<Item = (u64, u64)>, start: u64, len: u64) -> Vec<(
     keys.filter(|&(s, l)| s >= start && s.saturating_add(l) <= end && (s, l) != (start, len)).collect()
 }
 
+/// Whether tails (windows of asks without a length, [`tails`]) are shared
+/// and merged (`VICTORY_TAIL_SHARE=1`; off by default). An ask without a
+/// length reads from its address to its window's end, so any window that
+/// begins at or below the ask and ends at or past its cell's end and
+/// [`reach`] holds it: such a window from any start is taken, not only a
+/// tail from the ask's own 4 MiB cell that ends exactly there
+/// ([`longest_tail`]). A new tail takes in the windows it overlaps, up to
+/// [`tail_merge_most`] bytes in all, and lets go at once of the ones that
+/// now lie inside it and that nothing holds. Each tail reaches 2 MiB into the
+/// next cell, where the next cell's own tails and windows lie: about 5 GB
+/// of tails in every run of 2026-11-30/12-01, about half of all windows,
+/// copied beside windows over the same memory.
+fn tail_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tails() && std::env::var_os("VICTORY_TAIL_SHARE").is_some_and(|v| v == "1"))
+}
+
+/// The most bytes a tail grows to by taking in the windows it overlaps
+/// ([`tail_share`]): `VICTORY_TAIL_MERGE_MB`, 16 unless set (8 at the least).
+fn tail_merge_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TAIL_MERGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16);
+        mb.max(8) << 20
+    })
+}
+
+/// Since the start ([`tail_share`]): tails made bigger by the windows they
+/// overlapped, and the bytes they grew by.
+static TAIL_SHARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the memory line: [`TAIL_SHARED`], and whether tails are shared.
+pub(crate) fn tail_shared() -> ([u64; 2], bool) {
+    ([0, 1].map(|i| TAIL_SHARED[i].load(Ordering::Relaxed)), tail_share())
+}
+
+/// Of `windows` (their own keys, start and bytes), the one an ask without a
+/// length at `address` takes when its window would end at `need`
+/// ([`tail_share`]): one that begins at or below the ask and ends at or past
+/// `need`; of several, the one that begins nearest the ask, then the shortest.
+fn tail_holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, need: u64) -> Option<(u64, u64)> {
+    windows
+        .filter(|&(s, l)| s <= address && s.saturating_add(l) >= need)
+        .max_by_key(|&(s, l)| (s, std::cmp::Reverse(l)))
+}
+
+/// The span (start, bytes) a new tail `(start, len)` grows to by taking in
+/// the windows of `windows` (start, bytes) that it overlaps, as long as the
+/// whole stays within `most` bytes ([`tail_share`]); windows wholly inside
+/// change nothing.
+fn tail_merged(windows: &[(u64, u64)], start: u64, len: u64, most: u64) -> (u64, u64) {
+    let (mut lo, mut hi) = (start, start.saturating_add(len));
+    loop {
+        let mut grew = false;
+        for &(s, l) in windows {
+            let e = s.saturating_add(l);
+            if s < hi && e > lo && (s < lo || e > hi) {
+                let (nlo, nhi) = (lo.min(s), hi.max(e));
+                if nhi - nlo <= most {
+                    (lo, hi) = (nlo, nhi);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            return (lo, hi - lo);
+        }
+    }
+}
+
 /// The longest window made so far, for looking back far enough for windows
 /// over an address.
 static LONGEST_WINDOW: AtomicU64 = AtomicU64::new(WINDOW);
@@ -7205,7 +7275,7 @@ fn own_key(key: &(u64, u64), shadow: &Shadow) -> bool {
 /// start ([`window_reuse`]), or anywhere inside it ([`window_share`]).
 fn keys_of(map: &BTreeMap<(u64, u64), Arc<Shadow>>, shadow: &Arc<Shadow>) -> Vec<(u64, u64)> {
     let mine = |(_, s): &(&(u64, u64), &Arc<Shadow>)| Arc::ptr_eq(s, shadow);
-    if window_share() {
+    if window_share() || tail_share() {
         let end = shadow.start.saturating_add(shadow.len).max(shadow.start + 1);
         map.range((shadow.start, 0)..(end, 0)).filter(mine).map(|(k, _)| *k).collect()
     } else {
@@ -7276,6 +7346,41 @@ mod reuse_tests {
         assert!(inside([(s, 4 * m)].into_iter(), s, 4 * m).is_empty());
     }
 
+    /// A tail ask takes a window from any start at or below it that reaches
+    /// as far as its own tail would; of several, the nearest start.
+    #[test]
+    fn a_tail_ask_takes_a_window_that_reaches_far_enough() {
+        use super::tail_holder;
+        let m = 1 << 20;
+        let c = 0x1_0000_0000;
+        let need = c + 6 * m;
+        // From the cell below, reaching past `need`.
+        assert_eq!(tail_holder([(c - 4 * m, 11 * m)].into_iter(), c + m, need), Some((c - 4 * m, 11 * m)));
+        // Too short, or above the ask.
+        assert_eq!(tail_holder([(c, 5 * m), (c + 2 * m, 8 * m)].into_iter(), c + m, need), None);
+        // The nearest start of two.
+        assert_eq!(tail_holder([(c - 4 * m, 11 * m), (c, 6 * m)].into_iter(), c + m, need), Some((c, 6 * m)));
+    }
+
+    /// A new tail grows over the windows it overlaps while the whole stays
+    /// within the cap, and not over ones wholly inside or out of reach.
+    #[test]
+    fn a_new_tail_grows_over_the_windows_it_overlaps() {
+        use super::tail_merged;
+        let m = 1 << 20;
+        let c = 0x1_0000_0000;
+        // Tail [c, c+6M); the next cell's tail [c+4M, c+10M) overlaps it.
+        assert_eq!(tail_merged(&[(c + 4 * m, 6 * m)], c, 6 * m, 16 * m), (c, 10 * m));
+        // One below that overlaps: the start moves down.
+        assert_eq!(tail_merged(&[(c - 2 * m, 3 * m)], c, 6 * m, 16 * m), (c - 2 * m, 8 * m));
+        // Chains: the second overlaps only what the first brought in.
+        assert_eq!(tail_merged(&[(c + 9 * m, 2 * m), (c + 4 * m, 6 * m)], c, 6 * m, 16 * m), (c, 11 * m));
+        // Over the cap: left out.
+        assert_eq!(tail_merged(&[(c + 4 * m, 14 * m)], c, 6 * m, 16 * m), (c, 6 * m));
+        // Wholly inside, or not touching: nothing changes.
+        assert_eq!(tail_merged(&[(c + m, m), (c + 6 * m, m)], c, 6 * m, 16 * m), (c, 6 * m));
+    }
+
     /// A new window supersedes the shorter ones from its start only.
     #[test]
     fn a_longer_window_supersedes_the_shorter_ones_from_its_start() {
@@ -7291,7 +7396,7 @@ mod reuse_tests {
 /// ([`superseded`]) that nothing but the map holds, with their aliases.
 /// Under [`LOOSE`]'s write lock; the caller retires what comes back.
 fn let_go_superseded(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, start: u64, len: u64) -> Vec<Arc<Shadow>> {
-    let keys = if window_share() {
+    let keys = if window_share() || tail_share() {
         let end = start.saturating_add(len);
         let own = map.range((start, 0)..(end, 0)).filter(|(k, s)| own_key(k, s) && s.place.is_none()).map(|(k, _)| *k);
         inside(own, start, len)
@@ -7367,7 +7472,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| noted(shadow, address, end, unsized_ask);
     let choose = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
-        if unsized_ask && tails() {
+        if unsized_ask && tail_share() {
+            let (tail_start, tail_len) = tail_of(address, end, reach());
+            let need = tail_start + tail_len;
+            let back = tail_merge_most().max(WINDOW + reach());
+            let there = map
+                .range((address.saturating_sub(back), 0)..=(address, u64::MAX))
+                .filter(|(k, s)| own_key(k, s))
+                .map(|(k, _)| *k);
+            tail_holder(there, address, need).unwrap_or((tail_start, tail_len))
+        } else if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
         } else if any && fine() && !unsized_ask {
@@ -7396,6 +7510,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
         key
+    };
+    // A new tail takes in the windows it overlaps ([`tail_share`]).
+    let merged = unsized_ask && tail_share();
+    let (start, len) = if merged {
+        let most = tail_merge_most();
+        let near: Vec<(u64, u64)> = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            map.range((start.saturating_sub(most), 0)..(start.saturating_add(most), 0))
+                .filter(|(k, s)| own_key(k, s) && s.place.is_none())
+                .map(|(k, _)| *k)
+                .collect()
+        };
+        let grown = tail_merged(&near, start, len, most);
+        if grown != (start, len) {
+            TAIL_SHARED[0].fetch_add(1, Ordering::Relaxed);
+            TAIL_SHARED[1].fetch_add(grown.1 - len, Ordering::Relaxed);
+        }
+        grown
+    } else {
+        (start, len)
     };
     // A longer window from the same start holds the ask: taken, and found
     // under the ask's key from now on ([`window_reuse`]).
@@ -7521,7 +7655,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), made.clone());
         // The shorter windows from this start that nothing holds: every ask
         // of theirs takes this one from now on.
-        let superseded = if reuse { let_go_superseded(&mut map, start, len) } else { Vec::new() };
+        let superseded = if reuse || merged { let_go_superseded(&mut map, start, len) } else { Vec::new() };
         (made, superseded)
     };
     for shadow in superseded {
