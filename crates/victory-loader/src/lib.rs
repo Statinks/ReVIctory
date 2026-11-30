@@ -31,6 +31,12 @@ pub mod frame_rate;
 pub mod glass_ssr;
 #[cfg(windows)]
 mod minidump;
+/// The test that dumps this process (MiniDumpWriteDump suspends every other
+/// thread) and the test that loads a DLL take turns: a dump begun while
+/// another test thread holds Windows' loader lock waits for it for ever (the
+/// parallel test run hung so, 2026-11-30; each passes alone).
+#[cfg(test)]
+pub(crate) static LOADER_LOCK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;

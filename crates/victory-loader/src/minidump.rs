@@ -276,6 +276,7 @@ mod tests {
 
     #[test]
     fn a_dump_of_this_process_is_written_with_its_threads() {
+        let _turn = crate::LOADER_LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let blocked = std::sync::Arc::new(std::sync::Barrier::new(2));
         let other = blocked.clone();

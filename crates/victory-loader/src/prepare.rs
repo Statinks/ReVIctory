@@ -244,6 +244,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_assigns_static_tls_to_a_prepared_dll() {
+        let _turn = crate::LOADER_LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // Model a title DLL using our own linked image. Loading a DLL leaves
         // its assigned index intact; the executable-specific redirect resets it.
         let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
