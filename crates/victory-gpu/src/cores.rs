@@ -321,8 +321,9 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): no processors to ask for, but the
+    // priority still ([`uniform_priority`]).
+    if !asks(fast.is_empty(), uniform_priority()) {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -333,7 +334,35 @@ fn ask(what: &str, from: u32) {
     }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part_of(what)));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    if fast.is_empty() {
+        tracing::info!(what, of, "the thread's priority is raised on processors all alike (VICTORY_UNIFORM_PRIORITY=0: not)");
+    } else {
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    }
+}
+
+/// Whether the threads a frame waits for get their priority
+/// ([`lane_priority`]) where the processor has one kind of core and so no
+/// fast cores to ask for (`VICTORY_UNIFORM_PRIORITY`, on; `0`: as before,
+/// nothing asked there).
+///
+/// On such a processor (a 5800X3D, a 7800X3D, a 9800X3D: one efficiency
+/// class, one L3 size) `ask` returned before any priority was set: the
+/// submitting thread stayed "above normal" and its helpers "normal" while the
+/// title's eight job workers ran at "highest" on most of the processors. With
+/// it (Eazyves, Whiplash agents-corpus "[AMD] Performance", 2026-11-29: RX
+/// 9070 XT, 5800X3D, Series X 1440p, RT off, 13 runs ABAB at equal draws) a
+/// frame went 47.5 -> 45.2 ms and the card's idle time while the submitting
+/// thread worked 9.5 -> 5.4 ms. The selected processors stay cleared there
+/// (`settle` hands an empty set: all of them).
+fn uniform_priority() -> bool {
+    crate::toggled!("VICTORY_UNIFORM_PRIORITY")
+}
+
+/// Whether `ask` keeps the calling thread: always where there are fast cores,
+/// and with [`uniform_priority`] where there are none.
+fn asks(all_alike: bool, uniform: bool) -> bool {
+    !all_alike || uniform
 }
 
 /// Whether the title's threads run on any processor (`VICTORY_TITLE_FREE=1`;
@@ -883,6 +912,20 @@ mod tests {
         // Nothing fast (all alike): by class, as before.
         let (own, _) = one_core(&sets, &[]).unwrap();
         assert_eq!(own, vec![286, 287]);
+    }
+
+    #[test]
+    fn cores_all_alike_still_get_their_priority() {
+        // Fast cores: always kept. All alike: only with VICTORY_UNIFORM_PRIORITY.
+        assert!(asks(false, false) && asks(false, true));
+        assert!(asks(true, true));
+        assert!(!asks(true, false));
+        // What they then get: the submitting thread "highest", a helper "above
+        // normal", a thread beside the frame nothing.
+        assert_eq!(priority_of(part_of("victory-submit"), true), 2);
+        assert_eq!(priority_of(part_of("victory-heap-sync"), true), 1);
+        assert_eq!(priority_of(part_of("victory-relay"), true), 1);
+        assert_eq!(priority_of(part_of("victory-textures"), true), 0);
     }
 
     #[test]
