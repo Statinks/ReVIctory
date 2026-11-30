@@ -39,10 +39,11 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
-/// Patches `prepared` for the PC FSR upscaler at 4K with `preset` and loads
-/// AMD's DLL (and frame generation's, if asked for); the image cache folder
-/// of the patched image. `from_menu`: the profile is the menu's choice, so
-/// the version is too unless VICTORY_FSR_VERSION is set.
+/// Patches `prepared` for the PC FSR upscaler at 4K with `preset` (or at
+/// the wide display's output, `wide`) and loads AMD's DLL (and frame
+/// generation's, if asked for); the image cache folder of the patched
+/// image. `from_menu`: the profile is the menu's choice, so the version is
+/// too unless VICTORY_FSR_VERSION is set.
 #[cfg(windows)]
 fn use_fsr(
     prepared: &mut victory_loader::PreparedImage,
@@ -50,6 +51,7 @@ fn use_fsr(
     console: Console,
     cfg: &victory_core::Config,
     from_menu: bool,
+    wide: Option<(u32, u32)>,
 ) -> Result<std::path::PathBuf> {
     anyhow::ensure!(
         matches!(console, Console::SeriesX),
@@ -66,7 +68,18 @@ fn use_fsr(
         // No title code has run yet.
         unsafe { std::env::set_var("VICTORY_FSR_VERSION", version.trim()) };
     }
-    fsr_4k::prepare_fsr_4k(prepared, preset)?;
+    let output = wide.map_or(fsr_4k::STOCK_OUTPUT, |(w, h)| [w, h]);
+    let scene = fsr_4k::prepare_fsr_4k(prepared, preset, output)?;
+    if wide.is_some() {
+        println!(
+            "fsr            {} on the wide output: a {}x{} scene upscaled to {}x{}",
+            preset.name(),
+            scene[0],
+            scene[1],
+            output[0],
+            output[1]
+        );
+    }
     // Select the provider before the first lookup builds the import registry.
     victory_hle::modules::fidelityfx::use_host_dir(dir)
         .map_err(anyhow::Error::msg)
@@ -78,9 +91,66 @@ fn use_fsr(
         );
     }
     // SAFETY: Windows supports setting the environment across threads.
-    // No title code has run or queried DXGI yet.
+    // No title code has run or queried DXGI yet. (Also on a wide output:
+    // the display reported stays the 4K one the wide runs without FSR had;
+    // the title's own mode list, patched by the loader, sets its output.)
     unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
-    cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))
+    cfg.cache_subdir(&preset.image_dir(output))
+}
+
+/// The wide display patch (`VICTORY_DISPLAY_WIDE`, off by default; ported
+/// from avatarmanz-7900xtx 28bac9ab, after Kemerd/VIctory-NVIDIA-RT): `1`
+/// with `VICTORY_OUTPUT=3440x1440`, or the size itself
+/// (`VICTORY_DISPLAY_WIDE=3440x1440`), makes the title's output that wide at
+/// 1440 high (`victory_loader::resolution::wide_output`), so its camera,
+/// culling and motion vectors are made for it. With the PC FSR
+/// (`VICTORY_FSR_4K`) that output is FSR's, the scene at the preset's
+/// nearest even-sided scale. The interface plane (`VICTORY_UI_PLANE=1`) is
+/// kept 16:9 in the middle (`VICTORY_UI_LETTERBOX`, `16x9` unless set; `0`
+/// stretches it); without it the interface is stretched.
+///
+/// Checked once here, before anything reads it: a refused size ends the
+/// start instead of running the stock size. Then `VICTORY_DISPLAY_WIDE`
+/// holds the size, or is removed when off (`0` included), so the loader and
+/// victory-gpu read set as on.
+#[cfg(windows)]
+fn wide_display(console: Console) -> Result<Option<(u32, u32)>> {
+    let wide = std::env::var("VICTORY_DISPLAY_WIDE").ok();
+    let output = std::env::var("VICTORY_OUTPUT").ok();
+    let asked = victory_loader::resolution::wide_output(wide.as_deref(), output.as_deref()).map_err(|why| {
+        tracing::error!("display: {why}");
+        anyhow::anyhow!("{why}")
+    })?;
+    let Some((w, h)) = asked else {
+        // SAFETY: nothing else runs yet.
+        unsafe { std::env::remove_var("VICTORY_DISPLAY_WIDE") };
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        matches!(console, Console::SeriesX),
+        "VICTORY_DISPLAY_WIDE needs the Series X profile (the output patch is Series X's)"
+    );
+    // SAFETY: nothing else runs yet; the loader and victory-gpu read these
+    // later.
+    unsafe {
+        std::env::set_var("VICTORY_DISPLAY_WIDE", format!("{w}x{h}"));
+        std::env::set_var("VICTORY_OUTPUT", format!("{w}x{h}"));
+        // The interface is a 16:9 canvas; stretched over 21:9 or 32:9 it
+        // is too wide, so the wide path keeps it 16:9 in the middle.
+        if std::env::var_os("VICTORY_UI_LETTERBOX").is_none() {
+            std::env::set_var("VICTORY_UI_LETTERBOX", "16x9");
+        }
+    }
+    let plane = std::env::var_os("VICTORY_UI_PLANE").is_some_and(|v| v == "1");
+    let letterbox = std::env::var("VICTORY_UI_LETTERBOX").unwrap_or_default();
+    let interface = match (plane, letterbox.as_str()) {
+        (false, _) => "stretched over the whole width (no VICTORY_UI_PLANE=1)".to_owned(),
+        (true, "0") => "stretched over the whole width (VICTORY_UI_LETTERBOX=0)".to_owned(),
+        (true, ratio) => format!("kept at {ratio} in the middle (VICTORY_UI_LETTERBOX)"),
+    };
+    tracing::info!(width = w, height = h, plane, letterbox, "display: wide output (VICTORY_DISPLAY_WIDE)");
+    println!("display        wide {w}x{h} (VICTORY_DISPLAY_WIDE); the interface {interface}");
+    Ok(Some((w, h)))
 }
 
 #[cfg(windows)]
@@ -108,6 +178,7 @@ pub fn run(
         fsr = fsr_4k::FsrPreset::saved();
         fsr.is_some()
     };
+    let wide = wide_display(console)?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -120,7 +191,7 @@ pub fn run(
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let mut fsr_cache = None;
     if let Some(preset) = fsr {
-        match use_fsr(&mut prepared, preset, console, &cfg, from_menu) {
+        match use_fsr(&mut prepared, preset, console, &cfg, from_menu, wide) {
             Ok(cache) => fsr_cache = Some(cache),
             // The menu's choice for this start cannot be had (another console
             // mode, no DLL folder): the game's own upscaling, from an
@@ -376,9 +447,11 @@ pub fn run(
         unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // VICTORY_UPSCALER; each off without it). With the PC FSR only the wide
+    // display's output (VICTORY_DISPLAY_WIDE), whose scene scale the FSR
+    // patch already put in the image.
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    if execute && (fsr.is_none() || wide.is_some()) {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size, fsr.is_some()) };
