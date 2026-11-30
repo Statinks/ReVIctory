@@ -471,6 +471,7 @@ pub(crate) fn queued() -> u64 {
 pub(crate) fn behind_line(frames: f64) {
     if behind::on() {
         crate::list::thin::line(frames);
+        crate::holds::line(frames);
         behind::line(frames);
     }
 }

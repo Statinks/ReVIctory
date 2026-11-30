@@ -59,6 +59,7 @@ pub mod framegen;
 mod book;
 #[cfg(windows)]
 mod host;
+mod holds;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

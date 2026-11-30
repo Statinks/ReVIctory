@@ -132,9 +132,12 @@ impl Made {
     /// and so have the slots that threads which go through parts of a heap in
     /// step are at (with one of 512 by the slot's lowest bits, they stood 2 to
     /// 4 ms a frame of each in each other's way, run b5-small).
-    fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
+    #[track_caller]
+    fn lock(&self, index: u32) -> crate::holds::Held<std::sync::MutexGuard<'_, ()>> {
+        let line = std::panic::Location::caller().line();
         let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - self.bits);
-        crate::list::thin::locked(&self.locks[lock * self.spread], crate::list::thin::Cost::Slot)
+        let guard = crate::list::thin::locked(&self.locks[lock * self.spread], crate::list::thin::Cost::Slot);
+        crate::holds::Held::new(guard, crate::holds::Which::Slot, line)
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -1117,6 +1120,7 @@ fn default_kinds() -> bool {
 /// [`neutral_kinds`] 1D, 3D and cubes too, but no integer view); else a null
 /// one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let _part = crate::holds::PartTimer::new(crate::holds::Part::Neutral);
     const TEXTURE1D: u32 = 2;
     const TEXTURE1D_ARRAY: u32 = 3;
     const TEXTURE2D: u32 = 4;
@@ -1497,6 +1501,13 @@ fn holds_other(view: &View) -> bool {
 /// it). The old copy is watched as [`keep_moved`]'s are, and kept for
 /// [`keep_other_ms`] at most: another texture's look, but its own bytes, for
 /// no longer than that.
+/// `VICTORY_SLOT_PREFETCH`: a draw's buffer view has its host copy made
+/// before its slot's lock is taken ([`HostHeap::mirror`]). On; `0`: under the
+/// lock, as before.
+fn slot_prefetch() -> bool {
+    crate::toggled!("VICTORY_SLOT_PREFETCH")
+}
+
 fn keep_other() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_OTHER") {
@@ -2452,10 +2463,18 @@ pub(crate) struct TextureShards {
 
 impl TextureShards {
     /// Shards when sharded: lines of their own, 16 of them.
-    const BITS: u32 = 4;
+    /// 64 shards (`VICTORY_TEXTURE_SHARD_BITS=<0-8>`; 4, 16 shards, as
+    /// before). Whole-queue walks (`due`, the accounting and shown lines) hold
+    /// each shard while they go through its slots, and a translating thread
+    /// that wants that shard waits for the walk: 10.2 ms a frame of waits,
+    /// up to 11.2 ms each, with 24,000 slots queued (run 104406). A quarter
+    /// of the slots to a shard: each walk's hold a quarter as long, and a
+    /// quarter as likely to be in the way.
+    const BITS: u32 = 6;
 
     fn new(queued: &std::sync::Arc<Queued>) -> TextureShards {
-        Self::with_bits(queued, if crate::toggled!("VICTORY_TEXTURE_SHARDS") { Self::BITS } else { 0 })
+        let bits = std::env::var("VICTORY_TEXTURE_SHARD_BITS").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(Self::BITS, |b| b.min(8));
+        Self::with_bits(queued, if crate::toggled!("VICTORY_TEXTURE_SHARDS") { bits } else { 0 })
     }
 
     fn with_bits(queued: &std::sync::Arc<Queued>, bits: u32) -> TextureShards {
@@ -2468,9 +2487,12 @@ impl TextureShards {
 
     /// The shard of slot `index`, locked. Slots side by side (a table's) lie
     /// in different shards.
-    fn of(&self, index: u32) -> std::sync::MutexGuard<'_, TextureQueue> {
+    #[track_caller]
+    fn of(&self, index: u32) -> crate::holds::Held<std::sync::MutexGuard<'_, TextureQueue>> {
+        let line = std::panic::Location::caller().line();
         let shard = if self.bits == 0 { 0 } else { index.wrapping_mul(0x9E37_79B1) as usize >> (32 - self.bits) };
-        crate::list::thin::locked(&self.shards[shard], crate::list::thin::Cost::TextureQueue)
+        let guard = crate::list::thin::locked(&self.shards[shard], crate::list::thin::Cost::TextureQueue);
+        crate::holds::Held::new(guard, crate::holds::Which::TextureShard, line)
     }
 
     /// Every shard in turn, each locked while `f` looks at it.
@@ -3905,6 +3927,7 @@ impl HostHeap {
     /// again by each draw that reads the slot while it waits: answered from
     /// the watch then, without reading memory again.
     fn keep_safely(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> bool {
+        let _part = crate::holds::PartTimer::new(crate::holds::Part::KeepSafely);
         use std::sync::atomic::Ordering::Relaxed;
         use crate::texture::HeldThere;
         let own = std::ptr::from_ref(self) as usize;
@@ -4031,6 +4054,7 @@ impl HostHeap {
     /// one is shown ([`keep_other`]): watched as [`HostHeap::keep_safely`]'s,
     /// and for [`keep_other_ms`] at most.
     fn keep_other(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> bool {
+        let _part = crate::holds::PartTimer::new(crate::holds::Part::KeepOther);
         use std::sync::atomic::Ordering::Relaxed;
         if !keep_other() {
             return false;
@@ -4624,6 +4648,7 @@ impl HostHeap {
     /// what they were made from then, become null. None of their locks is
     /// held here; one made from another record meanwhile is left as it is.
     fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
+        let _part = crate::holds::PartTimer::new(crate::holds::Part::UnmakeStale);
         for (slot, key) in stale {
             if slot == index || key == 0 {
                 continue;
@@ -4755,6 +4780,7 @@ impl HostHeap {
     /// caller's to make null when it has let go of its own slot's lock
     /// ([`HostHeap::unmake_stale`]).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
+        let _part = crate::holds::PartTimer::new(crate::holds::Part::NoteBuffer);
         if self.sampler {
             return Vec::new();
         }
@@ -5505,6 +5531,23 @@ impl HostHeap {
         if tag != VIEW_TAG && !for_draw && self.made.get(index) == Some(0) {
             return None;
         }
+        // A draw's buffer view about to be made: its host copy is made (or
+        // found) before the slot's lock is taken, not under it
+        // (`VICTORY_SLOT_PREFETCH`, on; `0`: under it, as before). Making a
+        // copy waits for new memory to be mapped (26 s of a 17-minute run at
+        // `shadow.rs` `loose`, run 104406), and every translating thread that
+        // wants the slot meanwhile waits too: 42.7 ms a frame of slot-lock
+        // waits in that run, few and long. The view and the copy are the ones
+        // `make_twinned` takes under the lock: found there, not made again.
+        if for_draw
+            && tag == VIEW_TAG
+            && slot_prefetch()
+            && self.made.get(index) != Some(key)
+            && let Some(view) = view_at(i, generation)
+            && view.is_buffer()
+        {
+            let _ = buffer_copy(&view);
+        }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -5697,6 +5740,7 @@ impl HostHeap {
     /// that reads it makes it.
     /// `None`: not asked.
     fn known_now(&self, index: u32, view: &View) -> Option<crate::resource::There> {
+        let _part = crate::holds::PartTimer::new(crate::holds::Part::KnownNow);
         let View::Placed(false, resource, desc) = view else {
             return None;
         };
@@ -10372,6 +10416,7 @@ fn made_view_keep(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     keep: impl FnOnce(KeepIt<'_>),
 ) -> bool {
+    let _part = crate::holds::PartTimer::new(crate::holds::Part::MadeView);
     if !keep_lent() {
         return made_view(key, view, at, twin).map(|kept| keep(KeepIt::Owned(kept))).is_some();
     }
