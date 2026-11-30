@@ -14,7 +14,12 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+// The share of the output's width the interface fills (its aspect over the
+// output's, `ui_band`): 0 leaves both planes full-frame exactly as before;
+// below 1 the interface is kept at its own aspect in the middle and the
+// scene alone shows beside it.
+cbuffer Fit : register(b0) { float ui_fit; };
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -29,7 +34,15 @@ V vs(uint id : SV_VertexID) {
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float2 ouv = v.uv;
+    float inside = 1.0;
+    if (ui_fit > 0.0 && ui_fit < 1.0) {
+        // The centred ui_fit-wide band takes the interface's whole width;
+        // outside it the plane reads as absent.
+        ouv.x = (v.uv.x - 0.5) / ui_fit + 0.5;
+        inside = (ouv.x >= 0.0 && ouv.x <= 1.0) ? 1.0 : 0.0;
+    }
+    float4 o = over.SampleLevel(smooth_, ouv, 0) * inside;
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
@@ -41,6 +54,58 @@ float4 ps(V v) : SV_Target {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PLANES").is_none_or(|v| v != "0"))
+}
+
+/// The aspect the interface plane is kept at on a wider output
+/// (`VICTORY_UI_LETTERBOX=16x9`, or a bare ratio; `0`, unset or anything
+/// unparseable: none), read once. The runner sets `16x9` with the wide
+/// display patch (`VICTORY_DISPLAY_WIDE`) unless it is set. Ported from
+/// Kemerd/VIctory-NVIDIA-RT 3786a805 (`compose::ui_aspect`).
+pub(crate) fn ui_aspect() -> Option<f32> {
+    static ASPECT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *ASPECT.get_or_init(|| {
+        let aspect = std::env::var("VICTORY_UI_LETTERBOX").ok().and_then(|v| parse_aspect(&v));
+        if let Some(aspect) = aspect {
+            tracing::info!(aspect, "the interface plane is kept at this aspect in the middle of a wider output (VICTORY_UI_LETTERBOX)");
+        }
+        aspect
+    })
+}
+
+/// `16x9` or a bare ratio; a zero, negative, NaN or infinite one is none.
+fn parse_aspect(v: &str) -> Option<f32> {
+    let v = v.trim();
+    let aspect = match v.split_once(['x', 'X']) {
+        Some((w, h)) => w.trim().parse::<f32>().ok()? / h.trim().parse::<f32>().ok()?,
+        None => v.parse::<f32>().ok()?,
+    };
+    (aspect.is_finite() && aspect > 0.0).then_some(aspect)
+}
+
+/// The pixels of a `width` x `height` output the interface fills when it is
+/// kept at its aspect: (left, band width). `None` when no aspect is asked
+/// for, or the output is not wider than it.
+pub(crate) fn ui_band(width: u32, height: u32) -> Option<(u32, u32)> {
+    band(ui_aspect()?, width, height)
+}
+
+/// The band maths on its own (rounded to whole pixels, centred); an output
+/// no wider than the band has nothing to keep apart.
+fn band(aspect: f32, width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || !aspect.is_finite() || aspect <= 0.0 {
+        return None;
+    }
+    let band = ((height as f32 * aspect).round() as u32).max(1);
+    if band >= width {
+        return None;
+    }
+    Some(((width - band) / 2, band))
+}
+
+/// The shader's `ui_fit` for an output: the band's share of the width, 0
+/// (the original path) without one.
+fn fit(band: Option<(u32, u32)>, width: u32) -> f32 {
+    band.map_or(0.0, |(_, band)| band as f32 / width as f32)
 }
 
 pub(crate) struct Composer {
@@ -137,6 +202,24 @@ impl Composer {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
+        // The interface's band on this output (`VICTORY_UI_LETTERBOX`), 0
+        // to leave the shader on its original path.
+        let fit = fit(ui_band(width, height), width);
+        self.record_fitted(host, slot, list, planes, back, (width, height), fit)
+    }
+
+    /// [`Self::record`] with the interface's share of the width given.
+    #[allow(clippy::too_many_arguments)]
+    fn record_fitted(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        fit: f32,
+    ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -180,7 +263,8 @@ impl Composer {
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstant(0, fit.to_bits(), 0);
+            list.SetGraphicsRootDescriptorTable(1, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -333,5 +417,113 @@ mod tests {
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
         }
+    }
+
+    /// The wide display's band: on a 4x1 output with `ui_fit` 0.5 the
+    /// interface (opaque blue) fills the middle two pixels and the scene
+    /// (half red) alone the outer two.
+    #[test]
+    fn keeps_the_interface_in_the_middle_band_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping display-plane band readback: no D3D12 device");
+            return;
+        };
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut compositor = Composer::new(host, format).unwrap();
+        let list = host.new_list().unwrap();
+        let texture = |width: u64| -> ID3D12Resource {
+            let mut resource = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap()
+            };
+            resource.unwrap()
+        };
+        let (base, overlay, output) = (texture(1), texture(2), texture(4));
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let cmds = &list.list;
+        unsafe {
+            cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &[0.5, 0.0, 0.0, 1.0], None);
+            cmds.ClearRenderTargetView(host.rtv(Some(&overlay), None), &[0.0, 0.0, 1.0, 1.0], None);
+            cmds.ResourceBarrier(&[
+                crate::host::transition(&base, target, read),
+                crate::host::transition(&overlay, target, read),
+            ]);
+            compositor
+                .record_fitted(host, 0, cmds, [(&base, format), (&overlay, format)], &output, (4, 1), 0.5)
+                .unwrap();
+            cmds.ResourceBarrier(&[crate::host::transition(&output, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+            let pixels: [u8; 16] = std::slice::from_raw_parts(start, 16).try_into().unwrap();
+            buffer.Unmap(0, None);
+            let red = [128, 0, 0, 255];
+            let blue = [0, 0, 255, 255];
+            let expected: Vec<u8> = [red, blue, blue, red].concat();
+            for (actual, expected) in pixels.iter().zip(expected) {
+                assert!(actual.abs_diff(expected) <= 1, "unexpected band composite {pixels:?}");
+            }
+            eprintln!("D3D12 display-plane band readback RGBA: {pixels:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::{band, fit, parse_aspect};
+
+    const WIDE: f32 = 16.0 / 9.0;
+
+    #[test]
+    fn centres_the_interface_on_a_wider_output() {
+        assert_eq!(band(WIDE, 3440, 1440), Some((440, 2560)));
+        assert_eq!(band(WIDE, 5120, 1440), Some((1280, 2560)));
+        assert!((fit(band(WIDE, 3440, 1440), 3440) - 2560.0 / 3440.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn leaves_a_16_9_output_alone() {
+        assert_eq!(band(WIDE, 2560, 1440), None);
+        assert_eq!(band(WIDE, 1920, 1440), None);
+        assert_eq!(fit(band(WIDE, 2560, 1440), 2560), 0.0);
+        assert_eq!(fit(None, 3440), 0.0);
+    }
+
+    #[test]
+    fn reads_the_letterbox_switch() {
+        assert_eq!(parse_aspect("16x9"), Some(WIDE));
+        assert_eq!(parse_aspect(" 16 X 9 "), Some(WIDE));
+        assert_eq!(parse_aspect("1.7778"), Some(1.7778));
+        for none in ["0", "", "-1", "16x0", "nan", "wide"] {
+            assert_eq!(parse_aspect(none), None, "{none}");
+        }
+        assert_eq!(band(0.0, 3440, 1440), None);
+        assert_eq!(band(f32::NAN, 3440, 1440), None);
+        assert_eq!(band(WIDE, 0, 1440), None);
     }
 }

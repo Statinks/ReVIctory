@@ -40,6 +40,8 @@
 
 use crate::frame_rate::Patched;
 
+mod ui_plane;
+
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 
@@ -79,7 +81,7 @@ fn parse_size(spec: &str) -> Option<(u32, u32)> {
 /// 685f4c08, 3786a805): an output wider than 16:9 at 1440 high, 3440x1440
 /// (21:9) or 5120x1440 (32:9), so that the title's own camera, culling and
 /// motion vectors are made for the wide picture. The interface stays 16:9
-/// only on its own plane (`VICTORY_UI_PLANE=1`, `ui_plane`), composed into
+/// only on its own plane (`VICTORY_UI_PLANE=1`, [`ui_plane`]), composed into
 /// a centred band (victory-gpu's `compose::ui_band`); else it is stretched.
 ///
 /// Only 1440 high, as Kemerd's patch: 2560x1080 or 16:10 are refused.
@@ -464,9 +466,51 @@ pub unsafe fn apply_asked(base: usize, size: usize, pc_fsr: bool) {
         }
     }
     if let Some((w, h)) = output {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        // The interface on its own plane (VICTORY_UI_PLANE=1, `ui_plane`):
+        // the pool grows with the scene (for a wide one, counted in tiled
+        // scanout buffers), and the sizes' code goes to the padding. Only
+        // when every site is the title's.
+        let pool = if wide { ui_plane::wide_pool_for((w, h)) } else { ui_plane::pool_for((w, h)) };
+        let wanted = std::env::var_os("VICTORY_UI_PLANE").is_some_and(|v| v == "1");
+        let separate = ui_plane::requested_any(
+            (w, h),
+            wide,
+            std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+            std::env::var_os("VICTORY_PLANES").as_deref(),
+        ) && {
+            // SAFETY: the caller's promise.
+            unsafe {
+                [&OUTPUT, &POOL_CHECK, &ui_plane::POOL, &ui_plane::CAVE]
+                    .iter()
+                    .all(|site| matches(base, size, site) == Patched::Done)
+                    && write(base, size, &POOL_CHECK, &pool_check_code()) == Patched::Done
+                    && write(base, size, &ui_plane::POOL, &pool) == Patched::Done
+                    && write(base, size, &ui_plane::CAVE, &ui_plane::cave_code(w, h)) == Patched::Done
+            }
+        };
+        if wanted && !separate {
+            tracing::warn!(output = ?(w, h), wide, "resolution: VICTORY_UI_PLANE=1 not applied (not a 16:9 size under 3840x2160 nor a wide one with VICTORY_DISPLAY_WIDE, VICTORY_PLANES=0, or the title's bytes differ)");
+            println!("resolution: VICTORY_UI_PLANE=1 not applied at {w}x{h}");
+        }
+        if wide && !separate {
+            // The title's interface is drawn into the scene's picture: it
+            // is stretched over the whole width.
+            tracing::warn!(output = ?(w, h), "resolution: a wide output without the interface plane: the interface is stretched over the whole width (VICTORY_UI_PLANE=1 keeps it 16:9 in the middle)");
+            println!("resolution: wide {w}x{h} without VICTORY_UI_PLANE=1: the interface is stretched");
+            let single = ui_plane::wide_single_pool_for((w, h));
+            if u32::from_le_bytes(single) > 64 << 20 {
+                asked.push((&ui_plane::POOL, single.to_vec(), format!("{} MiB for two {w}x{h} buffers", u32::from_le_bytes(single) >> 20)));
+            }
+        }
+        if separate {
+            let pool = u32::from_le_bytes(pool) >> 20;
+            let wide = if wide { ", wide display" } else { "" };
+            asked.push((&OUTPUT, ui_plane::jump_code(), format!("{w}x{h} scene, 3840x2160 interface, {pool} MiB pool{wide}")));
+        } else {
+            asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+            if (w, h) != (3840, 2160) {
+                asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            }
         }
     }
     if !pc_fsr {
