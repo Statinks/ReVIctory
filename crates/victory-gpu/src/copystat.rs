@@ -1157,18 +1157,25 @@ fn log_memory() {
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
     let reused = crate::shadow::window_reused();
+    let (shared, sharing) = crate::shadow::window_shared();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); since the start {} asks \
          took a longer window from their start instead of {:.0} MB of their own, and {} shorter windows \
-         ({:.0} MB) went when a longer one was made (VICTORY_WINDOW_REUSE); host lists never \
-         reset since they were made: {}",
+         ({:.0} MB) went when a longer one was made (VICTORY_WINDOW_REUSE); {} asks took a window from \
+         a lower start instead of {:.0} MB of their own, and {} of the windows that went ({:.0} MB) were \
+         from another start (VICTORY_WINDOW_SHARE={}); host lists never reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         reused[0],
         mb(reused[1]),
         reused[2],
         mb(reused[3]),
+        shared[0],
+        mb(shared[1]),
+        shared[2],
+        mb(shared[3]),
+        u8::from(sharing),
         lists[3],
     );
     if memory_categories() {
