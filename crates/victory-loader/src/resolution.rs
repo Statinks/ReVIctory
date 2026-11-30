@@ -43,21 +43,162 @@ use crate::frame_rate::Patched;
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 
-/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
+/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`], or with the wide switch on
+/// ([`wide_on`]) a wide size ([`parse_wide`]). `None` if unset or not one
 /// (said why).
 pub fn asked_output() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_OUTPUT").ok()?;
-    let size = parse_output(&spec);
+    let wide = wide_on();
+    let size = if wide { parse_wide(&spec) } else { parse_output(&spec) };
     if size.is_none() {
-        eprintln!("VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160");
+        let why = if wide {
+            format!("VICTORY_OUTPUT={spec} refused by the wide display patch (VICTORY_DISPLAY_WIDE): {WIDE_SIZES}")
+        } else if parse_wide(&spec).is_some() {
+            format!("VICTORY_OUTPUT={spec}: a wide size; set VICTORY_DISPLAY_WIDE=1 for it")
+        } else {
+            format!("VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160")
+        };
+        tracing::warn!("resolution: {why}");
+        eprintln!("VIctory: {why}");
     }
     size
 }
 
 pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
-    let (w, h) = spec.trim().split_once(['x', 'X'])?;
-    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    let size = parse_size(spec)?;
     MODES.contains(&size).then_some(size)
+}
+
+fn parse_size(spec: &str) -> Option<(u32, u32)> {
+    let (w, h) = spec.trim().split_once(['x', 'X'])?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// The wide display patch (`VICTORY_DISPLAY_WIDE`; ported from the
+/// avatarmanz fork 28bac9ab/ce44132e, itself after Kemerd/VIctory-NVIDIA-RT
+/// 685f4c08, 3786a805): an output wider than 16:9 at 1440 high, 3440x1440
+/// (21:9) or 5120x1440 (32:9), so that the title's own camera, culling and
+/// motion vectors are made for the wide picture. The interface stays 16:9
+/// only on its own plane (`VICTORY_UI_PLANE=1`, `ui_plane`), composed into
+/// a centred band (victory-gpu's `compose::ui_band`); else it is stretched.
+///
+/// Only 1440 high, as Kemerd's patch: 2560x1080 or 16:10 are refused.
+pub const WIDE_HEIGHT: u32 = 1440;
+/// What [`parse_wide`] takes, for the refusals' log lines.
+pub const WIDE_SIZES: &str = "a wide output is 1440 high and 2560 to 7680 wide in steps of 8 (3440x1440, 5120x1440); 2560x1080 and 16:10 are not possible";
+
+/// A wide size: `<w>x1440`, `w` from 2560 to 7680 and a multiple of 8.
+pub fn parse_wide(spec: &str) -> Option<(u32, u32)> {
+    let (w, h) = parse_size(spec)?;
+    (h == WIDE_HEIGHT && (2560..=7680).contains(&w) && w % 8 == 0).then_some((w, h))
+}
+
+/// The output the wide switch asks for, from the values of
+/// `VICTORY_DISPLAY_WIDE` and `VICTORY_OUTPUT`: `Ok(None)` when the switch
+/// is off (unset, empty or `0`); `1` takes `VICTORY_OUTPUT`'s size, a size
+/// (Kemerd's form, `5120x1440`) is the output and must agree with
+/// `VICTORY_OUTPUT` if that is set. An error says what is refused.
+pub fn wide_output(wide: Option<&str>, output: Option<&str>) -> Result<Option<(u32, u32)>, String> {
+    let Some(wide) = wide.map(str::trim).filter(|w| !w.is_empty() && *w != "0") else {
+        return Ok(None);
+    };
+    let checked = |name: &str, spec: &str| {
+        parse_wide(spec).ok_or_else(|| format!("{name}={spec} refused by the wide display patch: {WIDE_SIZES}"))
+    };
+    match (wide, output) {
+        ("1", Some(output)) => checked("VICTORY_OUTPUT", output).map(Some),
+        ("1", None) => Err(format!("VICTORY_DISPLAY_WIDE=1 needs VICTORY_OUTPUT=<width>x1440 ({WIDE_SIZES})")),
+        (size, output) => {
+            let size = checked("VICTORY_DISPLAY_WIDE", size)?;
+            match output.map(|o| (o, parse_size(o))) {
+                Some((o, found)) if found != Some(size) => Err(format!(
+                    "VICTORY_DISPLAY_WIDE={}x{} and VICTORY_OUTPUT={o} disagree",
+                    size.0, size.1
+                )),
+                _ => Ok(Some(size)),
+            }
+        }
+    }
+}
+
+/// The title's own display mode list (+0x615c0c0, 16 bytes a mode: width,
+/// height, refresh 60/1), its 2560x1440 entry. The title sizes its display
+/// planes and its window from the mode of this list it matches the
+/// settings' size to, not from the settings' size itself: the first wide
+/// run (3440x1440, without this) drew the scene at 2/3 of 3440x1440 but its
+/// window and presented planes stayed 2560x1440. With the wide switch this
+/// entry becomes the wide size, so the list's 1440-high mode is the output
+/// and display and scene agree. The 3840x2160 entry (+0x615c100, which the
+/// PC FSR profile compares, `fsr_4k::STOCK_SDR_MODE`) stays as it is.
+pub const WIDE_MODE: Site = Site {
+    at: 0x615c0f0,
+    what: "the title's 2560x1440 display mode",
+    bytes: &[0x00, 0x0a, 0, 0, 0xa0, 0x05, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0],
+};
+
+/// What goes at [`WIDE_MODE`] for a wide output: its width and height (the
+/// refresh rate stays).
+pub fn wide_mode_code(width: u32, height: u32) -> Vec<u8> {
+    let mut c = width.to_le_bytes().to_vec();
+    c.extend(height.to_le_bytes());
+    c
+}
+
+/// The scene sizes of a `width` x `height` output whose sides are both even
+/// and of the output's exact shape, from the smallest height up to `height`,
+/// with the scale that gives each: the title (its own upscaler, +0x7e9440,
+/// and FidelityFX's render size, +0x28ef680) multiplies in f32 and truncates
+/// (`vcvttss2si`), so the scale is a tenth of a row above the exact ratio
+/// and each size is checked to come out of that arithmetic. For 3440x1440
+/// the heights are the multiples of 36 (the width 43/18 of it).
+///
+/// Odd sides are what this avoids: at 2/3 a 3440-wide output gives a
+/// 2293.3-wide scene, truncated to 2293, and the title's half-size targets
+/// came out 1146 and 1147 wide in the same run, with a white picture.
+pub fn even_scenes(width: u32, height: u32) -> impl Iterator<Item = (f32, (u32, u32))> {
+    (2..=height).step_by(2).filter_map(move |h| {
+        let w = u64::from(width) * u64::from(h);
+        if w % u64::from(height) != 0 || (w / u64::from(height)) % 2 != 0 {
+            return None;
+        }
+        let w = (w / u64::from(height)) as u32;
+        let scale = if h == height { 1.0 } else { (h as f32 + 0.1) / height as f32 };
+        let scene = ((width as f32 * scale) as u32, (height as f32 * scale) as u32);
+        (scene == (w, h)).then_some((scale, scene))
+    })
+}
+
+/// The title's own render scale for a wide output when
+/// `VICTORY_RENDER_SCALE` does not say: the smallest scale from 2/3 up of
+/// [`even_scenes`] (2322x972 for 3440x1440). Not under 2/3: the title's
+/// largest render size is max(2/3, scale) (+0x94), which would stay 2293
+/// wide. `None` for a width that has no such scale before 1.0 (none of
+/// [`parse_wide`]'s).
+pub fn wide_render_scale(width: u32, height: u32) -> Option<(f32, (u32, u32))> {
+    let first = (height * 2).div_ceil(3);
+    even_scenes(width, height).find(|&(scale, (_, h))| h >= first && scale < 1.0)
+}
+
+/// The scene for the PC FSR upscaler on a wide output at a preset's
+/// `ratio` (2/3 quality, 1/1.7 balanced, 1/2 performance): of
+/// [`even_scenes`] under the output, the one whose height is nearest
+/// `height * ratio` (the larger on a tie). For 3440x1440: quality 2322x972,
+/// balanced 2064x864, performance 1720x720.
+pub fn wide_fsr_scene(width: u32, height: u32, ratio: f32) -> Option<(f32, (u32, u32))> {
+    let want = f64::from(height) * f64::from(ratio);
+    even_scenes(width, height)
+        .filter(|&(scale, _)| scale < 1.0)
+        .min_by(|a, b| {
+            let off = |s: &(f32, (u32, u32))| (f64::from(s.1.1) - want).abs();
+            off(a).total_cmp(&off(b)).then(b.1.1.cmp(&a.1.1))
+        })
+}
+
+/// Whether the wide switch is on in this process. The runner checks it
+/// first (`wide_output`) and then leaves `VICTORY_DISPLAY_WIDE` set to the
+/// size, or removes it, so here and in victory-gpu set means on.
+pub fn wide_on() -> bool {
+    std::env::var_os("VICTORY_DISPLAY_WIDE").is_some()
 }
 
 /// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
@@ -292,26 +433,54 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
+/// `pc_fsr`: the image was patched for the PC FSR upscaler
+/// (`VICTORY_FSR_4K`, the runner's `fsr_4k`), which picks renderer 7 and
+/// sets the scene's scale itself. Then only the wide display's output
+/// (`VICTORY_DISPLAY_WIDE`) is applied here, nothing without it, and none
+/// of the scale or upscaler switches (they would undo or fight its patch).
+///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize, pc_fsr: bool) {
+    let wide = wide_on();
+    if pc_fsr && !wide {
+        return;
+    }
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
+    let output = asked_output();
+    // The wide output's own mode in the title's list, and a scene scale of
+    // even sides (see `WIDE_MODE`, `wide_render_scale`; with the PC FSR the
+    // runner put the scale in the image).
+    let mut wide_scale = None;
+    if let Some((w, h)) = output.filter(|_| wide) {
+        asked.push((&WIDE_MODE, wide_mode_code(w, h), format!("{w}x{h}")));
+        if !pc_fsr && std::env::var_os("VICTORY_RENDER_SCALE").is_none() {
+            wide_scale = wide_render_scale(w, h);
+            if let Some((scale, (sw, sh))) = wide_scale {
+                tracing::info!(scale, scene = ?(sw, sh), "resolution: wide output: the scene at even sides near 2/3 (VICTORY_RENDER_SCALE sets another)");
+            }
+        }
+    }
+    if let Some((w, h)) = output {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
-    if let Some(s) = asked_render_scale() {
-        asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
-    }
-    if let Some(s) = asked_ffx_scale() {
-        asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
-    }
-    if let Some(kind) = asked_upscaler() {
-        asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    if !pc_fsr {
+        if let Some(s) = asked_render_scale() {
+            asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
+        } else if let Some((s, (sw, sh))) = wide_scale {
+            asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}: a {sw}x{sh} scene, wide display")));
+        }
+        if let Some(s) = asked_ffx_scale() {
+            asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
+        }
+        if let Some(kind) = asked_upscaler() {
+            asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+        }
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
@@ -341,6 +510,92 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+    }
+
+    /// Kemerd's sizes: 1440 high, 2560 to 7680 wide in steps of 8.
+    #[test]
+    fn wide_sizes() {
+        assert_eq!(parse_wide("3440x1440"), Some((3440, 1440)));
+        assert_eq!(parse_wide(" 5120 X 1440 "), Some((5120, 1440)));
+        assert_eq!(parse_wide("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_wide("7680x1440"), Some((7680, 1440)));
+        for bad in ["", "3440", "2560x1080", "3440x1080", "1920x1440", "3441x1440", "7688x1440", "3840x2400", "widex1440", "3440x1440x2"] {
+            assert_eq!(parse_wide(bad), None, "{bad}");
+        }
+        // Without the switch a wide size is not one of the title's modes.
+        assert_eq!(parse_output("3440x1440"), None);
+    }
+
+    /// The wide mode replaces the title's 2560x1440 entry, nothing else,
+    /// and lies before the 3840x2160 entry the PC FSR profile compares.
+    #[test]
+    fn the_wide_mode_entry() {
+        let b = WIDE_MODE.bytes;
+        assert_eq!(b[..4], 2560u32.to_le_bytes());
+        assert_eq!(b[4..8], 1440u32.to_le_bytes());
+        assert_eq!(b[8..12], 60u32.to_le_bytes());
+        assert_eq!(b[12..], 1u32.to_le_bytes());
+        let c = wide_mode_code(3440, 1440);
+        assert_eq!(c.len(), 8);
+        assert_eq!(c[..4], 3440u32.to_le_bytes());
+        assert_eq!(c[4..], 1440u32.to_le_bytes());
+        assert_eq!(WIDE_MODE.at + WIDE_MODE.bytes.len(), 0x615c100, "the 4K entry follows untouched");
+        assert_eq!((WIDE_MODE.at - 0x615c0c0) / 16, 3, "the fourth of MODES");
+        assert_eq!(MODES[3], (2560, 1440));
+    }
+
+    /// Even scene sides from 2/3 up, as the title truncates them in f32.
+    #[test]
+    fn the_wide_scene_scale() {
+        assert_eq!(wide_render_scale(3440, 1440).map(|s| s.1), Some((2322, 972)));
+        assert_eq!(wide_render_scale(5120, 1440).map(|s| s.1), Some((3456, 972)));
+        for w in (2560..=7680).step_by(8) {
+            let (scale, (sw, sh)) = wide_render_scale(w, 1440).unwrap_or_else(|| panic!("{w}"));
+            assert!(scale >= 2.0 / 3.0 && scale < 1.0, "{w}: {scale}");
+            assert_eq!(((w as f32 * scale) as u32, (1440f32 * scale) as u32), (sw, sh), "{w}");
+            assert!(sw % 2 == 0 && sh % 2 == 0, "{w}: {sw}x{sh}");
+            assert_eq!(u64::from(sw) * 1440, u64::from(w) * u64::from(sh), "{w}: the output's shape");
+        }
+        assert_eq!(wide_render_scale(2560, 1440).map(|s| s.1), Some((1728, 972)));
+        // Native: 1.0 exactly, the output itself.
+        assert_eq!(even_scenes(3440, 1440).last(), Some((1.0, (3440, 1440))));
+        // For 3440x1440 the even heights are the multiples of 36.
+        assert!(even_scenes(3440, 1440).all(|(_, (w, h))| h % 36 == 0 && w == h / 18 * 43));
+    }
+
+    /// The PC FSR presets' scenes on a wide output: even sides nearest the
+    /// preset's ratio, out of the title's f32 multiply-and-truncate.
+    #[test]
+    fn the_wide_fsr_scenes() {
+        let scene = |r: f32| wide_fsr_scene(3440, 1440, r).map(|s| s.1);
+        assert_eq!(scene(2.0 / 3.0), Some((2322, 972)));
+        assert_eq!(scene(1.0 / 1.7), Some((2064, 864)));
+        assert_eq!(scene(0.5), Some((1720, 720)));
+        assert_eq!(wide_fsr_scene(5120, 1440, 0.5).map(|s| s.1), Some((2560, 720)));
+        for w in (2560..=7680).step_by(8) {
+            for r in [2.0 / 3.0, 1.0 / 1.7, 0.5] {
+                let (scale, (sw, sh)) = wide_fsr_scene(w, 1440, r).unwrap_or_else(|| panic!("{w} {r}"));
+                assert!(scale < 1.0);
+                assert_eq!(((w as f32 * scale) as u32, (1440f32 * scale) as u32), (sw, sh), "{w} {r}");
+                assert!(sw % 2 == 0 && sh % 2 == 0, "{w}: {sw}x{sh}");
+                assert!((f64::from(sh) - 1440.0 * f64::from(r)).abs() <= 180.0, "{w} {r}: {sh}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wide_switch_and_the_output_agree() {
+        assert_eq!(wide_output(None, Some("2560x1440")), Ok(None));
+        assert_eq!(wide_output(Some("0"), Some("3440x1440")), Ok(None));
+        assert_eq!(wide_output(Some(""), None), Ok(None));
+        assert_eq!(wide_output(Some("1"), Some("3440x1440")), Ok(Some((3440, 1440))));
+        assert_eq!(wide_output(Some("5120x1440"), None), Ok(Some((5120, 1440))));
+        assert_eq!(wide_output(Some("3440x1440"), Some("3440X1440")), Ok(Some((3440, 1440))));
+        assert!(wide_output(Some("1"), None).is_err());
+        assert!(wide_output(Some("1"), Some("2560x1080")).unwrap_err().contains("2560x1080 refused"));
+        assert!(wide_output(Some("2560x1080"), None).is_err());
+        assert!(wide_output(Some("3440x1440"), Some("2560x1440")).unwrap_err().contains("disagree"));
+        assert!(wide_output(Some("on"), Some("3440x1440")).is_err());
     }
 
     /// The calls and loads in the bytes compared are the ones the
