@@ -25,6 +25,11 @@ const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// The PC's free physical memory now, bytes (0 if it cannot be read).
+fn physical_free() -> u64 {
+    memory_status().map_or(0, |s| s.ullAvailPhys)
+}
+
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -131,12 +136,20 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    // The working-set trim (`trim`, VICTORY_TRIM) runs whether or not the
+    // budgets of this module are on: ported from KyleS98/VIctory-Neo 87f89c5,
+    // whose sweep calls it unconditionally (revictory-mega's runs leave
+    // VICTORY_RESIDENCY off; run 031948 fell to 791 MB free).
     if !on() {
+        if let Some(status) = memory_status() {
+            trim::look(status.ullAvailPhys, status.ullTotalPhys);
+        }
         return;
     }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    trim::look(physical, status.ullTotalPhys);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -190,6 +203,114 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// The process's cold memory is handed back to Windows when the PC runs short of memory
+/// (`VICTORY_TRIM=0`: never; `VICTORY_TRIM_MB=<n>`: below that many MB free, in place of a
+/// tenth of the PC's memory, 3 GiB at least and 8 GiB at most).
+///
+/// Most of what the process holds in memory it does not touch. Measured on 2026-11-29 (RTX 3090
+/// Ti, 64 GB, the prologue at 2560x1440 with frame generation): a working set of 40.0 GB with
+/// 5.0 GB of the PC's memory left; emptied once from outside, 2.3 GB, and 3.8 GB half a minute
+/// later with the game running on, the PC's available memory at 24.5 GB and no frame of the
+/// seconds after over 62 ms (as before it). What lay there: 13.1 GB of the display driver's own
+/// shader cache files, mapped by it and read at the start; the title's heaps and pages as it
+/// left them; our own heaps; windows of title memory nothing reads again.
+///
+/// Windows takes such pages itself when memory runs out, but late, and then from every program
+/// at once: on that PC a play session with more held by other programs ran down to 2.6 GB free
+/// and stood still for 16.8 s. So the layer does it for its own process first, on a thread of
+/// its own: what is taken stays valid (a page touched again comes back without the disk while
+/// it is still in memory), pages locked for the card are not taken, and nothing the title or
+/// the layer reads changes.
+///
+/// It is done again no sooner than half a minute later, and two minutes later when the last
+/// one gave back less than 512 MB (the memory is then held by others, or in use).
+mod trim {
+    use super::{GIB, MIB};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    /// When the last one ended (coarse ms; 0: none yet), and what it gave back, bytes.
+    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// The line in bytes under which memory is short on a PC of `total` bytes; `None`: off.
+    pub(super) fn line(total: u64, off: bool, mb: Option<u64>) -> Option<u64> {
+        if off {
+            return None;
+        }
+        Some(mb.map_or((total / 10).clamp(3 * GIB, 8 * GIB), |mb| mb * MIB))
+    }
+
+    fn asked(total: u64) -> Option<u64> {
+        static ASKED: OnceLock<(bool, Option<u64>)> = OnceLock::new();
+        let (off, mb) = *ASKED.get_or_init(|| {
+            (
+                std::env::var_os("VICTORY_TRIM").is_some_and(|v| v == "0"),
+                std::env::var("VICTORY_TRIM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()),
+            )
+        });
+        line(total, off, mb)
+    }
+
+    /// How long after a trim that gave back `gave` bytes the next may come, ms.
+    pub(super) fn rest(gave: u64) -> u64 {
+        if gave < 512 * MIB { 120_000 } else { 30_000 }
+    }
+
+    fn working_set() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        c.WorkingSetSize as u64
+    }
+
+    /// Asked once a second with the PC's free and whole memory.
+    pub(super) fn look(physical: u64, total: u64) {
+        let Some(line) = asked(total) else { return };
+        if physical >= line {
+            return;
+        }
+        let now = crate::host::coarse_ms();
+        let last = LAST[0].load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < rest(LAST[1].load(Ordering::Relaxed)) {
+            return;
+        }
+        if BUSY.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("victory-trim".into()).spawn(move || {
+            use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let (set, began) = (working_set(), std::time::Instant::now());
+            // SAFETY: our own process; the call takes pages out of its working set and changes
+            // nothing they hold.
+            let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
+            let took = began.elapsed().as_millis();
+            let free = super::physical_free();
+            let gave = free.saturating_sub(physical);
+            tracing::warn!(
+                target: "victory_gpu::memory",
+                "the PC ran short of memory ({} MB free, under the line of {} MB): the process's memory it does not touch \
+                 was handed back in {took} ms (VICTORY_TRIM=0: not done): {} -> {} MB in the working set, {} MB free now{}",
+                physical / MIB,
+                line / MIB,
+                set / MIB,
+                working_set() / MIB,
+                free / MIB,
+                if ok { "" } else { "; Windows refused" }
+            );
+            LAST[1].store(gave, Ordering::Relaxed);
+            LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+            BUSY.store(false, Ordering::Relaxed);
+        });
+        if spawned.is_err() {
+            BUSY.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +350,19 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn memory_is_short_below_a_tenth_of_the_pc_within_three_and_eight_gib() {
+        use super::trim::{line, rest};
+        assert_eq!(line(64 * GIB, false, None), Some(64 * GIB / 10));
+        assert_eq!(line(16 * GIB, false, None), Some(3 * GIB));
+        assert_eq!(line(32 * GIB, false, None), Some(32 * GIB / 10));
+        assert_eq!(line(128 * GIB, false, None), Some(8 * GIB));
+        assert_eq!(line(64 * GIB, false, Some(12_000)), Some(12_000 * MIB));
+        assert_eq!(line(64 * GIB, true, Some(12_000)), None);
+        // A trim that gave back little is not repeated for two minutes.
+        assert_eq!(rest(100 * MIB), 120_000);
+        assert_eq!(rest(4 * GIB), 30_000);
     }
 }
