@@ -1501,6 +1501,16 @@ fn holds_other(view: &View) -> bool {
 /// it). The old copy is watched as [`keep_moved`]'s are, and kept for
 /// [`keep_other_ms`] at most: another texture's look, but its own bytes, for
 /// no longer than that.
+/// `VICTORY_KEEP_AHEAD`: whether a moved texture's slot keeps showing it
+/// ([`HostHeap::keep_safely`], which reads the texture's bytes at both places)
+/// is worked out before the slot's lock is taken, and answered from what it
+/// noted under it. On; `0`: under the lock, as before. Run 113740 (lock-fix
+/// build, `VICTORY_LOCK_HOLDS`): one such look held a slot lock 385 ms, and
+/// the longest wait for a slot lock was 381 ms.
+fn keep_ahead() -> bool {
+    crate::toggled!("VICTORY_KEEP_AHEAD")
+}
+
 /// `VICTORY_SLOT_PREFETCH`: a draw's buffer view has its host copy made
 /// before its slot's lock is taken ([`HostHeap::mirror`]). On; `0`: under the
 /// lock, as before.
@@ -3873,6 +3883,7 @@ impl HostHeap {
         let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
             return false;
         };
+        self.keep_safely_ahead(index, key, &view, handle);
         let stale = {
             let _made = self.made.lock(index);
             let shown = self.made.get(index).unwrap_or(0);
@@ -3919,6 +3930,31 @@ impl HostHeap {
         UNKEPT_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.unmake_stale(index, stale);
         true
+    }
+
+    /// [`HostHeap::keep_safely`] for slot `index`, about to be made from the
+    /// record `key` (`view`), asked before the slot's lock is taken
+    /// ([`keep_ahead`]): what it notes ([`SAFE_KEPT`], by what the slot shows
+    /// and the new record) answers the same question under the lock without
+    /// reading the texture again. Only for what the lock's path asks it of: a
+    /// texture shown that moved. If the slot shows something else by the
+    /// time the lock is taken, the note is not for it and is not used.
+    fn keep_safely_ahead(&self, index: u32, key: u64, view: &View, handle: u64) {
+        if self.sampler || !keep_ahead() || !keep_moved() || !is_texture_view(view) {
+            return;
+        }
+        let Some(shown) = self.made.get(index) else {
+            return;
+        };
+        if shown == 0 || shown == key {
+            return;
+        }
+        let Some(old) = view_at(shown as u32, (shown >> 32) as u32) else {
+            return;
+        };
+        if is_texture_view(&old) && kin(&old, view) == Kin::Moved {
+            let _ = self.keep_safely(index, (shown, &old), (key, view), handle);
+        }
     }
 
     /// Whether slot `index`, written with the view of record `new` and
@@ -5547,6 +5583,16 @@ impl HostHeap {
             && view.is_buffer()
         {
             let _ = buffer_copy(&view);
+        }
+        // (Cheap tests first: this path runs some 110,000 times a frame.)
+        if tag == VIEW_TAG
+            && keep_ahead()
+            && !self.sampler
+            && self.made.get(index).is_some_and(|shown| shown != 0 && shown != key)
+            && self.kept.get(index as usize).is_some_and(|p| !p.load(std::sync::atomic::Ordering::Acquire).is_null())
+            && let Some(view) = view_at(i, generation)
+        {
+            self.keep_safely_ahead(index, key, &view, handle);
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
