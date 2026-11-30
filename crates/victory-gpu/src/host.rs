@@ -11129,14 +11129,34 @@ struct Presenter {
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
-/// is `client`, borderless ([`crate::borderless`]): the buffers the client
-/// area's size and where the picture's top left corner is in them, centred
-/// at its own size, when it fits and the sizes differ (3840x2160 in
-/// 5120x2160: 640 columns each side); else `None`, the buffers the picture's
-/// size, stretched to the window as without the switch.
+/// is `client`, borderless ([`crate::borderless`]): the buffers' size and
+/// where the picture's top left corner is in them, centred at its own size.
+/// When it fits and the sizes differ, the buffers are the client area's size
+/// (3840x2160 in 5120x2160: 640 columns each side). When it does not fit and
+/// the shapes differ by more than 1%, the buffers are the smallest of the
+/// window's shape that hold it (3840x2160 in 3440x1440: 5160x2160, 660
+/// columns each side), which the window's stretch then scales down evenly:
+/// black bars instead of a squashed picture (2026-11-30, a 16:9 picture on a
+/// 21:9 screen). Else `None`, the buffers the picture's size, stretched to
+/// the window as without the switch.
 fn pillarbox(image: (u32, u32), client: (u32, u32)) -> Option<((u32, u32), (u32, u32))> {
     let fits = client.0 >= image.0 && client.1 >= image.1;
-    (fits && client != image).then(|| (client, ((client.0 - image.0) / 2, (client.1 - image.1) / 2)))
+    let buffers = if fits {
+        client
+    } else {
+        let (iw, ih, cw, ch) = (image.0 as u64, image.1 as u64, client.0 as u64, client.1 as u64);
+        // Shapes within 1% of each other: stretched, as before.
+        if (iw * ch).abs_diff(ih * cw) * 100 <= iw * ch {
+            return None;
+        }
+        // The window wider than the picture: its height, columns added; else rows.
+        let size = if cw * ih > iw * ch { ((ih * cw).div_ceil(ch), ih) } else { (iw, (iw * ch).div_ceil(cw)) };
+        if size.0 > 16384 || size.1 > 16384 {
+            return None;
+        }
+        (size.0 as u32, size.1 as u32)
+    };
+    (buffers != image).then(|| (buffers, ((buffers.0 - image.0) / 2, (buffers.1 - image.1) / 2)))
 }
 
 /// The client area's size of `hwnd`; (0, 0) if minimized or unknown.
@@ -13778,7 +13798,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::pillarbox((3840, 2160), (3840, 2160)), None);
         assert_eq!(super::pillarbox((3840, 2160), (3754, 2112)), None);
         assert_eq!(super::pillarbox((3840, 2160), (2560, 1440)), None);
-        assert_eq!(super::pillarbox((3840, 2160), (5120, 1440)), None);
+        // Too big and another shape: the window's shape around it, scaled down evenly.
+        assert_eq!(super::pillarbox((3840, 2160), (5120, 1440)), Some(((7680, 2160), (1920, 0))));
+        assert_eq!(super::pillarbox((3840, 2160), (3440, 1440)), Some(((5160, 2160), (660, 0))));
+        assert_eq!(super::pillarbox((3440, 1440), (2560, 1440)), Some(((3440, 1935), (0, 247))));
+        assert_eq!(super::pillarbox((3840, 2160), (3840, 1600)), Some(((5184, 2160), (672, 0))));
     }
 }
 
