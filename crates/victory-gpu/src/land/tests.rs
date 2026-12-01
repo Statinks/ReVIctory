@@ -143,6 +143,83 @@ fn only_what_a_fetch_behind_the_flight_brought_is_left_out() {
     assert!(had.0.is_empty());
 }
 
+/// Title memory write-combined from `WC_AT` for `WC_LEN` bytes, by 4 KiB
+/// page, as a stand-in for `crate::watch::write_combined`.
+const WC_AT: usize = 0x10_0000;
+const WC_LEN: usize = 2 * BLOCK;
+fn wc(start: usize, end: usize) -> bool {
+    WC_AT <= start && end <= WC_AT + WC_LEN
+}
+
+/// A piece is wholly, partly or not write-combined, by its bytes.
+#[test]
+fn a_piece_is_wholly_partly_or_not_write_combined() {
+    assert_eq!(wc_of(WC_AT, WC_AT + BLOCK, wc), Wc::Whole);
+    assert_eq!(wc_of(WC_AT + 8, WC_AT + 16, wc), Wc::Whole);
+    assert_eq!(wc_of(WC_AT - PAGE, WC_AT + PAGE, wc), Wc::Partly);
+    assert_eq!(wc_of(WC_AT + WC_LEN - 8, WC_AT + WC_LEN + 8, wc), Wc::Partly);
+    assert_eq!(wc_of(WC_AT - BLOCK, WC_AT, wc), Wc::No);
+    assert_eq!(wc_of(WC_AT + WC_LEN, WC_AT + WC_LEN + BLOCK, wc), Wc::No);
+    assert_eq!(wc_of(WC_AT, WC_AT, wc), Wc::No, "nothing is no piece");
+}
+
+/// Only a piece wholly write-combined, of a copy big enough, is left on the
+/// card, and only with the switch; the rest is fetched as before.
+#[test]
+fn only_wholly_write_combined_pieces_of_big_copies_are_left_with_the_switch() {
+    const BIG: u64 = 64 << 20;
+    const MIN: u64 = 1 << 20;
+    let mut owed = Owed::default();
+    for on in [false, true] {
+        // (copy at title address, offsets from and to, copy's bytes, left)
+        let cases = [
+            (WC_AT, 0, BLOCK, BIG, on),
+            (WC_AT, BLOCK + 0x100, BLOCK + 0x200, BIG, on),
+            (WC_AT - PAGE, 0, 2 * PAGE, BIG, false),
+            (WC_AT - BLOCK, 0, BLOCK, BIG, false),
+            (WC_AT, 0, BLOCK, MIN - 1, false),
+            (WC_AT, 0, BLOCK, MIN, on),
+        ];
+        for (n, &(title, lo, hi, len, left)) in cases.iter().enumerate() {
+            let piece = (n as u64, 0);
+            assert_eq!(leave_wc_with(on, &mut owed, piece, len, MIN, title, lo, hi, wc), left, "switch {on}, case {n}");
+            assert_eq!(owed.wanted(piece), left, "switch {on}, case {n}: owed only if left");
+        }
+        if on {
+            assert_eq!(owed.0.len(), 3);
+        } else {
+            assert!(owed.0.is_empty(), "nothing is owed with the switch off");
+        }
+    }
+}
+
+/// Switched off again, a piece left on the card is owed until what was left
+/// of it is fetched; left again meanwhile, it is owed whole.
+#[test]
+fn what_the_switch_left_is_owed_until_it_is_fetched() {
+    const BIG: u64 = 64 << 20;
+    let mut owed = Owed::default();
+    let piece = (9, 3);
+    assert!(leave_wc_with(true, &mut owed, piece, BIG, 0, WC_AT, 0x1000, 0x3000, wc));
+    assert!(leave_wc_with(true, &mut owed, piece, BIG, 0, WC_AT, 0x2000, 0x5000, wc));
+    assert_eq!(owed.0[&piece], (0x1000, 0x5000), "left twice: owed from the first byte to the last");
+    assert!(owed.wanted(piece) && !owed.wanted((9, 4)) && !owed.wanted((8, 3)));
+    // Off: a part fetched; the larger part left is still owed.
+    assert!(!leave_wc_with(false, &mut owed, piece, BIG, 0, WC_AT, 0x1000, 0x2000, wc));
+    assert_eq!(owed.0[&piece], (0x2000, 0x5000));
+    assert!(!leave_wc_with(false, &mut owed, piece, BIG, 0, WC_AT, 0x4000, 0x5000, wc));
+    assert_eq!(owed.0[&piece], (0x2000, 0x4000));
+    // On again: left, and owed as before and more.
+    assert!(leave_wc_with(true, &mut owed, piece, BIG, 0, WC_AT, 0x4000, 0x6000, wc));
+    assert_eq!(owed.0[&piece], (0x2000, 0x6000));
+    // Off: all of it fetched, owed no more.
+    assert!(!leave_wc_with(false, &mut owed, piece, BIG, 0, WC_AT, 0, BLOCK, wc));
+    assert!(!owed.wanted(piece) && owed.0.is_empty());
+    // A piece not owed is not changed by being fetched.
+    assert!(!leave_wc_with(false, &mut owed, (1, 1), BIG, 0, WC_AT - BLOCK, 0, BLOCK, wc));
+    assert!(owed.0.is_empty());
+}
+
 /// A piece landed through either address holds what the merge of one thread
 /// and one pass ([`crate::safecopy::merge`]) is to leave, with parts left
 /// out, wherever it begins and ends.

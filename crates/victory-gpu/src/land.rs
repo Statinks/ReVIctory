@@ -69,6 +69,164 @@ pub(crate) fn skip_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
 }
 
+/// Whether pieces of copies in the card's memory that lie wholly in
+/// write-combined title memory (`crate::watch::write_combined`) are left on
+/// the card: not fetched, not landed (`VICTORY_LAND_SKIP_WC=1`, off by
+/// default; A/B-able in one run with `VICTORY_AB`; counted either way).
+///
+/// In dense city 2,094 of the 2,151 pages a frame with a new byte were in
+/// it, 8.2 of 8.4 MB, and the relay's thread spent 12-16 ms a frame
+/// landing. That memory is what the title's CPU writes for the GPU and
+/// mostly never reads; but it does read some of it (two readback rings, the
+/// water maps, found in its code), and with every write-combined copy's
+/// writes left on the card another fork's cutscenes went near black (small
+/// results read back, such as exposure). Hence only copies in the card's
+/// memory, which are big title buffers (`crate::shadow::cards`), and of
+/// those only copies of [`skip_wc_min`] or more. Copies in the PC's memory,
+/// read-backs the title asked for (`read_backs`, textures) and everything a
+/// landing does besides merging bytes are as before.
+///
+/// Switching it off again: pieces left on the card while it was on are owed
+/// ([`Owed`]) and fetched with the next flight that declares them, whatever
+/// its compare says.
+pub(crate) fn skip_wc_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LAND_SKIP_WC") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LAND_SKIP_WC").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The smallest copy [`skip_wc_on`] leaves pieces of on the card, in bytes
+/// (`VICTORY_LAND_SKIP_WC_MIN_KB`, 1024: what kept the image whole there).
+fn skip_wc_min() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_LAND_SKIP_WC_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) * 1024
+    })
+}
+
+/// How much of a piece of title memory is write-combined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wc {
+    No,
+    Partly,
+    Whole,
+}
+
+/// [`Wc`] of `[start, end)`, `wc` saying whether a range is wholly so; looked
+/// at by 4 KiB page where it is not whole.
+fn wc_of(start: usize, end: usize, wc: impl Fn(usize, usize) -> bool) -> Wc {
+    if start >= end {
+        return Wc::No;
+    }
+    if wc(start, end) {
+        return Wc::Whole;
+    }
+    let any = (start / PAGE..end.div_ceil(PAGE)).any(|p| wc((p * PAGE).max(start), ((p + 1) * PAGE).min(end)));
+    if any { Wc::Partly } else { Wc::No }
+}
+
+/// Whether a piece of `wc` in a copy of `copy_len` bytes is one
+/// [`skip_wc_on`] leaves on the card (a part of one is fetched whole).
+fn wc_leaves(wc: Wc, copy_len: u64, min: u64) -> bool {
+    wc == Wc::Whole && copy_len >= min
+}
+
+/// A piece, as owed: its copy's number and the piece's.
+pub(crate) type OwedPiece = (u64, u32);
+
+/// Pieces [`skip_wc_on`] left on the card: by copy and piece, the offsets
+/// (in the copy) from and to that were not fetched. While it is off a
+/// flight that declares one of them fetches it whatever its compare says
+/// (the compare flags only what changed in that flight, so what changed
+/// while the switch was on would stay on the card), and what is fetched of
+/// it is no longer owed.
+#[derive(Default)]
+pub(crate) struct Owed(std::collections::HashMap<OwedPiece, (usize, usize)>);
+
+impl Owed {
+    /// So many and no more: a copy let go is not taken out (its number is
+    /// never another's); past this all are forgotten.
+    const MOST: usize = 1 << 20;
+
+    fn owe(&mut self, piece: OwedPiece, lo: usize, hi: usize) {
+        if self.0.len() >= Self::MOST && !self.0.contains_key(&piece) {
+            self.0.clear();
+        }
+        let owed = self.0.entry(piece).or_insert((lo, hi));
+        *owed = (owed.0.min(lo), owed.1.max(hi));
+    }
+
+    /// Whether `piece` is owed.
+    pub(crate) fn wanted(&self, piece: OwedPiece) -> bool {
+        !self.0.is_empty() && self.0.contains_key(&piece)
+    }
+
+    /// `[lo, hi)` of `piece` is fetched: what is left owed of it is the
+    /// larger part outside.
+    fn fetched(&mut self, piece: OwedPiece, lo: usize, hi: usize) {
+        let Some(&(a, b)) = self.0.get(&piece) else {
+            return;
+        };
+        let (before, after) = ((a, b.min(lo)), (a.max(hi), b));
+        let left = if before.1.saturating_sub(before.0) >= after.1.saturating_sub(after.0) { before } else { after };
+        if left.0 < left.1 {
+            self.0.insert(piece, left);
+        } else {
+            self.0.remove(&piece);
+        }
+    }
+}
+
+/// The pieces owed (only the relay's thread gathers).
+pub(crate) fn owed() -> MutexGuard<'static, Owed> {
+    static OWED: OnceLock<Mutex<Owed>> = OnceLock::new();
+    OWED.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Of a piece flagged for a fetch: `[lo, hi)` (offsets) of piece `piece` of
+/// a copy of `copy_len` bytes at title address `title`. Whether it is left
+/// on the card ([`skip_wc_on`], given as `on`); counted as one that is or
+/// would be either way, and owed or no longer so.
+pub(crate) fn leave_wc(on: bool, owed: &mut Owed, piece: OwedPiece, copy_len: u64, title: usize, lo: usize, hi: usize) -> bool {
+    leave_wc_with(on, owed, piece, copy_len, skip_wc_min(), title, lo, hi, crate::watch::write_combined)
+}
+
+/// [`leave_wc`], with the smallest copy and what is write-combined given.
+#[allow(clippy::too_many_arguments)]
+fn leave_wc_with(
+    on: bool,
+    owed: &mut Owed,
+    piece: OwedPiece,
+    copy_len: u64,
+    min: u64,
+    title: usize,
+    lo: usize,
+    hi: usize,
+    wc: impl Fn(usize, usize) -> bool,
+) -> bool {
+    let (start, end) = (title + lo, title + hi);
+    let class = wc_of(start, end, wc);
+    let leaves = wc_leaves(class, copy_len, min);
+    if leaves {
+        count(stat::WC_PIECES, 1);
+        count(stat::WC_PAGES, (end.div_ceil(PAGE) - start / PAGE) as u64);
+        count(stat::WC_BYTES, (hi - lo) as u64);
+    } else if class == Wc::Partly {
+        count(stat::WC_PARTLY, 1);
+    } else if class == Wc::Whole {
+        count(stat::WC_SMALL, 1);
+    }
+    if leaves && on {
+        owed.owe(piece, lo, hi);
+        return true;
+    }
+    owed.fetched(piece, lo, hi);
+    false
+}
+
 /// Since the last frame-rate line; microseconds first.
 pub(crate) mod stat {
     /// Which pieces to fetch; their list recorded and sent.
@@ -143,7 +301,19 @@ pub(crate) mod stat {
     pub(crate) const TOLD_WAKES: usize = 35;
     pub(crate) const TOLD_WAKES_AHEAD: usize = 36;
     pub(crate) const HELPER_WAKES: usize = 37;
-    pub(crate) const COUNT: usize = 38;
+    /// Pieces flagged for a fetch that lie wholly in write-combined title
+    /// memory, of a copy big enough (`super::skip_wc_on`): left on the card
+    /// with the switch, as many would be without; their 4 KiB pages, bytes.
+    pub(crate) const WC_PIECES: usize = 38;
+    pub(crate) const WC_PAGES: usize = 39;
+    pub(crate) const WC_BYTES: usize = 40;
+    /// Fetched as before: pieces partly write-combined, and wholly but of a
+    /// smaller copy; and pieces fetched only because the switch had left
+    /// them ([`super::Owed`]).
+    pub(crate) const WC_PARTLY: usize = 41;
+    pub(crate) const WC_SMALL: usize = 42;
+    pub(crate) const WC_OWED: usize = 43;
+    pub(crate) const COUNT: usize = 44;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -223,7 +393,10 @@ pub(crate) fn log(frames: f64) {
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB; \
          {:.0} of them in write-combined memory, {:.1} MB), {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
          (VICTORY_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
-         held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={})",
+         held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={}); wholly in write-combined memory \
+         {:.0} pieces, {:.0} pages, {:.1} MB not fetched or landed (VICTORY_LAND_SKIP_WC={}: would be when 0; copies of \
+         {} KiB or more), fetched as before {:.0} pieces partly in it and {:.0} of smaller copies; {:.0} pieces fetched \
+         again that it had left",
         s[stat::PIECES],
         s[stat::NEW_PIECES],
         s[stat::PAGES],
@@ -241,6 +414,14 @@ pub(crate) fn log(frames: f64) {
         s[stat::HAD],
         mb(s[stat::HAD_BYTES]),
         u8::from(skip_on()),
+        s[stat::WC_PIECES],
+        s[stat::WC_PAGES],
+        mb(s[stat::WC_BYTES]),
+        u8::from(skip_wc_on()),
+        skip_wc_min() / 1024,
+        s[stat::WC_PARTLY],
+        s[stat::WC_SMALL],
+        s[stat::WC_OWED],
     );
 }
 

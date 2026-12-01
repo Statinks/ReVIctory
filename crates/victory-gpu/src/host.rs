@@ -5580,8 +5580,14 @@ impl Host {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
+            // Pieces wholly in write-combined title memory: left on the card
+            // with the switch, and owed while it is off (`land::skip_wc_on`).
+            // Asked once: one landing is all one way.
+            let skip_wc = land::skip_wc_on();
+            let mut owed = land::owed();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                let owing: &land::Owed = &owed;
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -5590,7 +5596,11 @@ impl Host {
                         (0..r.span.pieces).map(move |p| {
                             let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
+                            let owes = !skip_wc && !wanted && owing.wanted((r.shadow.id(), r.span.first + p));
+                            if owes {
+                                land::count(land::stat::WC_OWED, 1);
+                            }
+                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted || owes)
                         })
                     })
                     .collect();
@@ -5613,6 +5623,14 @@ impl Host {
                                 if land::skip_on() {
                                     continue;
                                 }
+                            }
+                            let (title, copy_len) = r.shadow.span();
+                            let piece = (r.shadow.id(), r.span.first + p);
+                            if land::leave_wc(skip_wc, &mut owed, piece, copy_len, title as usize, lo, hi) {
+                                // Not fetched: nor landed, nor held as fetched
+                                // (`Had`), nor looked at (`torn`).
+                                seen.insert((copy, lo, hi));
+                                continue;
                             }
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
