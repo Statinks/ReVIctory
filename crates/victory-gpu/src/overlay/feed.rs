@@ -235,6 +235,14 @@ pub enum Cheat {
     /// The weather set to this type (its index in the game's list,
     /// [`WEATHER_NAMES`]) and held, as Hold clear weather holds its own.
     WeatherType(u8),
+    /// The gameplay camera asked to this heading and pitch (whole degrees,
+    /// -180..=180 and -90..=90), its rotation logged before and after (the
+    /// bench pipe's `cam <heading> <pitch>`, to see live what the heading
+    /// is relative to).
+    CamTurn(i16, i8),
+    /// The gameplay camera's rotation and the player's heading logged (the
+    /// pipe's `cam`).
+    CamRead,
 }
 
 /// The game's cheat vehicles the Cheats tab spawns: the number of the
@@ -246,7 +254,7 @@ pub const CHEAT_VEHICLES: [(u8, &str); 8] =
 
 impl Cheat {
     /// Each kind of cheat once (a time of day stands for all hours).
-    pub const ALL: [Cheat; 20] = [
+    pub const ALL: [Cheat; 22] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
@@ -267,6 +275,8 @@ impl Cheat {
         Cheat::NoTraffic(false),
         Cheat::Invincible(false),
         Cheat::WeatherType(0),
+        Cheat::CamTurn(0, 0),
+        Cheat::CamRead,
     ];
 
     /// A number for passing through the game's task queue: the kind in the
@@ -293,6 +303,8 @@ impl Cheat {
             Cheat::NoTraffic(on) => 17 | u32::from(on) << 8,
             Cheat::Invincible(on) => 18 | u32::from(on) << 8,
             Cheat::WeatherType(i) => 19 | u32::from(i) << 8,
+            Cheat::CamTurn(h, p) => 20 | ((h.clamp(-180, 180) + 180) as u32) << 8 | ((i16::from(p).clamp(-90, 90) + 90) as u32) << 17,
+            Cheat::CamRead => 21,
         }
     }
 
@@ -308,6 +320,9 @@ impl Cheat {
             17 if code >> 8 <= 1 => Some(Cheat::NoTraffic(code >> 8 == 1)),
             18 if code >> 8 <= 1 => Some(Cheat::Invincible(code >> 8 == 1)),
             19 if code >> 8 <= 0xff => Some(Cheat::WeatherType((code >> 8) as u8)),
+            20 if (code >> 8 & 0x1ff) <= 360 && code >> 17 <= 180 => {
+                Some(Cheat::CamTurn((code >> 8 & 0x1ff) as i16 - 180, ((code >> 17) as i16 - 90) as i8))
+            }
             kind if code >> 8 == 0 => Cheat::ALL.get(kind as usize).copied().filter(|c| !c.has_value()),
             _ => None,
         }
@@ -327,6 +342,7 @@ impl Cheat {
             Cheat::NoTraffic(_) => Cheat::NoTraffic(false),
             Cheat::Invincible(_) => Cheat::Invincible(false),
             Cheat::WeatherType(_) => Cheat::WeatherType(0),
+            Cheat::CamTurn(..) => Cheat::CamTurn(0, 0),
             c => c,
         }
     }
@@ -345,6 +361,7 @@ impl Cheat {
                 | Cheat::NoTraffic(_)
                 | Cheat::Invincible(_)
                 | Cheat::WeatherType(_)
+                | Cheat::CamTurn(..)
         )
     }
 
@@ -371,6 +388,8 @@ impl Cheat {
             Cheat::NoTraffic(_) => "No traffic or pedestrians",
             Cheat::Invincible(_) => "Invincible, never wanted",
             Cheat::WeatherType(_) => "Weather type",
+            Cheat::CamTurn(..) => "Camera heading and pitch",
+            Cheat::CamRead => "Camera rotation",
         }
     }
 
@@ -386,7 +405,8 @@ impl Cheat {
 /// name), `save-spot`, `freeze-clock on|off`, `weather-clear on|off`,
 /// `no-traffic on|off`, `invincible on|off`, `weather <name|index>` (a
 /// weather type of [`WEATHER_NAMES`], held; `weather off` lets it go),
-/// `clock <hour>` (the native
+/// `cam <heading> <pitch>` (degrees; the gameplay camera asked there, its
+/// rotation logged), `cam` (the rotation logged), `clock <hour>` (the native
 /// clock), `save-spot-legacy` and `go-spot-legacy` (the spot kept in
 /// memory). Case and extra spaces do not matter.
 pub fn cheat_from_name(text: &str) -> Option<Cheat> {
@@ -408,6 +428,11 @@ pub fn cheat_from_name(text: &str) -> Option<Cheat> {
         ["invincible", v] => on(v).map(Cheat::Invincible),
         ["clock", h] => h.parse::<u8>().ok().filter(|h| *h < 24).map(Cheat::NativeClock),
         ["weather", "off"] => Some(Cheat::WeatherClear(false)),
+        ["cam"] => Some(Cheat::CamRead),
+        ["cam", h, p] => {
+            let (h, p) = (h.parse::<f32>().ok()?, p.parse::<f32>().ok()?);
+            ((-180.0..=180.0).contains(&h) && (-90.0..=90.0).contains(&p)).then(|| Cheat::CamTurn(h.round() as i16, p.round() as i8))
+        }
         ["weather", w] => w.parse::<u8>().ok().or_else(|| weather_index(w)).map(Cheat::WeatherType),
         ["save-spot-legacy"] => Some(Cheat::SaveSpot),
         ["go-spot-legacy"] => Some(Cheat::GoToSpot),
@@ -1000,6 +1025,11 @@ mod tests {
         assert_eq!(cheat_from_name("weather off"), Some(Cheat::WeatherClear(false)));
         assert_eq!(cheat_from_name("weather nosuch"), None);
         assert_eq!(cheat_from_name("weather 300"), None);
+        assert_eq!(cheat_from_name("cam 0 0"), Some(Cheat::CamTurn(0, 0)));
+        assert_eq!(cheat_from_name("cam -157.4 -10"), Some(Cheat::CamTurn(-157, -10)));
+        assert_eq!(cheat_from_name("cam 181 0"), None);
+        assert_eq!(cheat_from_name("cam 0 91"), None);
+        assert_eq!(cheat_from_name("cam"), Some(Cheat::CamRead));
         assert_eq!(WEATHER_NAMES.len(), 168);
         assert_eq!(weather_index("am_misty_w"), Some(54));
     }
@@ -1016,6 +1046,10 @@ mod tests {
             Cheat::NoTraffic(false),
             Cheat::Invincible(true),
             Cheat::WeatherType(167),
+            Cheat::CamTurn(-180, -90),
+            Cheat::CamTurn(180, 90),
+            Cheat::CamTurn(12, -5),
+            Cheat::CamRead,
         ] {
             assert_eq!(Cheat::from_code(c.code()), Some(c));
         }
@@ -1043,7 +1077,7 @@ mod tests {
     fn a_cheat_is_asked_for_once_and_only_when_it_can_be() {
         for (i, c) in Cheat::ALL.iter().enumerate() {
             assert_eq!(Cheat::from_code(c.code()), Some(*c));
-            assert_eq!(c.code() as usize, i);
+            assert_eq!(c.code() as usize & 0xff, i);
         }
         assert_eq!(Cheat::from_code(99), None);
         assert_eq!(Cheat::from_code(Cheat::SetHour(20).code()), Some(Cheat::SetHour(20)));

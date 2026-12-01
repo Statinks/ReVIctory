@@ -1971,6 +1971,8 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::NoTraffic(_) => {
             "Caps random and parked vehicle density at 0 (SET_RANDOM/PARKED_VEHICLE_DENSITY, put back when off) and holds the per-frame vehicle and pedestrian densities at 0. Those already there leave as the game removes them; the log counts them every 10 s."
         }
+        Cheat::CamTurn(..) => "Asks the gameplay camera for a heading and pitch (the bench pipe's `cam <heading> <pitch>`), logging its rotation before and after.",
+        Cheat::CamRead => "Logs the gameplay camera's rotation and the player's heading (the bench pipe's `cam`).",
         Cheat::WeatherType(_) => "Sets one of the game's weather types by index or name (the bench pipe's `weather <name|index>`) and holds it.",
         Cheat::Invincible(_) => {
             "Sets all of the player's proofs (SET_ENTITY_PROOFS_ALL), again every 2 s, and clears the wanted level whenever it rises. Off: CLEAR_PED_PROOFS."

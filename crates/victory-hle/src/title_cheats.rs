@@ -427,6 +427,8 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
         Cheat::SaveNamedSpot => &[natives::PLAYER_PED_ID, natives::GET_ENTITY_COORDS, natives::GET_ENTITY_HEADING],
         Cheat::FreezeClock(_) => &[natives::SET_MILLISECONDS_PER_GAME_MINUTE, natives::SET_CLOCK_TIME, "game timer"],
         Cheat::WeatherClear(_) | Cheat::WeatherType(_) => &["weather persist", "weather persist clear", "game timer"],
+        Cheat::CamTurn(..) => &[natives::SET_GAMEPLAY_CAM_HEADING_PITCH, natives::GET_GAMEPLAY_CAM_ROT, natives::PLAYER_PED_ID, natives::GET_ENTITY_HEADING],
+        Cheat::CamRead => &[natives::GET_GAMEPLAY_CAM_ROT, natives::PLAYER_PED_ID, natives::GET_ENTITY_HEADING],
         Cheat::NoTraffic(_) => &[
             natives::VEHICLE_DENSITY_FRAME_1,
             natives::VEHICLE_DENSITY_FRAME_2,
@@ -1010,7 +1012,8 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
     if ped == 0
         && !matches!(
             cheat,
-            Cheat::NextWeather
+            Cheat::CamRead
+                | Cheat::NextWeather
                 | Cheat::SetHour(_)
                 | Cheat::GodMode(false)
                 | Cheat::NativeClock(_)
@@ -1125,6 +1128,8 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::FreezeClock(on) => freeze_clock(base, on),
         Cheat::WeatherClear(on) => weather_clear(base, on),
         Cheat::WeatherType(i) => weather_type(base, i),
+        Cheat::CamTurn(h, p) => cam_turn(base, h, p),
+        Cheat::CamRead => Ok(format!("Camera {}.", cam_state(base)?)),
         Cheat::NoTraffic(on) => no_traffic(base, on),
         Cheat::Invincible(on) => invincible(base, on),
     }
@@ -1221,6 +1226,43 @@ fn move_player(base: usize, spot: [f32; 3], what: &str) -> Result<Moved, String>
         return Err(format!("The game did not move the player (still at {}).", place(after)));
     }
     Ok(Moved { handle, before, after, left })
+}
+
+/// The gameplay camera's rotation (`GET_GAMEPLAY_CAM_ROT`, order 2: x, y,
+/// z as the game gives them) and the player's heading, as the log says them.
+fn cam_state(base: usize) -> Result<String, String> {
+    let rot = natives::handler(base, natives::GET_GAMEPLAY_CAM_ROT)?;
+    // SAFETY: the native's handler, compared at load with the code it leads
+    // to, with the slot its code reads (the order); it writes a vector into
+    // the result's two slots. On the game's update.
+    let ret = unsafe { natives::call(rot, &[2]) };
+    let r = natives::unvector([ret[0], ret[1]]);
+    let player = player_position(base).and_then(|(handle, _)| heading_of(base, handle));
+    Ok(format!(
+        "rotation x {:.2}, y {:.2}, z {:.2}; player heading {}",
+        r[0],
+        r[1],
+        r[2],
+        player.map_or_else(|e| format!("unreadable ({e})"), |h| format!("{h:.3} rad ({:.1}°)", h.to_degrees()))
+    ))
+}
+
+/// The gameplay camera asked to `heading` and `pitch` (degrees, given in
+/// radians to the native, whose heading request wraps by ±π), its rotation
+/// read before and after (the camera takes the requests at its next update:
+/// `cam` reads it again).
+fn cam_turn(base: usize, heading: i16, pitch: i8) -> Result<String, String> {
+    let set = natives::handler(base, natives::SET_GAMEPLAY_CAM_HEADING_PITCH)?;
+    let before = cam_state(base)?;
+    let (h, p) = (f32::from(heading).to_radians(), f32::from(pitch).to_radians());
+    // SAFETY: the native's handler, compared at load with the code it leads
+    // to, with the slots its code reads (two floats); on the game's update.
+    unsafe { natives::call(set, &[natives::float(h), natives::float(p)]) };
+    let after = cam_state(base)?;
+    tracing::info!(heading, pitch, before = %before, after = %after, "title cheats: gameplay camera heading and pitch asked of the game");
+    Ok(format!(
+        "Asked heading {heading}° pitch {pitch}° ({h:.3}, {p:.3} rad). Before: {before}. Right after: {after} (the camera turns at its next update; `cam` reads it again)."
+    ))
 }
 
 /// The heading (radians) of the player's entity `handle` (`GET_ENTITY_HEADING`).
