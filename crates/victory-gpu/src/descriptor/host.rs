@@ -240,6 +240,11 @@ pub(crate) struct HostHeap {
     /// ([`HostHeap::size_is`]): the table is memory the CPU only writes, and
     /// most slots are made again with a view of the same size.
     sizes: Vec<std::sync::atomic::AtomicU32>,
+    /// Per title slot, what [`HostHeap::note_buffer`] last entered for it in
+    /// that table: its stride word and view size (low and high half), and
+    /// its view address. Changed under the slot's lock; empty unless
+    /// [`table_same`] may be on ([`TableSeen`]).
+    table_seen: Box<[TableSeen]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -3031,6 +3036,9 @@ impl HostHeap {
             })
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
+        // (The table starts zeroed, and so does what is noted of it.)
+        let seen = if strides.is_some() && table_same_asked() { count.min(victory_shader::emit::SLOT_STRIDES_COUNT) } else { 0 };
+        let table_seen = (0..seen).map(|_| TableSeen::default()).collect();
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -3060,6 +3068,7 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             sizes: (0..if sampler { 0 } else { extra }).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+            table_seen,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: TextureShards::new(&queued),
@@ -4910,10 +4919,10 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
-            write_view_address(*data, index, view);
+            let word = stride.unwrap_or(0) | kind;
+            let address = view.and_then(view_address).unwrap_or(0);
+            let size = view.map_or(0, view_size);
+            self.table_put(*data, index, (word, address, size), table_same());
         }
         let was = if stride.is_some() {
             self.buffers.put(index);
@@ -5058,7 +5067,7 @@ impl HostHeap {
     /// A translated program reads the record count of a raw buffer there,
     /// whether it picks the view by an index or through a table, and a table
     /// is made in dynamic slots for most draws. Only the title's slots were
-    /// entered ([`write_view_address`]), so every buffer read through such a
+    /// entered ([`write_view_entry`]), so every buffer read through such a
     /// table had a size of 0. The title's ped skinning
     /// (`CS_PedStandardSkinning_11`) asks that of its blendshape buffer to
     /// know whether there is one, and skinned every head from its rest shape:
@@ -5082,6 +5091,24 @@ impl HostHeap {
         // caller's until its list is reset, and no list the card still runs
         // reads it.
         unsafe { sizes.add(index as usize).write_volatile(size) };
+    }
+
+    /// Enters title slot `index`'s stride word, view address and view size
+    /// in the table mapped at `data` (`strides`), as [`write_view_entry`]
+    /// does; with `same` ([`table_same`]) only those that differ from what
+    /// was entered last ([`HostHeap::table_seen`]). Under the slot's lock.
+    fn table_put(&self, data: usize, index: u32, (word, address, size): (u32, u64, u32), same: bool) {
+        if index >= victory_shader::emit::SLOT_STRIDES_COUNT {
+            return;
+        }
+        let [put_word, put_address, put_size] =
+            self.table_seen.get(index as usize).map_or([true; 3], |seen| seen.note(word, address, size, same));
+        if put_word {
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // dword, either value is one the slot had).
+            unsafe { (data as *mut u32).add(index as usize).write_volatile(word) };
+        }
+        write_view_entry(data, index, address, size, [put_address, put_size]);
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -6089,28 +6116,119 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
     }
 }
 
-/// Enters the title address of `view` (0 for none, or a view that is no
-/// buffer's or structure's) at title slot `index` of the view addresses
-/// after the strides in the mapping at `data`
+/// [`write_view_entry`] of `view` (tests).
+#[cfg(test)]
+fn write_view_address(data: usize, index: u32, view: Option<&View>) {
+    let address = view.and_then(view_address).unwrap_or(0);
+    let size = view.map_or(0, view_size);
+    write_view_entry(data, index, address, size, [true; 2]);
+}
+
+/// Enters the title `address` of a view (0 for none, or a view that is no
+/// buffer's or structure's, [`view_address`]) at title slot `index` of the
+/// view addresses after the strides in the mapping at `data`
 /// (`victory_shader::emit::VIEW_ADDRESSES`): shaders that pick a view at a
 /// computed index and read its address as a pointer read it there.
-/// Also enters the bytes the view spans in the table after that
-/// (`victory_shader::emit::VIEW_SIZES`, [`view_size`]).
-fn write_view_address(data: usize, index: u32, view: Option<&View>) {
+/// Also enters the bytes the view spans, `size`, in the table after that
+/// (`victory_shader::emit::VIEW_SIZES`, [`view_size`]). Each only if `put`
+/// says so ([`HostHeap::table_put`]: the address first, then the size).
+fn write_view_entry(data: usize, index: u32, address: u64, size: u32, put: [bool; 2]) {
     use victory_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES};
     if index >= SLOT_STRIDES_COUNT {
         return;
     }
-    let address = view.and_then(view_address).unwrap_or(0);
-    let size = view.map_or(0, view_size);
     let at = (data + VIEW_ADDRESSES as usize) as *mut u32;
     let sizes = (data + VIEW_SIZES as usize) as *mut u32;
     // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
     // while we write (each dword is one the slot had or has).
     unsafe {
-        at.add(2 * index as usize).write_volatile(address as u32);
-        at.add(2 * index as usize + 1).write_volatile((address >> 32) as u32);
-        sizes.add(index as usize).write_volatile(size);
+        if put[0] {
+            at.add(2 * index as usize).write_volatile(address as u32);
+            at.add(2 * index as usize + 1).write_volatile((address >> 32) as u32);
+        }
+        if put[1] {
+            sizes.add(index as usize).write_volatile(size);
+        }
+    }
+}
+
+/// Whether a title slot's entries in the table of strides, view addresses
+/// and view sizes are written only where they change (`VICTORY_TABLE_SAME=1`;
+/// off by default; A/B-able): what was entered last is noted per slot in
+/// memory the CPU caches ([`HostHeap::table_seen`]), and an entry that would
+/// be written with what it holds is left alone. What the table holds is the
+/// same either way.
+///
+/// Every slot a draw remakes enters all three (`note_buffer`, from
+/// `HostHeap::mirror`): some 91,000 to 107,000 a frame, since the title
+/// builds its draws' tables anew each frame. The table is an upload buffer,
+/// write-combined memory: three dwords on three lines far apart, each a
+/// partial line the core must send out by itself, and the next locked
+/// instruction (the slot lock let go, a bit set in `buffers` or `changed`)
+/// waits until they are. In the profile of the main build of 2026-12-01
+/// (`attach-20261201-020303`, Key Lento, 90 s of 790 s CPU; Vice City,
+/// `-021040`, alike) the lines right after those writes carried more than
+/// the work on them can: `note_buffer` 19.2 s, of which 11.2 s on its return
+/// after the bits are set (`buffers.put` 1.7 s, the table writes 1.4 s);
+/// `mirror` 27.9 s, of which 2.2 s on the lock let go and 11.6 s on the line
+/// after it. (Timer samples land after the instruction that waited, so the
+/// lines are uncertain.) A texture view enters 0, 0, 0, the same as any
+/// texture view the slot held before; a buffer view in a slot that held one
+/// mostly changes only the address. Measured on the RX 9070 XT PC
+/// (`table_same_measured`, diag profile, each call followed by a lock taken
+/// and let go): a texture view's entries 111.6 ns a call written, 5.3 ns
+/// left alone; a buffer view's whose address changes 115 ns against 109
+/// (one line still written, and that is most of the cost). If half of the
+/// slots made a frame are texture views (not counted yet), that is some
+/// 5 ms of the translating threads' time a frame.
+fn table_same() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TABLE_SAME") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TABLE_SAME"))
+}
+
+/// Whether [`table_same`] may be on in this run (set, or switched by
+/// `VICTORY_AB`): only then is what was entered noted
+/// ([`HostHeap::table_seen`], 16 bytes a title slot).
+fn table_same_asked() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_TABLE_SAME").is_some() {
+        return true;
+    }
+    crate::switch::on("VICTORY_TABLE_SAME")
+}
+
+/// What was entered last for a title slot in the table of strides
+/// ([`HostHeap::table_seen`]): the stride word with the view size above it,
+/// and the view address. Noted whether [`table_same`] is on or not, so that
+/// switched on in the middle of a run (`VICTORY_AB`) it is what the table
+/// holds.
+#[derive(Default)]
+struct TableSeen([std::sync::atomic::AtomicU64; 2]);
+
+impl TableSeen {
+    /// Notes the stride `word`, `address` and `size` now entered; returns
+    /// which of them are to be written: all of them, unless `same`, then
+    /// those that differ from what was entered last. Under the slot's lock
+    /// (plain loads and stores: a locked instruction here would wait for
+    /// the very writes this saves).
+    fn note(&self, word: u32, address: u64, size: u32, same: bool) -> [bool; 3] {
+        use std::sync::atomic::Ordering::Relaxed;
+        let low = u64::from(word) | u64::from(size) << 32;
+        let (was_low, was_address) = (self.0[0].load(Relaxed), self.0[1].load(Relaxed));
+        if was_low != low {
+            self.0[0].store(low, Relaxed);
+        }
+        if was_address != address {
+            self.0[1].store(address, Relaxed);
+        }
+        if !same {
+            return [true; 3];
+        }
+        [was_low as u32 != word, was_address != address, (was_low >> 32) as u32 != size]
     }
 }
 
@@ -8634,6 +8752,106 @@ mod tests {
         assert_eq!(ranges, [(1, 1), (10, 20), (30, 61)]);
         join(&mut ranges);
         assert_eq!(ranges.len(), 3);
+    }
+
+    /// Title slot `index`'s stride word, view address and view size as the
+    /// table mapped at `data` holds them (what shaders read).
+    fn table_entry_at(data: usize, index: u32) -> (u32, u64, u32) {
+        use victory_shader::emit::{VIEW_ADDRESSES, VIEW_SIZES};
+        let word = |at: usize| (at as *const u32).wrapping_add(index as usize);
+        // SAFETY: inside the mapping of a live upload buffer.
+        unsafe {
+            let address = (data + VIEW_ADDRESSES as usize) as *const u32;
+            let low = address.add(2 * index as usize).read_volatile();
+            let high = address.add(2 * index as usize + 1).read_volatile();
+            (word(data).read_volatile(), u64::from(low) | u64::from(high) << 32, word(data + VIEW_SIZES as usize).read_volatile())
+        }
+    }
+
+    /// With `VICTORY_TABLE_SAME` the table of strides holds what it holds
+    /// without: an entry is left alone only when what is entered is what
+    /// was entered last, and what was entered with the switch off is noted
+    /// too (switched on in the middle of a run, `VICTORY_AB`).
+    #[test]
+    fn the_table_of_strides_holds_the_same_with_writes_left_out() {
+        use victory_shader::emit::VIEW_SIZES;
+        let Some(mut heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let Some(data) = heap.strides.as_ref().map(|s| s.2) else {
+            return;
+        };
+        heap.table_seen = (0..64).map(|_| TableSeen::default()).collect();
+        heap.table_put(data, 3, (5, 0x1000, 64), false);
+        assert_eq!(table_entry_at(data, 3), (5, 0x1000, 64));
+        heap.table_put(data, 3, (5, 0x2000, 64), true);
+        assert_eq!(table_entry_at(data, 3), (5, 0x2000, 64), "the address changed");
+        heap.table_put(data, 3, (0, 0, 0), true);
+        assert_eq!(table_entry_at(data, 3), (0, 0, 0), "a texture view after a buffer's");
+        // Left alone when the same: a word changed behind its back stays.
+        let size = (data + VIEW_SIZES as usize + 4 * 3) as *mut u32;
+        // SAFETY: inside the mapping.
+        unsafe { size.write_volatile(0xdead) };
+        heap.table_put(data, 3, (0, 0, 0), true);
+        assert_eq!(table_entry_at(data, 3), (0, 0, 0xdead), "not written again");
+        heap.table_put(data, 3, (0, 0, 0), false);
+        assert_eq!(table_entry_at(data, 3), (0, 0, 0), "off: written every time");
+        // Entered with the switch off, then on: noted all the same.
+        heap.table_put(data, 4, (7, 0x3000, 32), false);
+        heap.table_put(data, 4, (7, 0x3000, 48), true);
+        assert_eq!(table_entry_at(data, 4), (7, 0x3000, 48));
+        assert_eq!(table_entry_at(data, 5), (0, 0, 0), "a slot never entered");
+        // Nothing noted (the switch never asked for): every entry written.
+        heap.table_seen = Box::default();
+        heap.table_put(data, 3, (1, 2, 3), true);
+        assert_eq!(table_entry_at(data, 3), (1, 2, 3));
+    }
+
+    /// `VICTORY_TABLE_SAME`, measured: [`HostHeap::table_put`] on a real
+    /// table (an upload buffer: write-combined on a discrete card), each call
+    /// followed by a lock taken and let go as `mirror`'s slot lock is, for
+    /// texture views (0, 0, 0 again) and buffer views (the address new each
+    /// round), with every entry written and with only what changes.
+    /// `cargo test --locked -p victory-gpu --lib --features diagnostics --
+    /// --ignored table_same_measured --nocapture`
+    #[test]
+    #[ignore = "measurement, prints nanoseconds a call"]
+    fn table_same_measured() {
+        const COUNT: u32 = 1 << 16;
+        const ROUNDS: u32 = 20;
+        let Some(mut heap) = HostHeap::new(false, COUNT) else {
+            return; // no host GPU
+        };
+        let Some(data) = heap.strides.as_ref().map(|s| s.2) else {
+            return;
+        };
+        heap.table_seen = (0..COUNT).map(|_| TableSeen::default()).collect();
+        let lock = Mutex::new(());
+        let time = |same: bool, entry: &dyn Fn(u32, u32) -> (u32, u64, u32)| {
+            let began = std::time::Instant::now();
+            for round in 0..ROUNDS {
+                // (Slots a table apart, as draws' tables go through them.)
+                for index in (0..COUNT).map(|k| k.wrapping_mul(0x9E37_79B1) % COUNT) {
+                    heap.table_put(data, index, std::hint::black_box(entry(round, index)), same);
+                    drop(std::hint::black_box(lock.lock()));
+                }
+            }
+            began.elapsed().as_nanos() as f64 / f64::from(ROUNDS * COUNT)
+        };
+        let texture = |_: u32, _: u32| (0u32, 0u64, 0u32);
+        let buffer = |round: u32, index: u32| (16, 0x7f00_0000_0000 + u64::from(round) * 0x10_0000 + u64::from(index) * 256, 4096);
+        for (name, entry) in [("texture", &texture as &dyn Fn(u32, u32) -> (u32, u64, u32)), ("buffer", &buffer)] {
+            let all = time(false, entry);
+            let same = time(true, entry);
+            let all_again = time(false, entry);
+            println!("{name} views: every entry written {all:.1} ns ({all_again:.1} again), only what changes {same:.1} ns a call");
+        }
+        // Lock alone, for scale.
+        let began = std::time::Instant::now();
+        for _ in 0..ROUNDS * COUNT {
+            drop(std::hint::black_box(lock.lock()));
+        }
+        println!("lock alone {:.1} ns", began.elapsed().as_nanos() as f64 / f64::from(ROUNDS * COUNT));
     }
 
     /// A view's title address goes after the strides, at two dwords per
