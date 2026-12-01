@@ -31,11 +31,28 @@ pub fn quiet() -> bool {
     QUIET.load(Relaxed)
 }
 
-/// The quiet switch as a filter: below warnings, nothing while quiet. It
-/// answers each event as it comes (callsites are never cached as always or
-/// never), so a change takes effect at once.
+/// The quiet switch as a filter: below warnings, nothing while quiet.
 fn loud_enough(meta: &tracing::Metadata<'_>) -> bool {
     !quiet() || *meta.level() <= tracing::Level::WARN
+}
+
+/// [`loud_enough`] as a layer. Lines below warnings are asked about at each
+/// event (`Interest::sometimes`): a `filter_fn` caches its first answer per
+/// callsite, so a line first seen loud stayed loud when the switch changed.
+struct Quiet;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Quiet {
+    fn register_callsite(&self, meta: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        if *meta.level() <= tracing::Level::WARN {
+            tracing::subscriber::Interest::always()
+        } else {
+            tracing::subscriber::Interest::sometimes()
+        }
+    }
+
+    fn enabled(&self, meta: &tracing::Metadata<'_>, _: tracing_subscriber::layer::Context<'_, S>) -> bool {
+        loud_enough(meta)
+    }
 }
 
 /// The most verbose level this build can log.
@@ -55,7 +72,7 @@ pub fn init(default_level: &str) {
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(tracing_subscriber::filter::filter_fn(loud_enough))
+        .with(Quiet)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
@@ -98,6 +115,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
+    /// The quiet switch is one for the process: its tests take turns.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     struct Count(Arc<AtomicUsize>);
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
@@ -108,10 +128,11 @@ mod tests {
 
     #[test]
     fn quiet_keeps_only_warnings_and_errors_and_changes_at_once() {
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let seen = Arc::new(AtomicUsize::new(0));
         let made = Arc::new(AtomicUsize::new(0));
         let subscriber = tracing_subscriber::registry()
-            .with(tracing_subscriber::filter::filter_fn(loud_enough))
+            .with(Quiet)
             .with(Count(Arc::clone(&seen)));
         tracing::subscriber::with_default(subscriber, || {
             let line = |made: &AtomicUsize| {
@@ -133,5 +154,27 @@ mod tests {
             assert_eq!(seen.load(Relaxed), 3);
         });
         set_quiet(false);
+    }
+
+    #[test]
+    fn a_line_first_seen_loud_goes_quiet_with_the_whole_stack() {
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(CAP)
+            .with(EnvFilter::new("info"))
+            .with(Quiet)
+            .with(Count(Arc::clone(&seen)))
+            .with(Option::<Count>::None);
+        tracing::subscriber::with_default(subscriber, || {
+            // One callsite, first reached loud (what a filter_fn then kept).
+            for quiet in [false, true, false, true] {
+                set_quiet(quiet);
+                tracing::info!("line");
+            }
+            tracing::warn!("kept");
+        });
+        set_quiet(false);
+        assert_eq!(seen.load(Relaxed), 3);
     }
 }
