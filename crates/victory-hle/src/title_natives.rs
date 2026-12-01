@@ -266,9 +266,12 @@ pub(crate) const RANDOM_VEHICLE_CAP: usize = 0xa4a_7d1c;
 pub(crate) const PARKED_VEHICLE_CAP: usize = 0xa4a_7d24;
 /// The per-frame density globals (floats the game puts back to 1 every
 /// frame: `+0x95c700` the vehicles', `+0x62f310` the peds' block): what the
-/// `*_DENSITY_FRAME_*` natives clamp, and +0x6dd5884, which only the reset
-/// writes and `+0xe9f40` multiplies into a ped density.
-pub(crate) const FRAME_DENSITIES: [usize; 7] = [0xa4a_7d14, 0xa4a_7d18, 0xa4a_7d20, 0x6dd_5880, 0x6dd_5884, 0x6dd_5888, 0x6dd_588c];
+/// `*_DENSITY_FRAME_*` natives clamp, and +0x6dd5884 and +0x6dd5894, which
+/// only the reset writes: `+0xe9f40` multiplies the first into a ped
+/// density, `+0x4ea8400` (the ped density with +0x6dd5880 and +0x6dd5888)
+/// the second.
+pub(crate) const FRAME_DENSITIES: [usize; 8] =
+    [0xa4a_7d14, 0xa4a_7d18, 0xa4a_7d20, 0x6dd_5880, 0x6dd_5884, 0x6dd_5888, 0x6dd_588c, 0x6dd_5894];
 
 /// `[+0x7f028e4]`: how many ms a game minute lasts (what
 /// `SET_MILLISECONDS_PER_GAME_MINUTE` sets).
@@ -469,6 +472,9 @@ pub(crate) const USED: [Native; 21] = [
             Helper { what: "ped densities reset", at: 0x62_f310, hex: "c4e27d1805bf7b9905c5fc11055f657a06c5f877c3" },
             Helper { what: "ped density reader", at: 0x4ed_4f00, hex: "c5fa10057809f001c5fa59056009f001c3" },
             Helper { what: "ped density reader 2", at: 0xe_9f40, hex: "c5fa10053cb9ce06c5fa590528b9ce06c3" },
+            // In the ped density (`+0x4ea8400`): the +0x6dd5888 part, times
+            // +0x6dd5894, times the +0x6dd5880 part.
+            Helper { what: "ped density product", at: 0x4ea_8430, hex: "e86b010000c5fa593557d4f201e8beca0200" },
         ],
     },
     Native {
@@ -1105,6 +1111,9 @@ mod tests {
         assert_eq!(global(0x513_f300, helper(0x513_f300).hex, 4, 8), FRAME_DENSITIES[0]);
         assert_eq!(global(0x4ed_4f00, helper(0x4ed_4f00).hex, 4, 8), FRAME_DENSITIES[3]);
         assert_eq!(global(0xe_9f40, helper(0xe_9f40).hex, 4, 8), FRAME_DENSITIES[4]);
+        assert_eq!(global(0x4ea_8430, helper(0x4ea_8430).hex, 9, 0xd), FRAME_DENSITIES[7]);
+        let product = targets(0x4ea_8430, helper(0x4ea_8430).hex);
+        assert!(product.contains(&0x4ea_85a0) && product.contains(&0x4ed_4f00));
         // The proofs: handler -> the ped -> the command; clear likewise.
         let proofs = targets(0x4bd_82b0, native(SET_ENTITY_PROOFS_ALL).hex);
         assert!(proofs.contains(&0x526_e340) && proofs.contains(&0x4be_1c20));

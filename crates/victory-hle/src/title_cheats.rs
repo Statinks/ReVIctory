@@ -35,8 +35,9 @@
 //! | Save bench spot | `GET_ENTITY_COORDS` and `GET_ENTITY_HEADING` of `PLAYER_PED_ID`, added to `%LOCALAPPDATA%\revictory\bench-spots.txt` (`feed::save_bench_spot`) as the next free `spotN` |
 //! | Go to bench spot | as Teleport to saved spot, to the file's spot, then `SET_ENTITY_HEADING` to its heading. Read back: the position and the heading |
 //! | Freeze clock (hold) | `SET_MILLISECONDS_PER_GAME_MINUTE(2^28)` (the length before kept, set back when off); each frame the game minute and the clock are read, and set again (`SET_CLOCK_TIME`) only if they moved |
-//! | Hold clear weather (hold) | the weather type whose hash is `atStringHash` of "clear", "extrasunny" or "sunny" (GTA VI has SUNNY) in the types list, held by the game's own persist (`+0x2371e60(index, 0)`, what `SET_WEATHER_TYPE` reaches; the held type `[+0xab461cc]`), set again whenever it is not that; off: `+0x2370e70` (held type -1) |
-//! | No traffic or pedestrians (hold) | `SET_RANDOM_VEHICLE_DENSITY(0)` and `SET_PARKED_VEHICLE_DENSITY(0)` (caps the game does not reset; the ones before put back when off); the seven per-frame densities (`title_natives::FRAME_DENSITIES`, reset to 1 by the game each frame) stored at 0 at every call of the game's task-queue function (many a frame, so before the population reads them whatever the frame's order), and their six natives called each frame |
+//! | Hold clear weather (hold) | the season's sun ([`CLEAR_WEATHERS`]: AM_Sunny_W in winter, by the types' names in `feed::WEATHER_NAMES`, each checked by its hash), held by the game's own persist (`+0x2371e60(index, 0)`, what `SET_WEATHER_TYPE` reaches; the held type `[+0xab461cc]`), set again whenever it is not that; off: `+0x2370e70` (held type -1) |
+//! | Weather type (hold; the pipe's `weather <name\|index>`) | that type, held as above |
+//! | No traffic or pedestrians (hold) | `SET_RANDOM_VEHICLE_DENSITY(0)` and `SET_PARKED_VEHICLE_DENSITY(0)` (caps the game does not reset; the ones before put back when off); the eight per-frame densities (`title_natives::FRAME_DENSITIES`, reset to 1 by the game each frame) stored at 0 at every call of the game's task-queue function (many a frame, so before the population reads them whatever the frame's order), and their six natives called each frame |
 //! | Invincible, never wanted (hold) | `SET_ENTITY_PROOFS_ALL(player, true, 6)` when on, again every 2 s or for a new player ped; each frame the wanted level read, cleared (`+0x2367480`, as Clear wanted) when above 0; off: `CLEAR_PED_PROOFS` |
 //!
 //! The holds start off, last while the game runs, and are made on the
@@ -425,7 +426,7 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
         ],
         Cheat::SaveNamedSpot => &[natives::PLAYER_PED_ID, natives::GET_ENTITY_COORDS, natives::GET_ENTITY_HEADING],
         Cheat::FreezeClock(_) => &[natives::SET_MILLISECONDS_PER_GAME_MINUTE, natives::SET_CLOCK_TIME, "game timer"],
-        Cheat::WeatherClear(_) => &["weather persist", "weather persist clear", "game timer"],
+        Cheat::WeatherClear(_) | Cheat::WeatherType(_) => &["weather persist", "weather persist clear", "game timer"],
         Cheat::NoTraffic(_) => &[
             natives::VEHICLE_DENSITY_FRAME_1,
             natives::VEHICLE_DENSITY_FRAME_2,
@@ -738,6 +739,35 @@ fn pool_use(base: usize, pool: usize) -> Option<(u32, u32)> {
     Some((peek(pool + 0x10, 4)? as u32, peek(pool + 0xc, 4)? as u32))
 }
 
+/// How many live entries of a pool have each population kind (the entity's
+/// +0xe8 bits 18-21, GamingCommunityCC/gta6-offsets-dumper's layout: 1-5
+/// ambient; SET_ENTITY_HEADING's command treats 6 and 7 apart, GTA V's
+/// permanent and mission), as `kind:count`. Read only, for the log: what
+/// a removal of ambient entities would take is to be seen live first. A
+/// pool: +0 its entries, +8 their size, +0xc how many, +0x28 a word per
+/// entry, +0x30 the bits a live entry's word has (as `+0xbc0170` reads it).
+fn population_mix(base: usize, pool: usize) -> String {
+    let mix = || -> Option<String> {
+        let pool = peek(base + pool, 8).filter(|p| *p != 0)? as usize;
+        let items = peek(pool, 8)? as usize;
+        let size = peek(pool + 8, 4)? as u32 as usize;
+        let slots = (peek(pool + 0xc, 4)? as u32 as usize).min(0x2_0000);
+        let words = read(peek(pool + 0x28, 8)? as usize, slots * 4)?;
+        let live = peek(pool + 0x30, 4)? as u32;
+        let mut kinds = [0u32; 16];
+        for (i, w) in words.chunks_exact(4).enumerate() {
+            let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            if word & live != live || items == 0 {
+                continue;
+            }
+            let Some(flags) = peek(items + i * size + 0xe8, 4) else { continue };
+            kinds[(flags as u32 >> 18 & 0xf) as usize] += 1;
+        }
+        Some(kinds.iter().enumerate().filter(|(_, n)| **n > 0).map(|(k, n)| format!("{k}:{n}")).collect::<Vec<_>>().join(" "))
+    };
+    mix().unwrap_or_else(|| "unreadable".to_owned())
+}
+
 /// Every 10 s: the vehicles and peds in the world (the pools' taken
 /// slots), the game frames since, and the holds on.
 fn say_counts(base: usize) {
@@ -761,9 +791,19 @@ fn say_counts(base: usize) {
     .filter(|(c, _)| feed::held(*c))
     .map(|(_, n)| n)
     .collect();
+    static TYPES_SAID: AtomicBool = AtomicBool::new(false);
+    if !TYPES_SAID.load(Relaxed) {
+        let types = weather_types(base);
+        if !types.is_empty() {
+            TYPES_SAID.store(true, Relaxed);
+            say_weather_types(&types);
+        }
+    }
     tracing::info!(
         vehicles = %say(pool_use(base, VEHICLE_POOL)),
         peds = %say(pool_use(base, PED_POOL)),
+        vehicle_kinds = %population_mix(base, VEHICLE_POOL),
+        ped_kinds = %population_mix(base, PED_POOL),
         frames = since,
         holds = %if held.is_empty() { "none".to_owned() } else { held.join(", ") },
         "bench: in the world (pool slots taken), every 10 s"
@@ -976,6 +1016,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
                 | Cheat::NativeClock(_)
                 | Cheat::FreezeClock(_)
                 | Cheat::WeatherClear(_)
+                | Cheat::WeatherType(_)
                 | Cheat::NoTraffic(_)
                 | Cheat::Invincible(false)
         )
@@ -1083,6 +1124,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::SaveNamedSpot => save_named_spot(base),
         Cheat::FreezeClock(on) => freeze_clock(base, on),
         Cheat::WeatherClear(on) => weather_clear(base, on),
+        Cheat::WeatherType(i) => weather_type(base, i),
         Cheat::NoTraffic(on) => no_traffic(base, on),
         Cheat::Invincible(on) => invincible(base, on),
     }
@@ -1269,10 +1311,12 @@ const PROOF_EVERY: u64 = 2000;
 const HOLD_TICK: u32 = 0xffff_fffd;
 const HOLD_RELEASE: u32 = 0xffff_fffc;
 /// The weather types Hold clear weather looks for, by `atStringHash`.
-/// GTA VI's types are GTA V's string hashes of their names: 168 types in
-/// 1.0.2.1, among them SUNNY (the second), CLOUDS, OVERCAST, RAIN, THUNDER
-/// (play-20261201-060235); no CLEAR or EXTRASUNNY.
-const CLEAR_WEATHERS: [&str; 3] = ["clear", "extrasunny", "sunny"];
+/// The clear weathers Hold clear weather tries, in order, `{}` the season
+/// of the weather now (`_W`, `_Sp`, `_Su`, `_Au` of its name, none for the
+/// others): the types are `feed::WEATHER_NAMES`. Bench run 20261201-064423:
+/// a clear blue sky with hard sun shadows was AM_Sunny_W blending to
+/// AM_HighPressure_W (52/48); the base type SUNNY (1) was cloudy and dim.
+const CLEAR_WEATHERS: [&str; 6] = ["AM_Sunny{}", "AM_Clear{}", "AM_HighPressure{}", "AM_Sunny", "AM_Clear", "SUNNY"];
 
 /// What the bench's holds keep, on the game's update.
 struct Holds {
@@ -1418,10 +1462,51 @@ fn release_weather(base: usize) {
     unsafe { game::<Release>(base, WEATHER_CLEAR_PERSIST)() };
 }
 
-/// Hold clear weather on (the clear type set and held by the game) or off.
-fn weather_clear(base: usize, on: bool) -> Result<String, String> {
+/// The name of weather type `index` if its hash is that name's (else none).
+fn weather_name(types: &[u32], index: usize) -> Option<&'static str> {
+    let name = *feed::WEATHER_NAMES.get(index)?;
+    (types.get(index) == Some(&string_hash(name))).then_some(name)
+}
+
+/// The season suffix of a weather type's name (`_W`, `_Sp`, `_Su`, `_Au`).
+fn season_of(name: &str) -> &'static str {
+    ["_W", "_Sp", "_Su", "_Au"].into_iter().find(|s| name.ends_with(s)).unwrap_or("")
+}
+
+/// The clear weather to hold: the first of [`CLEAR_WEATHERS`] (the season
+/// of `now`'s name filled in) whose hash is one of `types`, and its index.
+fn pick_clear(types: &[u32], now: Option<usize>) -> Option<(String, usize)> {
+    let season = now.and_then(|i| weather_name(types, i)).map_or("", season_of);
+    CLEAR_WEATHERS
+        .iter()
+        .map(|w| w.replace("{}", season))
+        .filter(|w| !w.ends_with('_'))
+        .find_map(|w| types.iter().position(|t| *t == string_hash(&w)).map(|i| (w, i)))
+}
+
+/// Holds weather type `index` (`what`, for the texts): set now, held by
+/// the game, checked each frame.
+fn hold_weather(base: usize, index: u32, what: &str) -> Result<String, String> {
     let mut h = holds();
+    let before = weather_now(base);
+    persist_weather(base, index);
+    let after = (weather_now(base), weather_held(base));
+    if after != (Some((index, index)), Some(index as i32)) {
+        return Err(format!("The game did not take weather type {index} ({what}): from/to {:?}, held {:?}; not held.", after.0, after.1));
+    }
+    h.weather = Some(index);
+    holds_changed(&h);
+    let types = weather_types(base);
+    let name_of = |i: u32| weather_name(&types, i as usize).unwrap_or("?");
+    let before = before.map_or("unreadable".to_owned(), |(from, to)| format!("{from} {} / {to} {}", name_of(from), name_of(to)));
+    Ok(format!("On: weather {before} -> {index} {what}, held there by the game."))
+}
+
+/// Hold clear weather on (the clear type for the season set and held by
+/// the game) or off.
+fn weather_clear(base: usize, on: bool) -> Result<String, String> {
     if !on {
+        let mut h = holds();
         let was = h.weather.take();
         holds_changed(&h);
         if was.is_none() {
@@ -1431,28 +1516,36 @@ fn weather_clear(base: usize, on: bool) -> Result<String, String> {
         return Ok("Off: the weather is the game's again (it moves on from here).".to_owned());
     }
     let types = weather_types(base);
-    let found = CLEAR_WEATHERS.iter().find_map(|name| {
-        let hash = string_hash(name);
-        types.iter().position(|t| *t == hash).map(|i| (*name, hash, i as u32))
-    });
-    let Some((name, hash, index)) = found else {
-        let listed: Vec<String> = types.iter().map(|t| format!("{t:#010x}")).collect();
-        tracing::info!(types = %listed.join(" "), "title cheats: no weather type is named clear, extrasunny or sunny by its hash");
+    let now = weather_now(base).map(|w| w.0 as usize);
+    let Some((name, index)) = pick_clear(&types, now) else {
+        say_weather_types(&types);
         return Err(format!(
-            "No weather type of the game's ({}) is named CLEAR, EXTRASUNNY or SUNNY by its hash; nothing changed (the log lists them).",
+            "None of the clear weathers ({}) is one of the game's {} types by its hash; nothing changed (the log lists them).",
+            CLEAR_WEATHERS.join(", "),
             types.len()
         ));
     };
-    let before = weather_now(base);
-    persist_weather(base, index);
-    let after = (weather_now(base), weather_held(base));
-    if after != (Some((index, index)), Some(index as i32)) {
-        return Err(format!("The game did not take weather type {index} ({name}): from/to {:?}, held {:?}; not held.", after.0, after.1));
+    hold_weather(base, index as u32, &name)
+}
+
+/// Weather type `index` set and held (the bench pipe's `weather`).
+fn weather_type(base: usize, index: u8) -> Result<String, String> {
+    let types = weather_types(base);
+    if usize::from(index) >= types.len() {
+        return Err(format!("No weather type {index}: the game has {} (0 to {}).", types.len(), types.len().saturating_sub(1)));
     }
-    h.weather = Some(index);
-    holds_changed(&h);
-    let before = before.map_or("unreadable".to_owned(), |(from, to)| format!("{from}/{to}"));
-    Ok(format!("On: weather types {before} -> {index}/{index} ({}, {hash:#010x}), held there by the game.", name.to_uppercase()))
+    let name = weather_name(&types, usize::from(index)).map_or_else(|| format!("(unnamed, hash {:#010x})", types[usize::from(index)]), str::to_owned);
+    hold_weather(base, u32::from(index), &name)
+}
+
+/// The game's weather types in the log, once: index, hash, name.
+fn say_weather_types(types: &[u32]) {
+    let listed: Vec<String> = types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{i} {t:#010x} {}", weather_name(types, i).unwrap_or("?")))
+        .collect();
+    tracing::info!(count = types.len(), types = %listed.join(", "), "title cheats: the game's weather types (index hash name)");
 }
 
 /// The six per-frame density natives called with `value`.
@@ -2262,15 +2355,18 @@ mod tests {
         no_traffic(b, false).unwrap();
         assert_eq!(vehicle_caps(b), Some((0.5, 1.0)));
 
-        // The weather: three types, the third SUNNY (GTA VI's clear); the
+        // The weather: the game's 168 types by their names' hashes; the
         // fake persist writes the type from, to and held; its release -1.
-        let mut types = vec![0u8; 3 * natives::WEATHER_TYPE_SIZE];
-        for (i, hash) in [0xf5a8_7b65u32, 0x30fd_af5c, string_hash("SUNNY")].into_iter().enumerate() {
-            types[i * natives::WEATHER_TYPE_SIZE..][..4].copy_from_slice(&hash.to_le_bytes());
+        let mut types = vec![0u8; feed::WEATHER_NAMES.len() * natives::WEATHER_TYPE_SIZE];
+        for (i, name) in feed::WEATHER_NAMES.iter().enumerate() {
+            types[i * natives::WEATHER_TYPE_SIZE..][..4].copy_from_slice(&string_hash(name).to_le_bytes());
         }
         fake.write(natives::WEATHER_TYPES, &imm(types.as_ptr() as u64));
-        fake.write(natives::WEATHER_TYPE_COUNT, &3u32.to_le_bytes());
-        assert_eq!(weather_types(b), vec![0xf5a8_7b65, 0x30fd_af5c, 0x614a_1f91]);
+        fake.write(natives::WEATHER_TYPE_COUNT, &(feed::WEATHER_NAMES.len() as u32).to_le_bytes());
+        let live = weather_types(b);
+        assert_eq!(live.len(), 168);
+        assert_eq!((live[1], live[48], live[52]), (0x614a_1f91, 0x9387_4ce2, 0x065b_91ae));
+        assert_eq!(weather_name(&live, 52), Some("AM_Sunny_W"));
         // mov rax, held ; mov [rax], ecx ; mov rax, from ; mov [rax], ecx ;
         // mov [rax+4], ecx
         let mut persist = vec![0x48, 0xb8];
@@ -2283,18 +2379,34 @@ mod tests {
         release.extend(imm((b + WEATHER_PERSIST) as u64));
         release.extend([0xc7, 0x00, 0xff, 0xff, 0xff, 0xff, 0xc3]);
         fake.write(WEATHER_CLEAR_PERSIST, &release);
-        fake.write(WEATHER_FROM, &[0, 0, 0, 0, 1, 0, 0, 0]);
+        // Winter, blending AM_Sunny_W to AM_HighPressure_W: the winter sun.
+        fake.write(WEATHER_FROM, &[52, 0, 0, 0, 48, 0, 0, 0]);
         fake.write(WEATHER_PERSIST, &(-1i32).to_le_bytes());
-        assert_eq!(weather_clear(b, true).unwrap(), "On: weather types 0/1 -> 2/2 (SUNNY, 0x614a1f91), held there by the game.");
+        assert_eq!(
+            weather_clear(b, true).unwrap(),
+            "On: weather 52 AM_Sunny_W / 48 AM_HighPressure_W -> 52 AM_Sunny_W, held there by the game."
+        );
         // A script let it go: the frame holds it again.
         fake.write(WEATHER_PERSIST, &(-1i32).to_le_bytes());
         hold_tick(b);
-        assert_eq!(weather_held(b), Some(2));
+        assert_eq!(weather_held(b), Some(52));
         weather_clear(b, false).unwrap();
         assert_eq!(weather_held(b), Some(-1));
         assert!(!HOLDING.load(Relaxed));
-        // No such type: refused, nothing held.
-        types[2 * natives::WEATHER_TYPE_SIZE..][..4].copy_from_slice(&0x3333u32.to_le_bytes());
+        // Other seasons and none: their own sun, else the plain AM_Sunny.
+        assert_eq!(pick_clear(&live, Some(usize::from(feed::weather_index("AM_Rain_Sp").unwrap()))), Some(("AM_Sunny_Sp".to_owned(), 67)));
+        assert_eq!(pick_clear(&live, Some(usize::from(feed::weather_index("AM_Fog_Au").unwrap()))), Some(("AM_Sunny_Au".to_owned(), 123)));
+        assert_eq!(pick_clear(&live, Some(4)), Some(("AM_Sunny".to_owned(), 21)));
+        assert_eq!(pick_clear(&live, None), Some(("AM_Sunny".to_owned(), 21)));
+        // Any type by index, held; one past the list refused.
+        assert!(weather_type(b, 48).unwrap().ends_with("-> 48 AM_HighPressure_W, held there by the game."));
+        assert_eq!(weather_held(b), Some(48));
+        assert!(weather_type(b, 168).is_err());
+        weather_clear(b, false).unwrap();
+        // No clear type at all: refused, nothing held.
+        for i in 0..feed::WEATHER_NAMES.len() {
+            types[i * natives::WEATHER_TYPE_SIZE..][..4].copy_from_slice(&0x3333u32.to_le_bytes());
+        }
         assert!(weather_clear(b, true).is_err());
         assert!(!HOLDING.load(Relaxed));
         drop((position, heading, calls, types));
