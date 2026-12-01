@@ -232,6 +232,9 @@ pub enum Cheat {
     /// The player proofed against all damage and kept without a wanted
     /// level.
     Invincible(bool),
+    /// The weather set to this type (its index in the game's list,
+    /// [`WEATHER_NAMES`]) and held, as Hold clear weather holds its own.
+    WeatherType(u8),
 }
 
 /// The game's cheat vehicles the Cheats tab spawns: the number of the
@@ -243,7 +246,7 @@ pub const CHEAT_VEHICLES: [(u8, &str); 8] =
 
 impl Cheat {
     /// Each kind of cheat once (a time of day stands for all hours).
-    pub const ALL: [Cheat; 19] = [
+    pub const ALL: [Cheat; 20] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
@@ -263,6 +266,7 @@ impl Cheat {
         Cheat::WeatherClear(false),
         Cheat::NoTraffic(false),
         Cheat::Invincible(false),
+        Cheat::WeatherType(0),
     ];
 
     /// A number for passing through the game's task queue: the kind in the
@@ -288,6 +292,7 @@ impl Cheat {
             Cheat::WeatherClear(on) => 16 | u32::from(on) << 8,
             Cheat::NoTraffic(on) => 17 | u32::from(on) << 8,
             Cheat::Invincible(on) => 18 | u32::from(on) << 8,
+            Cheat::WeatherType(i) => 19 | u32::from(i) << 8,
         }
     }
 
@@ -302,6 +307,7 @@ impl Cheat {
             16 if code >> 8 <= 1 => Some(Cheat::WeatherClear(code >> 8 == 1)),
             17 if code >> 8 <= 1 => Some(Cheat::NoTraffic(code >> 8 == 1)),
             18 if code >> 8 <= 1 => Some(Cheat::Invincible(code >> 8 == 1)),
+            19 if code >> 8 <= 0xff => Some(Cheat::WeatherType((code >> 8) as u8)),
             kind if code >> 8 == 0 => Cheat::ALL.get(kind as usize).copied().filter(|c| !c.has_value()),
             _ => None,
         }
@@ -320,6 +326,7 @@ impl Cheat {
             Cheat::WeatherClear(_) => Cheat::WeatherClear(false),
             Cheat::NoTraffic(_) => Cheat::NoTraffic(false),
             Cheat::Invincible(_) => Cheat::Invincible(false),
+            Cheat::WeatherType(_) => Cheat::WeatherType(0),
             c => c,
         }
     }
@@ -337,6 +344,7 @@ impl Cheat {
                 | Cheat::WeatherClear(_)
                 | Cheat::NoTraffic(_)
                 | Cheat::Invincible(_)
+                | Cheat::WeatherType(_)
         )
     }
 
@@ -362,6 +370,7 @@ impl Cheat {
             Cheat::WeatherClear(_) => "Hold clear weather",
             Cheat::NoTraffic(_) => "No traffic or pedestrians",
             Cheat::Invincible(_) => "Invincible, never wanted",
+            Cheat::WeatherType(_) => "Weather type",
         }
     }
 
@@ -375,7 +384,9 @@ impl Cheat {
 /// The cheat a line of text names (the local control channel's words):
 /// `go-spot <n>` (the n-th spot of the bench's file, from 0, or a spot's
 /// name), `save-spot`, `freeze-clock on|off`, `weather-clear on|off`,
-/// `no-traffic on|off`, `invincible on|off`, `clock <hour>` (the native
+/// `no-traffic on|off`, `invincible on|off`, `weather <name|index>` (a
+/// weather type of [`WEATHER_NAMES`], held; `weather off` lets it go),
+/// `clock <hour>` (the native
 /// clock), `save-spot-legacy` and `go-spot-legacy` (the spot kept in
 /// memory). Case and extra spaces do not matter.
 pub fn cheat_from_name(text: &str) -> Option<Cheat> {
@@ -396,10 +407,193 @@ pub fn cheat_from_name(text: &str) -> Option<Cheat> {
         ["no-traffic", v] => on(v).map(Cheat::NoTraffic),
         ["invincible", v] => on(v).map(Cheat::Invincible),
         ["clock", h] => h.parse::<u8>().ok().filter(|h| *h < 24).map(Cheat::NativeClock),
+        ["weather", "off"] => Some(Cheat::WeatherClear(false)),
+        ["weather", w] => w.parse::<u8>().ok().or_else(|| weather_index(w)).map(Cheat::WeatherType),
         ["save-spot-legacy"] => Some(Cheat::SaveSpot),
         ["go-spot-legacy"] => Some(Cheat::GoToSpot),
         _ => None,
     }
+}
+
+/// The game's weather types in its order (1.0.2.1: 168), by the names whose
+/// `atStringHash` is each type's hash: the names are the timecycle files'
+/// in `common.rpf` (`AM_<kind>[_<season>]`, seasons W, Sp, Su, Au; the first
+/// sixteen are older base types). The HLE side checks each hash before it
+/// uses a name.
+pub const WEATHER_NAMES: [&str; 168] = [
+    "HIGHPRESSURE",
+    "SUNNY",
+    "MISTY",
+    "FOG",
+    "CLOUDS",
+    "OVERCAST",
+    "OVERCASTDARK",
+    "DRIZZLE",
+    "RAIN",
+    "THUNDER",
+    "THUNDERSTORM",
+    "HURRICANE",
+    "SHOWER",
+    "HAIL",
+    "SandStorm",
+    "CALIBRATION",
+    "AM_OVERCAST_LIGHT",
+    "AM_HighPressure",
+    "AM_HighPressure_cool",
+    "AM_Clear",
+    "AM_Clear_cool",
+    "AM_Sunny",
+    "AM_Misty",
+    "AM_PatchyMist",
+    "AM_Fog",
+    "AM_VeryFoggy",
+    "AM_Scattered_Clouds",
+    "AM_Clouds",
+    "AM_Mixed",
+    "AM_Mixed_Heavy",
+    "AM_Overcast_Bright",
+    "AM_Overcast",
+    "AM_Haze",
+    "AM_Haze_Cool",
+    "AM_VeryHaze",
+    "AM_HeavyRain",
+    "AM_Rain",
+    "AM_Shower",
+    "AM_HeavyShowerA",
+    "AM_HeavyShowerB",
+    "AM_Drizzle",
+    "AM_Thunder",
+    "AM_Thunder_Lightning",
+    "AM_Thunder_Storm",
+    "AM_Tropical_Storm",
+    "AM_Hurricane",
+    "AM_Convection",
+    "AM_Seafog",
+    "AM_HighPressure_W",
+    "AM_HighPressure_coolN_W",
+    "AM_Clear_W",
+    "AM_Clear_coolN_W",
+    "AM_Sunny_W",
+    "AM_Mixed_W",
+    "AM_Misty_W",
+    "AM_PatchyMist_W",
+    "AM_Fog_W",
+    "AM_VeryFoggy_W",
+    "AM_Overcast_Bright_W",
+    "AM_Scattered_Clouds_W",
+    "AM_Drizzle_W",
+    "AM_Shower_W",
+    "AM_Convection_W",
+    "AM_Seafog_W",
+    "AM_HighPressure_Sp",
+    "AM_HighPressure_CoolN_Sp",
+    "AM_Clear_Sp",
+    "AM_Sunny_Sp",
+    "AM_Scattered_Clouds_Sp",
+    "AM_Mixed_Sp",
+    "AM_Overcast_Bright_Sp",
+    "AM_Clouds_Sp",
+    "AM_Drizzle_Sp",
+    "AM_Rain_Sp",
+    "AM_HeavyRain_Sp",
+    "AM_Shower_Sp",
+    "AM_Shower_Clear_Sp",
+    "AM_Shower_Mixed_Sp",
+    "AM_Shower_MixedH_Sp",
+    "AM_Shower_Thin_Sp",
+    "AM_Shower_Thick_Sp",
+    "AM_Convection_Sp",
+    "AM_Misty_Sp",
+    "AM_PatchyMist_Sp",
+    "AM_Fog_Sp",
+    "AM_VeryFoggy_Sp",
+    "AM_Seafog_Sp",
+    "AM_HighPressure_Su",
+    "AM_Clear_Su",
+    "AM_Sunny_Su",
+    "AM_Clear_Cool_Su",
+    "AM_Scattered_Clouds_Su",
+    "AM_Scattered_Cool_Clouds_Su",
+    "AM_Clouds_Su",
+    "AM_Haze_Su",
+    "AM_Haze_Cool_Su",
+    "AM_VeryHaze_Su",
+    "AM_Mixed_Su",
+    "AM_Mixed_Cool_Su",
+    "AM_Mixed_Heavy_Su",
+    "AM_Overcast_Bright_Su",
+    "AM_Overcast_Bright_Cool_Su",
+    "AM_Overcast_Su",
+    "AM_Rain_Su",
+    "AM_HeavyRain_Su",
+    "AM_Shower_Su",
+    "AM_Shower_Clear_Su",
+    "AM_Shower_Mixed_Su",
+    "AM_Shower_MixedH_Su",
+    "AM_Shower_Thin_Su",
+    "AM_Shower_Thick_Su",
+    "AM_HeavyShowerA_Su",
+    "AM_HeavyShowerB_Su",
+    "AM_Drizzle_Su",
+    "AM_Thunder_Su",
+    "AM_Thunder_Thick_Su",
+    "AM_Thunder_Lightning_Su",
+    "AM_Thunder_Storm_Su",
+    "AM_Tropical_Storm_Su",
+    "AM_Convection_Su",
+    "AM_HighPressure_Au",
+    "AM_Clear_Au",
+    "AM_Clear_Cool_Au",
+    "AM_Sunny_Au",
+    "AM_Scattered_Clouds_Au",
+    "AM_Scattered_Clouds_Cool_Au",
+    "AM_Clouds_Au",
+    "AM_Mixed_Au",
+    "AM_Mixed_Heavy_Au",
+    "AM_Haze_Au",
+    "AM_Overcast_Bright_Au",
+    "AM_Overcast_Au",
+    "AM_Rain_Au",
+    "AM_HeavyRain_Au",
+    "AM_Shower_Au",
+    "AM_Shower_Clear_Au",
+    "AM_Shower_Mixed_Au",
+    "AM_Shower_MixedH_Au",
+    "AM_Shower_Thin_Au",
+    "AM_Shower_Thick_Au",
+    "AM_HeavyShowerA_Au",
+    "AM_HeavyShowerB_Au",
+    "AM_Drizzle_Au",
+    "AM_Thunder_Au",
+    "AM_Thunder_Thick_Au",
+    "AM_Thunder_Lightning_Au",
+    "AM_Thunder_Storm_Au",
+    "AM_Tropical_Storm_Au",
+    "AM_Hurricane_Au",
+    "AM_Misty_Au",
+    "AM_PatchyMist_Au",
+    "AM_Fog_Au",
+    "AM_VeryFoggy_Au",
+    "AM_Convection_Au",
+    "AM_Seafog_Au",
+    "AM_MISSION_StealSafe",
+    "AM_MISSION_Confront",
+    "AM_MISSION_Escort",
+    "AM_MISSION_EscortMB",
+    "AM_MISSION_Wheelchair",
+    "AM_MISSION_LaunchParty",
+    "AM_MISSION_Penthouse",
+    "AM_MISSION_Confront02",
+    "AM_MISSION_Confront03",
+    "AM_MISSION_Kidnap",
+    "AM_MISSION_KeysCookout",
+    "AM_MISSION_AirportFinale",
+    "AM_MISSION_TakenDeal",
+];
+
+/// The index of the weather type named `name` (case aside).
+pub fn weather_index(name: &str) -> Option<u8> {
+    WEATHER_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)).and_then(|i| u8::try_from(i).ok())
 }
 
 /// The index of the spot named `name` (case aside) among `spots`, if it is
@@ -799,6 +993,15 @@ mod tests {
         assert_eq!(cheat_from_name("heal"), None);
         assert_eq!(cheat_from_name(""), None);
         assert_eq!(cheat_from_name("save-spot now"), None);
+        assert_eq!(cheat_from_name("weather 52"), Some(Cheat::WeatherType(52)));
+        assert_eq!(cheat_from_name("weather am_sunny_w"), Some(Cheat::WeatherType(52)));
+        assert_eq!(cheat_from_name("weather AM_HighPressure_W"), Some(Cheat::WeatherType(48)));
+        assert_eq!(cheat_from_name("weather SUNNY"), Some(Cheat::WeatherType(1)));
+        assert_eq!(cheat_from_name("weather off"), Some(Cheat::WeatherClear(false)));
+        assert_eq!(cheat_from_name("weather nosuch"), None);
+        assert_eq!(cheat_from_name("weather 300"), None);
+        assert_eq!(WEATHER_NAMES.len(), 168);
+        assert_eq!(weather_index("am_misty_w"), Some(54));
     }
 
     /// The new kinds through the queue's codes, and the holds' state.
@@ -812,6 +1015,7 @@ mod tests {
             Cheat::WeatherClear(true),
             Cheat::NoTraffic(false),
             Cheat::Invincible(true),
+            Cheat::WeatherType(167),
         ] {
             assert_eq!(Cheat::from_code(c.code()), Some(c));
         }
