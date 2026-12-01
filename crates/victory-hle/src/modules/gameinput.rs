@@ -327,6 +327,132 @@ fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
     }
 }
 
+/// The bench's idle-camera nudge (`title_cheats`' No idle camera): while
+/// on, and while no real input (a pad, the keys, the mouse stand-in) is in
+/// use, the pads the title reads get a short right-stick push every
+/// [`idle_nudge::EVERY`], left and right in turn, so the game's idle timer
+/// sees input while the view barely moves (net zero). Real input stops it,
+/// and it waits [`idle_nudge::EVERY`] after the last.
+pub(crate) mod idle_nudge {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    /// Whether the nudge is on (the hold sets it).
+    pub(crate) static ON: AtomicBool = AtomicBool::new(false);
+    /// Pushes so far, and polls left alone because real input was in use.
+    pub(crate) static NUDGES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    /// A push every this long, lasting [`LENGTH`] (a few of the title's
+    /// frames: it reads the latest reading when it polls).
+    pub(crate) const EVERY: Duration = Duration::from_secs(4);
+    pub(crate) const LENGTH: Duration = Duration::from_millis(60);
+
+    /// How far the push goes (`VICTORY_IDLE_NUDGE`, 0.05 to 1; 0.3 by
+    /// default, above usual stick dead zones).
+    pub(crate) fn amplitude() -> f32 {
+        static A: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        *A.get_or_init(|| {
+            std::env::var("VICTORY_IDLE_NUDGE").ok().and_then(|v| v.parse::<f32>().ok()).filter(|a| (0.05..=1.0).contains(a)).unwrap_or(0.3)
+        })
+    }
+
+    struct Timing {
+        /// When the push now under way began.
+        started: Option<Instant>,
+        /// When the last push ended, the last real input was seen.
+        last: Option<Instant>,
+        real: Option<Instant>,
+        /// The next push's direction.
+        sign: f32,
+    }
+
+    static TIMING: Mutex<Timing> = Mutex::new(Timing { started: None, last: None, real: None, sign: 1.0 });
+
+    /// The right-stick x to add at this poll (`now`); `real_idle`: no real
+    /// input is in use.
+    pub(crate) fn offset(real_idle: bool, now: Instant) -> f32 {
+        if !ON.load(Relaxed) {
+            return 0.0;
+        }
+        let mut t = TIMING.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, step) = next(&mut t, real_idle, now, amplitude());
+        match step {
+            Step::Began => {
+                NUDGES.fetch_add(1, Relaxed);
+            }
+            Step::Skipped => {
+                SKIPPED.fetch_add(1, Relaxed);
+            }
+            Step::None => {}
+        }
+        x
+    }
+
+    /// What a poll did.
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum Step {
+        None,
+        Began,
+        Skipped,
+    }
+
+    /// [`offset`] on `t`, with push `a`.
+    fn next(t: &mut Timing, real_idle: bool, now: Instant, a: f32) -> (f32, Step) {
+        if !real_idle {
+            t.real = Some(now);
+            if t.started.take().is_some() {
+                t.sign = -t.sign;
+                t.last = Some(now);
+            }
+            return (0.0, Step::Skipped);
+        }
+        if let Some(start) = t.started {
+            if now.saturating_duration_since(start) < LENGTH {
+                return (t.sign * a, Step::None);
+            }
+            t.started = None;
+            t.sign = -t.sign;
+            t.last = Some(now);
+        }
+        let quiet = |at: Option<Instant>| at.is_none_or(|at| now.saturating_duration_since(at) >= EVERY);
+        if quiet(t.real) && quiet(t.last) {
+            t.started = Some(now);
+            return (t.sign * a, Step::Began);
+        }
+        (0.0, Step::None)
+    }
+
+    /// Pushes alternate, last [`LENGTH`], come every [`EVERY`] and wait for
+    /// real input to be over.
+    #[test]
+    fn a_nudge_alternates_and_yields_to_real_input() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut t = Timing { started: None, last: Some(t0), real: None, sign: 1.0 };
+        assert_eq!(next(&mut t, true, at(1000), 0.3), (0.0, Step::None));
+        assert_eq!(next(&mut t, true, at(4000), 0.3), (0.3, Step::Began));
+        assert_eq!(next(&mut t, true, at(4030), 0.3), (0.3, Step::None));
+        assert_eq!(next(&mut t, true, at(4070), 0.3), (0.0, Step::None));
+        assert_eq!(next(&mut t, true, at(8070), 0.3), (-0.3, Step::Began));
+        // Real input in the middle of a push ends it; the next waits 4 s.
+        assert_eq!(next(&mut t, false, at(8080), 0.3), (0.0, Step::Skipped));
+        assert_eq!(next(&mut t, true, at(12_000), 0.3), (0.0, Step::None));
+        assert_eq!(next(&mut t, true, at(12_080), 0.3), (0.3, Step::Began));
+    }
+
+    /// Starts afresh (the hold turned on).
+    pub(crate) fn reset() {
+        let mut t = TIMING.lock().unwrap_or_else(|e| e.into_inner());
+        *t = Timing { started: None, last: Some(Instant::now()), real: None, sign: 1.0 };
+    }
+}
+
+/// Whether a pad is at rest (no button, sticks and triggers within 0.1).
+fn at_rest(pad: &PadState) -> bool {
+    pad.buttons == 0 && [pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().all(|v| v.abs() < 0.1)
+}
+
 /// Two pads as one: buttons of both, and of each axis and trigger the one
 /// pushed further.
 fn merged(a: PadState, b: PadState) -> PadState {
@@ -686,6 +812,15 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let stand_in = merged(fallback(&keys), mouse);
+        // The bench's idle-camera nudge, only while nothing real is in use.
+        let real_idle = keys.is_empty() && at_rest(&mouse) && pads.iter().flatten().all(at_rest);
+        let nudge = idle_nudge::offset(real_idle, Instant::now());
+        let nudged = |mut pad: PadState| {
+            pad.right_x += nudge;
+            pad
+        };
+        let pads = pads.map(|p| p.map(nudged));
+        let stand_in = nudged(stand_in);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);

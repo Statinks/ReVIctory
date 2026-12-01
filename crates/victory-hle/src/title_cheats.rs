@@ -429,6 +429,8 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
         Cheat::WeatherClear(_) | Cheat::WeatherType(_) => &["weather persist", "weather persist clear", "game timer"],
         Cheat::CamTurn(..) => &[natives::SET_GAMEPLAY_CAM_HEADING_PITCH, natives::GET_GAMEPLAY_CAM_ROT, natives::PLAYER_PED_ID, natives::GET_ENTITY_HEADING],
         Cheat::CamRead => &[natives::GET_GAMEPLAY_CAM_ROT, natives::PLAYER_PED_ID, natives::GET_ENTITY_HEADING],
+        Cheat::NoIdleCam(_) => &[natives::GET_GAMEPLAY_CAM_ROT, "game timer"],
+        Cheat::IdleByte(_) => &[natives::IDLE_BYTE_CANDIDATE, "game timer"],
         Cheat::NoTraffic(_) => &[
             natives::VEHICLE_DENSITY_FRAME_1,
             natives::VEHICLE_DENSITY_FRAME_2,
@@ -788,6 +790,8 @@ fn say_counts(base: usize) {
         (Cheat::WeatherClear(false), "weather"),
         (Cheat::NoTraffic(false), "no traffic"),
         (Cheat::Invincible(false), "invincible"),
+        (Cheat::NoIdleCam(false), "no idle camera"),
+        (Cheat::IdleByte(false), "idle byte (experimental)"),
     ]
     .into_iter()
     .filter(|(c, _)| feed::held(*c))
@@ -1013,6 +1017,8 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         && !matches!(
             cheat,
             Cheat::CamRead
+                | Cheat::NoIdleCam(_)
+                | Cheat::IdleByte(_)
                 | Cheat::NextWeather
                 | Cheat::SetHour(_)
                 | Cheat::GodMode(false)
@@ -1130,6 +1136,8 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::WeatherType(i) => weather_type(base, i),
         Cheat::CamTurn(h, p) => cam_turn(base, h, p),
         Cheat::CamRead => Ok(format!("Camera {}.", cam_state(base)?)),
+        Cheat::NoIdleCam(on) => no_idle_cam(base, on),
+        Cheat::IdleByte(on) => idle_byte(base, on),
         Cheat::NoTraffic(on) => no_traffic(base, on),
         Cheat::Invincible(on) => invincible(base, on),
     }
@@ -1265,6 +1273,62 @@ fn cam_turn(base: usize, heading: i16, pitch: i8) -> Result<String, String> {
     ))
 }
 
+/// The gameplay camera's rotation (`GET_GAMEPLAY_CAM_ROT`, order 2).
+fn cam_rotation(base: usize) -> Result<[f32; 3], String> {
+    let rot = natives::handler(base, natives::GET_GAMEPLAY_CAM_ROT)?;
+    // SAFETY: as in `cam_state`.
+    let ret = unsafe { natives::call(rot, &[2]) };
+    Ok(natives::unvector([ret[0], ret[1]]))
+}
+
+/// No idle camera on (our input layer's nudge, `gameinput::idle_nudge`) or
+/// off; the camera's rotation is logged at each nudge and how far it went
+/// since on.
+fn no_idle_cam(base: usize, on: bool) -> Result<String, String> {
+    use crate::modules::gameinput::idle_nudge;
+    let mut h = holds();
+    if !on {
+        let was = h.idle_cam.take();
+        holds_changed(&h);
+        let drift = match (was, cam_rotation(base)) {
+            (Some((z0, _)), Ok(r)) => format!(" (camera z moved {:.2} since on)", angle_gap(r[2], z0)),
+            _ => String::new(),
+        };
+        return Ok(format!("Off{drift}; {} nudges, {} polls left alone for real input.", idle_nudge::NUDGES.load(Relaxed), idle_nudge::SKIPPED.load(Relaxed)));
+    }
+    let r = cam_rotation(base)?;
+    idle_nudge::reset();
+    h.idle_cam = Some((r[2], idle_nudge::NUDGES.load(Relaxed)));
+    holds_changed(&h);
+    tracing::info!(z = r[2], amplitude = idle_nudge::amplitude(), "title cheats: no idle camera on (a right-stick nudge every 4 s while no real input)");
+    Ok(format!(
+        "On: a right-stick push of {:.2} for {} ms every {} s, left and right in turn, while no pad, key or mouse is in use (VICTORY_IDLE_NUDGE sets the push). Camera z now {:.2}; the log says it at each push.",
+        idle_nudge::amplitude(),
+        idle_nudge::LENGTH.as_millis(),
+        idle_nudge::EVERY.as_secs(),
+        r[2]
+    ))
+}
+
+/// The signed difference of two angles in degrees (-180..180).
+fn angle_gap(a: f32, b: f32) -> f32 {
+    (a - b + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// The experimental idle byte on (the candidate native each frame) or off.
+fn idle_byte(base: usize, on: bool) -> Result<String, String> {
+    let mut h = holds();
+    if on {
+        natives::handler(base, natives::IDLE_BYTE_CANDIDATE)?;
+        tracing::warn!("title cheats: EXPERIMENTAL idle byte ON: the candidate native +0x3cce090 ([+0x92dfac0] = 1) is called every frame; not known to be the idle camera's");
+    } else {
+        tracing::warn!("title cheats: EXPERIMENTAL idle byte off");
+    }
+    h.idle_byte = on;
+    holds_changed(&h);
+    Ok(format!("{} (experimental: +0x3cce090 sets a per-frame byte, not known to be the idle camera's).", if on { "On" } else { "Off" }))
+}
+
 /// The heading (radians) of the player's entity `handle` (`GET_ENTITY_HEADING`).
 fn heading_of(base: usize, handle: [u64; 2]) -> Result<f32, String> {
     let get = natives::handler(base, natives::GET_ENTITY_HEADING)?;
@@ -1375,13 +1439,27 @@ struct Holds {
     traffic: Option<(f32, f32)>,
     /// Invincible: the ped last proofed, and when (ms since start).
     invincible: Option<(usize, u64)>,
+    /// No idle camera: the camera's rotation (z) when it went on, and the
+    /// nudges seen so far.
+    idle_cam: Option<(f32, u64)>,
+    /// The experimental idle byte, called each frame.
+    idle_byte: bool,
     /// Frames held, and when that was last logged.
     ticks: u64,
     logged: (u64, u64),
 }
 
 static HOLDS: std::sync::Mutex<Holds> =
-    std::sync::Mutex::new(Holds { clock: None, weather: None, traffic: None, invincible: None, ticks: 0, logged: (0, 0) });
+    std::sync::Mutex::new(Holds {
+        clock: None,
+        weather: None,
+        traffic: None,
+        invincible: None,
+        idle_cam: None,
+        idle_byte: false,
+        ticks: 0,
+        logged: (0, 0),
+    });
 /// Whether any hold is on (one load per frame of the game's).
 static HOLDING: AtomicBool = AtomicBool::new(false);
 
@@ -1395,8 +1473,14 @@ fn holds_changed(h: &Holds) {
     feed::set_held(Cheat::WeatherClear(true), h.weather.is_some());
     feed::set_held(Cheat::NoTraffic(true), h.traffic.is_some());
     feed::set_held(Cheat::Invincible(true), h.invincible.is_some());
+    feed::set_held(Cheat::NoIdleCam(true), h.idle_cam.is_some());
+    feed::set_held(Cheat::IdleByte(true), h.idle_byte);
     FRAME_STORES.store(h.traffic.is_some(), Relaxed);
-    HOLDING.store(h.clock.is_some() || h.weather.is_some() || h.traffic.is_some() || h.invincible.is_some(), Relaxed);
+    crate::modules::gameinput::idle_nudge::ON.store(h.idle_cam.is_some(), Relaxed);
+    HOLDING.store(
+        h.clock.is_some() || h.weather.is_some() || h.traffic.is_some() || h.invincible.is_some() || h.idle_cam.is_some() || h.idle_byte,
+        Relaxed,
+    );
 }
 
 /// The clock's hours, minutes and seconds.
@@ -1770,6 +1854,29 @@ fn hold_tick(base: usize) {
         }
         let _ = set_densities(base, 0.0);
     }
+    if h.idle_byte
+        && let Ok(byte) = natives::handler(base, natives::IDLE_BYTE_CANDIDATE)
+    {
+        // SAFETY: the native's handler, compared at load with the code it
+        // leads to (a store of 1 into a byte the game resets each frame); no
+        // slots. On the game's update.
+        unsafe { natives::call(byte, &[]) };
+    }
+    if let Some((z0, seen)) = h.idle_cam {
+        let n = crate::modules::gameinput::idle_nudge::NUDGES.load(Relaxed);
+        if n != seen {
+            h.idle_cam = Some((z0, n));
+            if let Ok(r) = cam_rotation(base) {
+                tracing::info!(
+                    nudge = n,
+                    x = r[0],
+                    z = r[2],
+                    since_on = angle_gap(r[2], z0),
+                    "title cheats: idle-camera nudge (camera rotation as it starts; z since on should stay near 0)"
+                );
+            }
+        }
+    }
     if let Some((last, when)) = h.invincible {
         let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
         if ped != 0 {
@@ -1807,6 +1914,8 @@ fn release_holds(base: usize) {
     let (clock, invincible, weather, traffic) = {
         let mut h = holds();
         let taken = (h.clock.take(), h.invincible.take(), h.weather.take(), h.traffic.take());
+        h.idle_cam = None;
+        h.idle_byte = false;
         holds_changed(&h);
         taken
     };
@@ -1827,7 +1936,7 @@ fn release_holds(base: usize) {
         let _ = set_vehicle_caps(base, caps_to_restore(before));
     }
     tracing::info!("title cheats: the bench holds let go (the Cheats tab was turned off)");
-    for c in [Cheat::FreezeClock(false), Cheat::WeatherClear(false), Cheat::NoTraffic(false), Cheat::Invincible(false)] {
+    for c in [Cheat::FreezeClock(false), Cheat::WeatherClear(false), Cheat::NoTraffic(false), Cheat::Invincible(false), Cheat::NoIdleCam(false), Cheat::IdleByte(false)] {
         feed::cheat_outcome(c, Outcome::Applied, "Off: the Cheats tab was turned off.".to_owned());
     }
 }

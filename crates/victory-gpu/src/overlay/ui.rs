@@ -1973,6 +1973,8 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         }
         Cheat::CamTurn(..) => "Asks the gameplay camera for a heading and pitch (the bench pipe's `cam <heading> <pitch>`), logging its rotation before and after.",
         Cheat::CamRead => "Logs the gameplay camera's rotation and the player's heading (the bench pipe's `cam`).",
+        Cheat::NoIdleCam(_) => "Keeps the idle (cinematic) camera away: a tiny right-stick push left and right in turn every few seconds while no pad, key or mouse is in use.",
+        Cheat::IdleByte(_) => "Experimental: calls a candidate per-frame camera native each frame, to compare with No idle camera.",
         Cheat::WeatherType(_) => "Sets one of the game's weather types by index or name (the bench pipe's `weather <name|index>`) and holds it.",
         Cheat::Invincible(_) => {
             "Sets all of the player's proofs (SET_ENTITY_PROOFS_ALL), again every 2 s, and clears the wanted level whenever it rises. Off: CLEAR_PED_PROOFS."
