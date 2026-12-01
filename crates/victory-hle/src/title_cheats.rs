@@ -35,14 +35,19 @@
 //! | Save bench spot | `GET_ENTITY_COORDS` and `GET_ENTITY_HEADING` of `PLAYER_PED_ID`, added to `%LOCALAPPDATA%\revictory\bench-spots.txt` (`feed::save_bench_spot`) as the next free `spotN` |
 //! | Go to bench spot | as Teleport to saved spot, to the file's spot, then `SET_ENTITY_HEADING` to its heading. Read back: the position and the heading |
 //! | Freeze clock (hold) | `SET_MILLISECONDS_PER_GAME_MINUTE(2^28)` (the length before kept, set back when off); each frame the game minute and the clock are read, and set again (`SET_CLOCK_TIME`) only if they moved |
-//! | Hold clear weather (hold) | the weather type whose hash is `atStringHash("clear")` (else `"extrasunny"`) in the types list; `SET_CURR_WEATHER_STATE(it, it, 0, false)` when on and again whenever the weather from/to read are not it |
-//! | No traffic or pedestrians (hold) | each frame the six per-frame density natives with 0 (the game puts them back to 1 itself) |
+//! | Hold clear weather (hold) | the weather type whose hash is `atStringHash` of "clear", "extrasunny" or "sunny" (GTA VI has SUNNY) in the types list, held by the game's own persist (`+0x2371e60(index, 0)`, what `SET_WEATHER_TYPE` reaches; the held type `[+0xab461cc]`), set again whenever it is not that; off: `+0x2370e70` (held type -1) |
+//! | No traffic or pedestrians (hold) | `SET_RANDOM_VEHICLE_DENSITY(0)` and `SET_PARKED_VEHICLE_DENSITY(0)` (caps the game does not reset; the ones before put back when off); the seven per-frame densities (`title_natives::FRAME_DENSITIES`, reset to 1 by the game each frame) stored at 0 at every call of the game's task-queue function (many a frame, so before the population reads them whatever the frame's order), and their six natives called each frame |
 //! | Invincible, never wanted (hold) | `SET_ENTITY_PROOFS_ALL(player, true, 6)` when on, again every 2 s or for a new player ped; each frame the wanted level read, cleared (`+0x2367480`, as Clear wanted) when above 0; off: `CLEAR_PED_PROOFS` |
 //!
 //! The holds start off, last while the game runs, and are made on the
-//! game's update thread: [`update_point`] (once a frame) hands one closure
-//! to task queue 4 (or runs it at once) while any is on; nothing more than
-//! an atomic load otherwise. Turning the tab off lets them go.
+//! game's update: the first call of the game's task-queue function in a
+//! game frame (the game timer `[+0xabbef40]` moved; [`queue_point`]) on a
+//! thread with the queues hands one closure to task queue 4 while any is on;
+//! one read and an atomic load otherwise. Turning the tab off lets them go.
+//! (Until 2026-12-01 they hung on the settings update, which runs only
+//! while the game loads: they were set once and never again.) Every 10 s,
+//! the tab on, the log says how many vehicles and peds are in the world:
+//! the pools' taken slots.
 //!
 //! The player's ped is `[+0xab56e38]` (what every cheat acts on), the player's
 //! vehicle `[+0xab760c8]`; an entity's id is at +0x9c. Every function and
@@ -61,7 +66,7 @@
 //! [`queue_point`]): whoever calls it has them.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use victory_gpu::overlay::feed::{self, Cheat, Outcome};
@@ -201,7 +206,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 39] = [
+const CHECKS: [Check; 44] = [
     // Its first instructions, with the TLS index and the per-thread queues
     // (TLS slot 0 + 0x1400).
     Check {
@@ -344,7 +349,32 @@ const CHECKS: [Check; 39] = [
         at: 0x1ce_8d10,
         hex: "4157415641554154565755534881ec98010000c5f829b42480010000488d05eddbec084889cf4d89ce4c89c689d548898424880000008b591889d9e870641e018b1085d274244889f1c5f828b424800100004881c4980100005b5d5f5e415c415d415e415fe986ce1c01488b0d77f4ec0889dae8789862fe4885c00f84f80600",
     },
+    // The bench: the game timer's getter (the frame gate), the pools' id
+    // lookups (the counts logged), the weather's persist and its release.
+    Check { what: "game timer", at: 0x5f_2ef0, hex: "8b054ac05c0ac3" },
+    Check { what: "ped of an id", at: 0x82_65c0, hex: "488b155103390a89c825ffff01000faf4208480302c3" },
+    Check {
+        what: "vehicle of an id",
+        at: 0xbc_0170,
+        hex: "81f9ffff0100750331c0c3488b1546e7ff0989c825ffff01004c8b4228458b0480c46238f24a3075df81e10000feff4181e00000fe074139c875cd0faf4208480302c3",
+    },
+    Check {
+        what: "weather persist",
+        at: WEATHER_SET_PERSIST,
+        hex: "56574883ec28390d14407d08764f89d689cfe8c9eaffff89f289f9c70543437d080000000083e202d1eae851e8a1ffc5f057c9b9ffffffff41b001893def427d08893ded427d08893d1f437d08e8feefffff4080e601408835ef427d084883c4285f5ec3",
+    },
+    Check {
+        what: "weather persist clear",
+        at: WEATHER_CLEAR_PERSIST,
+        hex: "4883ec28c5f057c9b9ffffffff41b001c70542537d08ffffffffe821000000c6053a537d080031c94883c428e97fffffff",
+    },
 ];
+
+/// `[+0xab461cc]`: the weather type held (-1: none), what `+0x2371e60`
+/// sets and `+0x2370e70` clears.
+const WEATHER_PERSIST: usize = 0xab4_61cc;
+const WEATHER_SET_PERSIST: usize = 0x237_1e60;
+const WEATHER_CLEAR_PERSIST: usize = 0x237_0e70;
 
 /// The checks every cheat needs (the queue and the player).
 const ALWAYS: [&str; 4] = ["task queue", "closure copy", "empty function", "player ped"];
@@ -394,10 +424,23 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             natives::SET_ENTITY_HEADING,
         ],
         Cheat::SaveNamedSpot => &[natives::PLAYER_PED_ID, natives::GET_ENTITY_COORDS, natives::GET_ENTITY_HEADING],
-        Cheat::FreezeClock(_) => &[natives::SET_MILLISECONDS_PER_GAME_MINUTE, natives::SET_CLOCK_TIME],
-        Cheat::WeatherClear(_) => &[natives::SET_CURR_WEATHER_STATE],
-        Cheat::NoTraffic(_) => &natives::DENSITY_FRAME,
+        Cheat::FreezeClock(_) => &[natives::SET_MILLISECONDS_PER_GAME_MINUTE, natives::SET_CLOCK_TIME, "game timer"],
+        Cheat::WeatherClear(_) => &["weather persist", "weather persist clear", "game timer"],
+        Cheat::NoTraffic(_) => &[
+            natives::VEHICLE_DENSITY_FRAME_1,
+            natives::VEHICLE_DENSITY_FRAME_2,
+            natives::VEHICLE_DENSITY_FRAME_3,
+            natives::PED_DENSITY_FRAME_1,
+            natives::PED_DENSITY_FRAME_2,
+            natives::PED_DENSITY_FRAME_3,
+            natives::SET_RANDOM_VEHICLE_DENSITY,
+            natives::SET_PARKED_VEHICLE_DENSITY,
+            natives::RESET_RANDOM_VEHICLE_DENSITY,
+            natives::RESET_PARKED_VEHICLE_DENSITY,
+            "game timer",
+        ],
         Cheat::Invincible(_) => &[
+            "game timer",
             natives::PLAYER_PED_ID,
             natives::SET_ENTITY_PROOFS_ALL,
             natives::CLEAR_PED_PROOFS,
@@ -456,6 +499,7 @@ fn verify(base: usize) -> Vec<(Cheat, Result<(), String>)> {
             differ.push(c.what);
         }
     }
+    GATE_OK.store(!differ.contains(&"game timer"), Relaxed);
     // The script natives the tab calls: each compared there, its hash
     // resolved to it.
     for (name, allowed) in natives::verify(base) {
@@ -501,6 +545,7 @@ pub(crate) fn start(base: usize) {
             } else {
                 tracing::info!(not_offered = %bad.join(" | "), "title cheats: some are not offered");
             }
+            FRAME_GATE.store(GATE_OK.load(Relaxed), Relaxed);
             feed::publish_cheats(allowed.clone());
             let _ = ALLOWED.set(allowed);
         });
@@ -566,7 +611,7 @@ fn thread_point() {
 pub(crate) fn update_point() {
     static ON: OnceLock<bool> = OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("VICTORY_CHEATS_ON_UPDATE").is_none_or(|v| v != "0"))
-        && (feed::cheats_pending() || GOD.load(Relaxed) || HOLDING.load(Relaxed) || !feed::cheats_enabled())
+        && (feed::cheats_pending() || GOD.load(Relaxed) || !feed::cheats_enabled())
     {
         point(true);
     }
@@ -578,8 +623,18 @@ pub(crate) fn update_point() {
 /// atomic load unless a cheat waits (the game calls it very often); our own
 /// hand-over calls the same function, which comes back here and is let
 /// through.
+///
+/// The bench scene rides on it too ([`frame_point`]): the game's threads
+/// call it many times a frame, so No traffic's per-frame densities are
+/// stored here every time (seven float stores), and the first call of a
+/// new game frame (the game timer moved) on a thread with the queues hands
+/// the holds' frame to queue 4.
 pub(crate) fn queue_point(_phase: i32, _closure: usize) {
-    if !feed::cheat_wants_thread() {
+    if FRAME_STORES.load(Relaxed) {
+        store_frame_densities(BASE.load(Relaxed));
+    }
+    let frame = FRAME_GATE.load(Relaxed) && new_frame();
+    if !frame && !feed::cheat_wants_thread() {
         return;
     }
     thread_local! {
@@ -589,8 +644,130 @@ pub(crate) fn queue_point(_phase: i32, _closure: usize) {
         return;
     }
     // (A panic must not unwind into the game's code.)
-    let _ = std::panic::catch_unwind(|| point(false));
+    let _ = std::panic::catch_unwind(|| {
+        if frame {
+            frame_point();
+        }
+        if feed::cheat_wants_thread() {
+            point(false);
+        }
+    });
     INSIDE.with(|i| i.set(false));
+}
+
+/// `[+0xabbef40]`: the game timer (ms; `GET_GAME_TIMER` reads it through
+/// `+0x5f2ef0`), stepped once a frame by the game's timer update
+/// (`+0x22264d0`), still while the game is paused.
+const GAME_TIME: usize = 0xabb_ef40;
+/// The game timer last seen by [`new_frame`].
+static LAST_GAME_TIME: AtomicU32 = AtomicU32::new(0);
+/// Whether the frame gate may read the game timer (its code compared at
+/// load).
+static FRAME_GATE: AtomicBool = AtomicBool::new(false);
+/// Whether the game timer's getter was the expected one at load.
+static GATE_OK: AtomicBool = AtomicBool::new(false);
+/// Whether No traffic's per-frame densities are stored at each call
+/// ([`queue_point`]).
+static FRAME_STORES: AtomicBool = AtomicBool::new(false);
+
+/// Whether the game timer moved since the last look (a new game frame):
+/// one read of it and one atomic load when it did not.
+fn new_frame() -> bool {
+    let base = BASE.load(Relaxed);
+    // SAFETY: the game's timer global, in the image's data (its getter
+    // compared at load, `FRAME_GATE`); a 4-byte read.
+    let now = unsafe { std::ptr::read_volatile((base + GAME_TIME) as *const u32) };
+    LAST_GAME_TIME.load(Relaxed) != now
+}
+
+/// No traffic's per-frame densities held at 0: the seven floats the game
+/// puts back to 1 every frame (`natives::FRAME_DENSITIES`), stored as the
+/// natives store them, whatever the order of our calls and the game's
+/// population update in the frame.
+fn store_frame_densities(base: usize) {
+    for at in natives::FRAME_DENSITIES {
+        // SAFETY: float globals of the image's data, compared at load (the
+        // natives' stores and the resets name them); the game writes them
+        // the same way.
+        unsafe { std::ptr::write_volatile((base + at) as *mut f32, 0.0) };
+    }
+}
+
+/// The first call of a game frame on a thread with the queues: the holds'
+/// frame handed to queue 4 (or, the tab turned off, the holds let go), and
+/// every 10 s the vehicles and peds in the world logged.
+fn frame_point() {
+    let base = BASE.load(Relaxed);
+    if base == 0 || !thread_has_queues() {
+        return;
+    }
+    // SAFETY: as in `new_frame`.
+    let now = unsafe { std::ptr::read_volatile((base + GAME_TIME) as *const u32) };
+    let last = LAST_GAME_TIME.load(Relaxed);
+    if last == now || LAST_GAME_TIME.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    FRAMES.fetch_add(1, Relaxed);
+    if feed::cheats_enabled() {
+        say_counts(base);
+    }
+    if !HOLDING.load(Relaxed) {
+        return;
+    }
+    if feed::cheats_enabled() {
+        hand_to_game(base, HOLD_TICK);
+    } else {
+        FRAME_STORES.store(false, Relaxed);
+        hand_to_game(base, HOLD_RELEASE);
+    }
+}
+
+/// Game frames seen by the frame gate.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// `[+0xabbe8c8]`: the vehicle pool (`+0xbc0170`, the vehicle of an id,
+/// indexes it; the cheat vehicles' spawner wants more than 4 of its slots
+/// free); `[+0xabb6918]`: the ped pool (`+0x8265c0`, the ped of an id).
+/// A pool: +0xc its slots (u32), +0x10 those taken (u32).
+const VEHICLE_POOL: usize = 0xabb_e8c8;
+const PED_POOL: usize = 0xabb_6918;
+
+/// A pool's slots taken and slots, if it is there.
+fn pool_use(base: usize, pool: usize) -> Option<(u32, u32)> {
+    let pool = peek(base + pool, 8).filter(|p| *p != 0)? as usize;
+    Some((peek(pool + 0x10, 4)? as u32, peek(pool + 0xc, 4)? as u32))
+}
+
+/// Every 10 s: the vehicles and peds in the world (the pools' taken
+/// slots), the game frames since, and the holds on.
+fn say_counts(base: usize) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static FRAMES_THEN: AtomicU64 = AtomicU64::new(0);
+    let ms = millis_since_start();
+    let last = LAST.load(Relaxed);
+    if ms.saturating_sub(last) < 10_000 || LAST.compare_exchange(last, ms, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let frames = FRAMES.load(Relaxed);
+    let since = frames - FRAMES_THEN.swap(frames, Relaxed);
+    let say = |u: Option<(u32, u32)>| u.map_or("unreadable".to_owned(), |(taken, slots)| format!("{taken} of {slots}"));
+    let held: Vec<&str> = [
+        (Cheat::FreezeClock(false), "clock"),
+        (Cheat::WeatherClear(false), "weather"),
+        (Cheat::NoTraffic(false), "no traffic"),
+        (Cheat::Invincible(false), "invincible"),
+    ]
+    .into_iter()
+    .filter(|(c, _)| feed::held(*c))
+    .map(|(_, n)| n)
+    .collect();
+    tracing::info!(
+        vehicles = %say(pool_use(base, VEHICLE_POOL)),
+        peds = %say(pool_use(base, PED_POOL)),
+        frames = since,
+        holds = %if held.is_empty() { "none".to_owned() } else { held.join(", ") },
+        "bench: in the world (pool slots taken), every 10 s"
+    );
 }
 
 /// Says once per thread (the first 8) what the queue check found there, so
@@ -616,11 +793,6 @@ fn point(on_update: bool) {
             tracing::info!("title cheats: god mode off (the Cheats tab was turned off)");
             feed::cheat_outcome(Cheat::GodMode(false), Outcome::Applied, "Off: the Cheats tab was turned off.".to_owned());
         }
-        // The bench's holds let go, on the game's update thread (where
-        // their natives may be called).
-        if on_update && HOLDING.load(Relaxed) {
-            run(&HOLD_RELEASE);
-        }
         return;
     }
     let base = BASE.load(Relaxed);
@@ -631,9 +803,7 @@ fn point(on_update: bool) {
     // God mode alone: nothing to do until its next refill is due (checked
     // before the TLS reads, the title calls in often).
     let god_due = GOD.load(Relaxed) && god_due();
-    // The bench's holds: once a frame, from the game's update.
-    let hold_due = on_update && HOLDING.load(Relaxed);
-    if !feed::cheats_pending() && !god_due && !hold_due {
+    if !feed::cheats_pending() && !god_due {
         return;
     }
     let has_queues = thread_has_queues();
@@ -672,9 +842,6 @@ fn point(on_update: bool) {
     if god_due && GOD.load(Relaxed) {
         GOD_LAST.store(millis_since_start(), Relaxed);
         hand(GOD_TICK);
-    }
-    if hold_due && HOLDING.load(Relaxed) {
-        hand(HOLD_TICK);
     }
 }
 
@@ -1102,17 +1269,21 @@ const PROOF_EVERY: u64 = 2000;
 const HOLD_TICK: u32 = 0xffff_fffd;
 const HOLD_RELEASE: u32 = 0xffff_fffc;
 /// The weather types Hold clear weather looks for, by `atStringHash`.
-const CLEAR_WEATHERS: [&str; 2] = ["clear", "extrasunny"];
+/// GTA VI's types are GTA V's string hashes of their names: 168 types in
+/// 1.0.2.1, among them SUNNY (the second), CLOUDS, OVERCAST, RAIN, THUNDER
+/// (play-20261201-060235); no CLEAR or EXTRASUNNY.
+const CLEAR_WEATHERS: [&str; 3] = ["clear", "extrasunny", "sunny"];
 
 /// What the bench's holds keep, on the game's update.
 struct Holds {
     /// Freeze clock: the time held (hours, minutes, seconds) and the game
     /// minute's length before.
     clock: Option<([u32; 3], u32)>,
-    /// Hold clear weather: the type's hash and index.
-    weather: Option<(u32, u32)>,
-    /// No traffic or pedestrians.
-    traffic: bool,
+    /// Hold clear weather: the type's index.
+    weather: Option<u32>,
+    /// No traffic or pedestrians: the random and parked vehicles' density
+    /// caps before.
+    traffic: Option<(f32, f32)>,
     /// Invincible: the ped last proofed, and when (ms since start).
     invincible: Option<(usize, u64)>,
     /// Frames held, and when that was last logged.
@@ -1121,7 +1292,7 @@ struct Holds {
 }
 
 static HOLDS: std::sync::Mutex<Holds> =
-    std::sync::Mutex::new(Holds { clock: None, weather: None, traffic: false, invincible: None, ticks: 0, logged: (0, 0) });
+    std::sync::Mutex::new(Holds { clock: None, weather: None, traffic: None, invincible: None, ticks: 0, logged: (0, 0) });
 /// Whether any hold is on (one load per frame of the game's).
 static HOLDING: AtomicBool = AtomicBool::new(false);
 
@@ -1133,9 +1304,10 @@ fn holds() -> std::sync::MutexGuard<'static, Holds> {
 fn holds_changed(h: &Holds) {
     feed::set_held(Cheat::FreezeClock(true), h.clock.is_some());
     feed::set_held(Cheat::WeatherClear(true), h.weather.is_some());
-    feed::set_held(Cheat::NoTraffic(true), h.traffic);
+    feed::set_held(Cheat::NoTraffic(true), h.traffic.is_some());
     feed::set_held(Cheat::Invincible(true), h.invincible.is_some());
-    HOLDING.store(h.clock.is_some() || h.weather.is_some() || h.traffic || h.invincible.is_some(), Relaxed);
+    FRAME_STORES.store(h.traffic.is_some(), Relaxed);
+    HOLDING.store(h.clock.is_some() || h.weather.is_some() || h.traffic.is_some() || h.invincible.is_some(), Relaxed);
 }
 
 /// The clock's hours, minutes and seconds.
@@ -1223,25 +1395,41 @@ fn weather_now(base: usize) -> Option<(u32, u32)> {
     Some((peek(base + WEATHER_FROM, 4)? as u32, peek(base + WEATHER_TO, 4)? as u32))
 }
 
-/// The weather set to type `hash` from and to by `SET_CURR_WEATHER_STATE`.
-fn set_weather(base: usize, hash: u32) -> Result<(), String> {
-    let set = natives::handler(base, natives::SET_CURR_WEATHER_STATE)?;
-    // SAFETY: the native's handler, compared at load with the code it leads
-    // to, with the slots its code reads: two hashes, the blend (a float),
-    // a bool (false); on the game's update.
-    unsafe { natives::call(set, &[u64::from(hash), u64::from(hash), natives::float(0.0), 0]) };
-    Ok(())
+/// The weather type held ([`WEATHER_PERSIST`]), -1: none.
+fn weather_held(base: usize) -> Option<i32> {
+    peek(base + WEATHER_PERSIST, 4).map(|v| v as u32 as i32)
 }
 
-/// Hold clear weather on (set now and held) or off.
+/// The weather set to type `index` now and held there by the game itself
+/// (`+0x2371e60`, what `SET_WEATHER_TYPE` reaches for a persisting type:
+/// from, to and the held type all `index`), flags 0.
+fn persist_weather(base: usize, index: u32) {
+    type Persist = unsafe extern "system" fn(u32, u8);
+    // SAFETY: the game's function (compared at load), with an index below
+    // the types' count (it checks it again), on the game's update.
+    unsafe { game::<Persist>(base, WEATHER_SET_PERSIST)(index, 0) };
+}
+
+/// The held weather let go (`+0x2370e70`: held type -1, the weather free
+/// to move on).
+fn release_weather(base: usize) {
+    type Release = unsafe extern "system" fn();
+    // SAFETY: the game's function (compared at load), on the game's update.
+    unsafe { game::<Release>(base, WEATHER_CLEAR_PERSIST)() };
+}
+
+/// Hold clear weather on (the clear type set and held by the game) or off.
 fn weather_clear(base: usize, on: bool) -> Result<String, String> {
     let mut h = holds();
     if !on {
         let was = h.weather.take();
         holds_changed(&h);
-        return Ok(if was.is_some() { "Off: the weather moves on from here." } else { "Off (it was not on)." }.to_owned());
+        if was.is_none() {
+            return Ok("Off (it was not on).".to_owned());
+        }
+        release_weather(base);
+        return Ok("Off: the weather is the game's again (it moves on from here).".to_owned());
     }
-    natives::handler(base, natives::SET_CURR_WEATHER_STATE)?;
     let types = weather_types(base);
     let found = CLEAR_WEATHERS.iter().find_map(|name| {
         let hash = string_hash(name);
@@ -1249,22 +1437,22 @@ fn weather_clear(base: usize, on: bool) -> Result<String, String> {
     });
     let Some((name, hash, index)) = found else {
         let listed: Vec<String> = types.iter().map(|t| format!("{t:#010x}")).collect();
-        tracing::info!(types = %listed.join(" "), "title cheats: no weather type is named clear or extrasunny by its hash");
+        tracing::info!(types = %listed.join(" "), "title cheats: no weather type is named clear, extrasunny or sunny by its hash");
         return Err(format!(
-            "No weather type of the game's ({}) is named CLEAR or EXTRASUNNY by its hash; nothing changed (the log lists them).",
+            "No weather type of the game's ({}) is named CLEAR, EXTRASUNNY or SUNNY by its hash; nothing changed (the log lists them).",
             types.len()
         ));
     };
     let before = weather_now(base);
-    set_weather(base, hash)?;
-    let after = weather_now(base);
-    if after != Some((index, index)) {
-        return Err(format!("The game kept the weather at {after:?} (from/to), not type {index} ({name}); not held."));
+    persist_weather(base, index);
+    let after = (weather_now(base), weather_held(base));
+    if after != (Some((index, index)), Some(index as i32)) {
+        return Err(format!("The game did not take weather type {index} ({name}): from/to {:?}, held {:?}; not held.", after.0, after.1));
     }
-    h.weather = Some((hash, index));
+    h.weather = Some(index);
     holds_changed(&h);
     let before = before.map_or("unreadable".to_owned(), |(from, to)| format!("{from}/{to}"));
-    Ok(format!("On: weather types {before} -> {index}/{index} ({name}, {hash:#010x}), held there."))
+    Ok(format!("On: weather types {before} -> {index}/{index} ({}, {hash:#010x}), held there by the game.", name.to_uppercase()))
 }
 
 /// The six per-frame density natives called with `value`.
@@ -1279,20 +1467,74 @@ fn set_densities(base: usize, value: f32) -> Result<(), String> {
     Ok(())
 }
 
-/// No traffic or pedestrians on (the densities held at 0 each frame) or
-/// off (the game puts them back to 1 itself).
+/// The random and parked vehicles' density caps now.
+fn vehicle_caps(base: usize) -> Option<(f32, f32)> {
+    let f = |at: usize| peek(base + at, 4).map(|v| f32::from_bits(v as u32));
+    Some((f(natives::RANDOM_VEHICLE_CAP)?, f(natives::PARKED_VEHICLE_CAP)?))
+}
+
+/// The random and parked vehicles' density caps set (`SET_RANDOM_VEHICLE_DENSITY`,
+/// `SET_PARKED_VEHICLE_DENSITY`), or put back to 1 by their resets when
+/// `caps` is `None`.
+fn set_vehicle_caps(base: usize, caps: Option<(f32, f32)>) -> Result<(), String> {
+    match caps {
+        Some((random, parked)) => {
+            let set_random = natives::handler(base, natives::SET_RANDOM_VEHICLE_DENSITY)?;
+            let set_parked = natives::handler(base, natives::SET_PARKED_VEHICLE_DENSITY)?;
+            // SAFETY (both): the natives' handlers, compared at load with
+            // the code they lead to (a store of the float into the cap),
+            // with the slot their code reads; on the game's update.
+            unsafe { natives::call(set_random, &[natives::float(random)]) };
+            unsafe { natives::call(set_parked, &[natives::float(parked)]) };
+        }
+        None => {
+            let reset_random = natives::handler(base, natives::RESET_RANDOM_VEHICLE_DENSITY)?;
+            let reset_parked = natives::handler(base, natives::RESET_PARKED_VEHICLE_DENSITY)?;
+            // SAFETY (both): as above, with no slots.
+            unsafe { natives::call(reset_random, &[]) };
+            unsafe { natives::call(reset_parked, &[]) };
+        }
+    }
+    Ok(())
+}
+
+/// The caps to put back: the ones before when they are densities, the
+/// resets' 1 otherwise.
+fn caps_to_restore(before: (f32, f32)) -> Option<(f32, f32)> {
+    let fine = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
+    (fine(before.0) && fine(before.1) && before != (1.0, 1.0)).then_some(before)
+}
+
+/// No traffic or pedestrians on (the vehicles' caps at 0, the per-frame
+/// densities stored at 0 many times a frame and set by their natives each
+/// frame) or off (the caps as they were; the game puts the per-frame ones
+/// back to 1 itself).
 fn no_traffic(base: usize, on: bool) -> Result<String, String> {
     let mut h = holds();
     if !on {
-        let was = h.traffic;
-        h.traffic = false;
+        let Some(before) = h.traffic.take() else { return Ok("Off (it was not on).".to_owned()) };
         holds_changed(&h);
-        return Ok(if was { "Off: the game's own densities from the next frame." } else { "Off (it was not on)." }.to_owned());
+        let restore = caps_to_restore(before);
+        set_vehicle_caps(base, restore)?;
+        let now = vehicle_caps(base).map_or("unreadable".to_owned(), |c| format!("{:.2}/{:.2}", c.0, c.1));
+        return Ok(format!("Off: the vehicles' density caps back to {now} (random/parked); the per-frame ones are the game's from the next frame."));
+    }
+    let before = match h.traffic {
+        Some(before) => before,
+        None => vehicle_caps(base).ok_or("The vehicles' density caps cannot be read.")?,
+    };
+    set_vehicle_caps(base, Some((0.0, 0.0)))?;
+    if vehicle_caps(base) != Some((0.0, 0.0)) {
+        return Err(format!("The game kept the vehicles' density caps at {:?}; not held.", vehicle_caps(base)));
     }
     set_densities(base, 0.0)?;
-    h.traffic = true;
+    h.traffic = Some(before);
     holds_changed(&h);
-    Ok("On: vehicle and pedestrian densities held at 0 each frame (no new ones; those there leave as the game removes them).".to_owned())
+    Ok(format!(
+        "On: the vehicles' density caps 0 (random and parked, were {:.2}/{:.2}), the per-frame vehicle and ped densities 0 \
+         (no new ones; those there leave as the game removes them). The log says how many are in the world every 10 s.",
+        before.0, before.1
+    ))
 }
 
 /// The player's proofs all set (`SET_ENTITY_PROOFS_ALL`, true) or cleared
@@ -1377,13 +1619,17 @@ fn hold_tick(base: usize) {
             said.push("clock set again".to_owned());
         }
     }
-    if let Some((hash, index)) = h.weather
-        && weather_now(base).is_some_and(|w| w != (index, index))
+    if let Some(index) = h.weather
+        && weather_held(base).is_some_and(|w| w != index as i32)
     {
-        let _ = set_weather(base, hash);
-        said.push("weather set again".to_owned());
+        persist_weather(base, index);
+        said.push("weather held again".to_owned());
     }
-    if h.traffic {
+    if h.traffic.is_some() {
+        if vehicle_caps(base).is_some_and(|c| c != (0.0, 0.0)) {
+            let _ = set_vehicle_caps(base, Some((0.0, 0.0)));
+            said.push("vehicle density caps set again".to_owned());
+        }
         let _ = set_densities(base, 0.0);
     }
     if let Some((last, when)) = h.invincible {
@@ -1410,7 +1656,7 @@ fn hold_tick(base: usize) {
             frames,
             clock = h.clock.is_some(),
             weather = h.weather.is_some(),
-            traffic = h.traffic,
+            traffic = h.traffic.is_some(),
             invincible = h.invincible.is_some(),
             "title cheats: bench holds kept (frames since the last such line)"
         );
@@ -1420,15 +1666,14 @@ fn hold_tick(base: usize) {
 /// Every hold let go (the tab was turned off), on the game's update: the
 /// game minute and the proofs set back.
 fn release_holds(base: usize) {
-    let (clock, invincible) = {
+    let (clock, invincible, weather, traffic) = {
         let mut h = holds();
-        let taken = (h.clock.take(), h.invincible.take());
-        h.weather = None;
-        h.traffic = false;
+        let taken = (h.clock.take(), h.invincible.take(), h.weather.take(), h.traffic.take());
         holds_changed(&h);
         taken
     };
-    if base == 0 {
+    // (A second release handed before the first ran finds nothing.)
+    if base == 0 || (clock.is_none() && invincible.is_none() && weather.is_none() && traffic.is_none()) {
         return;
     }
     if let Some((_, before)) = clock {
@@ -1436,6 +1681,12 @@ fn release_holds(base: usize) {
     }
     if invincible.is_some() && peek(base + PLAYER_PED, 8).unwrap_or(0) != 0 {
         let _ = set_proofs(base, false);
+    }
+    if weather.is_some() {
+        release_weather(base);
+    }
+    if let Some(before) = traffic {
+        let _ = set_vehicle_caps(base, caps_to_restore(before));
     }
     tracing::info!("title cheats: the bench holds let go (the Cheats tab was turned off)");
     for c in [Cheat::FreezeClock(false), Cheat::WeatherClear(false), Cheat::NoTraffic(false), Cheat::Invincible(false)] {
@@ -1757,6 +2008,14 @@ mod tests {
         assert_eq!(target(0x332_fe45, 0xf, 0x13), REWARD_REQUEST);
         assert_eq!(target(0x332_fe45, 3, 7), REWARD_PACKAGES);
         assert_eq!(target(0x1ce_8d10, 0x6d, 0x71), REWARD_PACKAGES);
+        // The bench: the game timer, the pools, the held weather (`mov
+        // dword [rip+d], imm32`: the immediate after the displacement).
+        assert_eq!(target(0x5f_2ef0, 2, 6), GAME_TIME);
+        assert_eq!(target(0x82_65c0, 3, 7), PED_POOL);
+        assert_eq!(target(0xbc_0170, 0xe, 0x12), VEHICLE_POOL);
+        assert_eq!(target(WEATHER_SET_PERSIST, 0x49, 0x4d), WEATHER_PERSIST);
+        assert_eq!(target(WEATHER_CLEAR_PERSIST, 0x12, 0x1a), WEATHER_PERSIST);
+        assert_eq!(target(WEATHER_SET_PERSIST, 0x8, 0xc), natives::WEATHER_TYPE_COUNT);
         // The reason (mov dword [rsp+38h], imm32) and the cash item.
         let request = bytes(CHECKS.iter().find(|c| c.at == 0x332_fe45).unwrap().hex);
         assert_eq!(u32::from_le_bytes(request[0x24..0x28].try_into().unwrap()), REWARD_REASON);
@@ -1935,7 +2194,8 @@ mod tests {
         assert_eq!(freeze_clock(b, false).unwrap(), "Off: the clock runs again (a game minute lasts 5000 ms).");
         assert!(!HOLDING.load(Relaxed) && !feed::held(Cheat::FreezeClock(false)));
 
-        // The densities: each fake counts its calls.
+        // The densities: each per-frame fake counts its calls; the caps'
+        // sets store their float into the caps, the resets 1.0.
         let mut calls = Box::new([0u64; 6]);
         for (i, name) in natives::DENSITY_FRAME.into_iter().enumerate() {
             let mut count = vec![0x48, 0xb8];
@@ -1943,42 +2203,125 @@ mod tests {
             count.extend([0x48, 0xff, 0x00, 0xc3]);
             fake_native(0x5700 + i * 0x40, name, &count);
         }
-        no_traffic(b, true).unwrap();
+        for (i, (name, cap)) in [
+            (natives::SET_RANDOM_VEHICLE_DENSITY, natives::RANDOM_VEHICLE_CAP),
+            (natives::SET_PARKED_VEHICLE_DENSITY, natives::PARKED_VEHICLE_CAP),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // mov rax, [rcx] ; mov eax, [rax] ; mov rdx, cap ; mov [rdx], eax
+            let mut set = vec![0x48, 0x8b, 0x01, 0x8b, 0x00, 0x48, 0xba];
+            set.extend(imm((b + cap) as u64));
+            set.extend([0x89, 0x02, 0xc3]);
+            fake_native(0x5b00 + i * 0x40, name, &set);
+        }
+        for (i, (name, cap)) in [
+            (natives::RESET_RANDOM_VEHICLE_DENSITY, natives::RANDOM_VEHICLE_CAP),
+            (natives::RESET_PARKED_VEHICLE_DENSITY, natives::PARKED_VEHICLE_CAP),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // mov rax, cap ; mov dword [rax], 1.0
+            let mut reset = vec![0x48, 0xb8];
+            reset.extend(imm((b + cap) as u64));
+            reset.extend([0xc7, 0x00, 0x00, 0x00, 0x80, 0x3f, 0xc3]);
+            fake_native(0x5c00 + i * 0x40, name, &reset);
+        }
+        fake.write(natives::RANDOM_VEHICLE_CAP, &0.5f32.to_le_bytes());
+        fake.write(natives::PARKED_VEHICLE_CAP, &1.0f32.to_le_bytes());
+        for at in natives::FRAME_DENSITIES {
+            fake.write(at, &1.0f32.to_le_bytes());
+        }
+        assert!(no_traffic(b, true).unwrap().starts_with("On: the vehicles' density caps 0 (random and parked, were 0.50/1.00)"));
+        assert_eq!(vehicle_caps(b), Some((0.0, 0.0)));
+        assert!(FRAME_STORES.load(Relaxed));
+        // The per-frame stores (what the task-queue hook does at each
+        // call), on this fake image.
+        store_frame_densities(b);
+        for at in natives::FRAME_DENSITIES {
+            assert_eq!(peek(b + at, 4), Some(0), "{at:#x}");
+        }
+        // A script set the cap back: the frame sets it again.
+        fake.write(natives::RANDOM_VEHICLE_CAP, &1.0f32.to_le_bytes());
         hold_tick(b);
         hold_tick(b);
-        assert_eq!(no_traffic(b, false).unwrap(), "Off: the game's own densities from the next frame.");
+        assert_eq!(vehicle_caps(b), Some((0.0, 0.0)));
+        assert!(no_traffic(b, false).unwrap().starts_with("Off: the vehicles' density caps back to 0.50/1.00"));
+        assert!(!FRAME_STORES.load(Relaxed));
         hold_tick(b);
         // SAFETY: our box, which the fakes wrote.
         assert_eq!(unsafe { std::ptr::read_volatile(&*calls) }, [3; 6]);
+        // Caps that were the resets' own: put back by the resets.
+        assert_eq!(caps_to_restore((1.0, 1.0)), None);
+        assert_eq!(caps_to_restore((f32::NAN, 1.0)), None);
+        assert_eq!(caps_to_restore((0.2, 1.0)), Some((0.2, 1.0)));
+        no_traffic(b, true).unwrap();
+        fake.write(natives::RANDOM_VEHICLE_CAP, &0.0f32.to_le_bytes());
+        no_traffic(b, false).unwrap();
+        assert_eq!(vehicle_caps(b), Some((0.5, 1.0)));
 
-        // The weather: three types, the third clear; the fake state's set
-        // writes type 2 from and to.
+        // The weather: three types, the third SUNNY (GTA VI's clear); the
+        // fake persist writes the type from, to and held; its release -1.
         let mut types = vec![0u8; 3 * natives::WEATHER_TYPE_SIZE];
-        for (i, hash) in [0x1111u32, 0x2222, string_hash("clear")].into_iter().enumerate() {
+        for (i, hash) in [0xf5a8_7b65u32, 0x30fd_af5c, string_hash("SUNNY")].into_iter().enumerate() {
             types[i * natives::WEATHER_TYPE_SIZE..][..4].copy_from_slice(&hash.to_le_bytes());
         }
         fake.write(natives::WEATHER_TYPES, &imm(types.as_ptr() as u64));
         fake.write(natives::WEATHER_TYPE_COUNT, &3u32.to_le_bytes());
-        assert_eq!(weather_types(b), vec![0x1111, 0x2222, 0x36a8_3d84]);
-        let mut set_weather = vec![0x48, 0xb8];
-        set_weather.extend(imm((b + WEATHER_FROM) as u64));
-        set_weather.push(0x48);
-        set_weather.push(0xba);
-        set_weather.extend(imm(0x2_0000_0002));
-        set_weather.extend([0x48, 0x89, 0x10, 0xc3]);
-        fake_native(0x5a00, natives::SET_CURR_WEATHER_STATE, &set_weather);
+        assert_eq!(weather_types(b), vec![0xf5a8_7b65, 0x30fd_af5c, 0x614a_1f91]);
+        // mov rax, held ; mov [rax], ecx ; mov rax, from ; mov [rax], ecx ;
+        // mov [rax+4], ecx
+        let mut persist = vec![0x48, 0xb8];
+        persist.extend(imm((b + WEATHER_PERSIST) as u64));
+        persist.extend([0x89, 0x08, 0x48, 0xb8]);
+        persist.extend(imm((b + WEATHER_FROM) as u64));
+        persist.extend([0x89, 0x08, 0x89, 0x48, 0x04, 0xc3]);
+        fake.write(WEATHER_SET_PERSIST, &persist);
+        let mut release = vec![0x48, 0xb8];
+        release.extend(imm((b + WEATHER_PERSIST) as u64));
+        release.extend([0xc7, 0x00, 0xff, 0xff, 0xff, 0xff, 0xc3]);
+        fake.write(WEATHER_CLEAR_PERSIST, &release);
         fake.write(WEATHER_FROM, &[0, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(weather_clear(b, true).unwrap(), "On: weather types 0/1 -> 2/2 (clear, 0x36a83d84), held there.");
-        fake.write(WEATHER_FROM, &[1, 0, 0, 0, 1, 0, 0, 0]);
+        fake.write(WEATHER_PERSIST, &(-1i32).to_le_bytes());
+        assert_eq!(weather_clear(b, true).unwrap(), "On: weather types 0/1 -> 2/2 (SUNNY, 0x614a1f91), held there by the game.");
+        // A script let it go: the frame holds it again.
+        fake.write(WEATHER_PERSIST, &(-1i32).to_le_bytes());
         hold_tick(b);
-        assert_eq!(weather_now(b), Some((2, 2)));
+        assert_eq!(weather_held(b), Some(2));
         weather_clear(b, false).unwrap();
+        assert_eq!(weather_held(b), Some(-1));
         assert!(!HOLDING.load(Relaxed));
-        // No clear type: refused, nothing held.
+        // No such type: refused, nothing held.
         types[2 * natives::WEATHER_TYPE_SIZE..][..4].copy_from_slice(&0x3333u32.to_le_bytes());
         assert!(weather_clear(b, true).is_err());
         assert!(!HOLDING.load(Relaxed));
         drop((position, heading, calls, types));
+    }
+
+    /// The game's own image (`VICTORY_TITLE_EXE`), mapped read only as in
+    /// `title_natives`' test: every function the tab compares is there as
+    /// expected, so every cheat is offered. Run by hand:
+    /// `cargo test -p victory-hle --lib the_game_image_has -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn the_game_image_has_the_cheats_code() {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
+        let path = std::env::var("VICTORY_TITLE_EXE").expect("VICTORY_TITLE_EXE: the path of game_scarlett_master.exe");
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        // SAFETY: maps the file as a read-only image resource.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE) };
+        assert!(!module.is_null());
+        let base = module as usize & !0xffff;
+        for (cheat, allowed) in verify(base) {
+            println!("{}: {allowed:?}", cheat.label());
+            assert!(allowed.is_ok(), "{cheat:?}");
+        }
+        assert!(GATE_OK.load(Relaxed));
+        // SAFETY: our mapping.
+        unsafe { FreeLibrary(module) };
     }
 
     /// The title's thread-local block is `tls[index]` (the loader's index,

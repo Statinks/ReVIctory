@@ -1965,9 +1965,11 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::FreezeClock(_) => {
             "Holds the time of day: a game minute made 2^28 ms long (SET_MILLISECONDS_PER_GAME_MINUTE), the clock set back (SET_CLOCK_TIME) should it move. Off: the game minute's length as before."
         }
-        Cheat::WeatherClear(_) => "Sets the weather to the clear type (SET_CURR_WEATHER_STATE) and sets it again whenever the game moves it on.",
+        Cheat::WeatherClear(_) => {
+            "Sets the clear weather type (SUNNY in GTA VI) and has the game hold it (its own weather persist), set again if anything lets it go. Off: the weather moves on."
+        }
         Cheat::NoTraffic(_) => {
-            "Holds the game's per-frame vehicle and pedestrian densities at 0, every frame: no new traffic or pedestrians. Those already there leave as the game removes them."
+            "Caps random and parked vehicle density at 0 (SET_RANDOM/PARKED_VEHICLE_DENSITY, put back when off) and holds the per-frame vehicle and pedestrian densities at 0. Those already there leave as the game removes them; the log counts them every 10 s."
         }
         Cheat::Invincible(_) => {
             "Sets all of the player's proofs (SET_ENTITY_PROOFS_ALL), again every 2 s, and clears the wanted level whenever it rises. Off: CLEAR_PED_PROOFS."

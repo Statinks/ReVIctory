@@ -67,6 +67,8 @@
 //! | `VEHICLE_DENSITY_FRAME_1..3` (ours) | `+0x4a90fd0`, `+0x4a92940`, `+0x4a908c0` | (float) -> min of `[+0xa4a7d14]`, `[+0xa4a7d18]`, `[+0xa4a7d20]` and the value; `+0x95c700` puts all three back to 1 (per frame); `+0x513f300` multiplies `+0xa4a7d14` into the vehicle density. Found as the float natives that only clamp a global the per-frame reset restores |
 //! | `PED_DENSITY_FRAME_1..3` (ours) | `+0x4bd8960`, `+0x4bdbd40`, `+0x4bdb5e0` | (float) -> `[+0x6dd5880]` = value, min of `[+0x6dd5888]`, of `[+0x6dd588c]`; `+0x62f310` puts +0x6dd5880..+0x6dd589c back to 1; `+0x4ed4f00` reads +0x6dd5880 as a ped density. Found as above, among the ped natives |
 //! | `SET_ENTITY_PROOFS_ALL` | `+0x4bd82b0` | (handle, bool, level 1-6) -> `+0x4be1c20`: the ped's (`+0x526e340`) proofs, all (0x9249) or none, on layer 1 at that priority (`+0x62fb00`, kept unless a higher one is there); a ped not ready gets it later (a deferred command). The address was known (swavehub); its handler is its one caller |
+//! | `SET_RANDOM_VEHICLE_DENSITY`, `RESET_RANDOM_VEHICLE_DENSITY` | `+0x4a8e170`, `+0x4a7f920` | (float) / () -> `[+0xa4a7d1c]` = value / 1.0: the cap `+0x513f300` takes the vehicle density's min with; not reset per frame. The dumper's labels, and GamingCommunityCC/gta6-offsets-dumper's table names them too |
+//! | `SET_PARKED_VEHICLE_DENSITY`, `RESET_PARKED_VEHICLE_DENSITY` | `+0x4a90870`, `+0x4a7fb90` | (float) / () -> `[+0xa4a7d24]` = value / 1.0; not reset per frame. Labels as above |
 //! | `CLEAR_PED_PROOFS` | `+0x4bd4dc0` | (handle) -> `+0x4be4460`: layer 1 back to the ped's own proofs, its priority to -1 (`+0x392ef0`). Known address, as above |
 //!
 //! Not found safely, left out: a gameplay camera heading/pitch native (no
@@ -90,7 +92,7 @@ const HASH_WITHIN: usize = 0x28;
 /// where its hash load is, read from its own identification path; `more`
 /// reads code elsewhere (where the `js` jumps outside `code`).
 fn identify(code: &[u8], at: usize, more: &dyn Fn(usize, usize) -> Option<Vec<u8>>) -> Option<(u64, usize)> {
-    let window = code.get(..TEST_WITHIN + COUNT_TEST.len())?;
+    let window = &code[..code.len().min(TEST_WITHIN + COUNT_TEST.len())];
     let test = window.windows(4).position(|w| w == COUNT_TEST)?;
     let after = test + COUNT_TEST.len();
     // `js` at once, or after one 3-byte instruction (`mov rsi, rcx`).
@@ -250,6 +252,23 @@ pub(crate) const PED_DENSITY_FRAME_2: &str = "PED_DENSITY_FRAME_2";
 pub(crate) const PED_DENSITY_FRAME_3: &str = "PED_DENSITY_FRAME_3";
 pub(crate) const SET_ENTITY_PROOFS_ALL: &str = "SET_ENTITY_PROOFS_ALL";
 pub(crate) const CLEAR_PED_PROOFS: &str = "CLEAR_PED_PROOFS";
+pub(crate) const SET_RANDOM_VEHICLE_DENSITY: &str = "SET_RANDOM_VEHICLE_DENSITY";
+pub(crate) const SET_PARKED_VEHICLE_DENSITY: &str = "SET_PARKED_VEHICLE_DENSITY";
+pub(crate) const RESET_RANDOM_VEHICLE_DENSITY: &str = "RESET_RANDOM_VEHICLE_DENSITY";
+pub(crate) const RESET_PARKED_VEHICLE_DENSITY: &str = "RESET_PARKED_VEHICLE_DENSITY";
+
+/// `[+0xa4a7d1c]`: the random vehicles' density cap (`SET_RANDOM_VEHICLE_DENSITY`
+/// writes it, its reset 1.0; `+0x513f300` takes the vehicle density's min
+/// with it). Not reset per frame.
+pub(crate) const RANDOM_VEHICLE_CAP: usize = 0xa4a_7d1c;
+/// `[+0xa4a7d24]`: the parked vehicles' density (`SET_PARKED_VEHICLE_DENSITY`,
+/// its reset 1.0). Not reset per frame.
+pub(crate) const PARKED_VEHICLE_CAP: usize = 0xa4a_7d24;
+/// The per-frame density globals (floats the game puts back to 1 every
+/// frame: `+0x95c700` the vehicles', `+0x62f310` the peds' block): what the
+/// `*_DENSITY_FRAME_*` natives clamp, and +0x6dd5884, which only the reset
+/// writes and `+0xe9f40` multiplies into a ped density.
+pub(crate) const FRAME_DENSITIES: [usize; 7] = [0xa4a_7d14, 0xa4a_7d18, 0xa4a_7d20, 0x6dd_5880, 0x6dd_5884, 0x6dd_5888, 0x6dd_588c];
 
 /// `[+0x7f028e4]`: how many ms a game minute lasts (what
 /// `SET_MILLISECONDS_PER_GAME_MINUTE` sets).
@@ -272,7 +291,7 @@ pub(crate) const DENSITY_FRAME: [&str; 6] = [
 ];
 
 /// The natives the Cheats tab calls (the table in the module's notes).
-pub(crate) const USED: [Native; 17] = [
+pub(crate) const USED: [Native; 21] = [
     Native {
         name: PLAYER_PED_ID,
         hash: 0x6471_f11f_f69d_8a77,
@@ -407,6 +426,11 @@ pub(crate) const USED: [Native; 17] = [
             Helper { what: "vehicle density thunk 1", at: 0x4aa_0520, hex: "e9fbc1ebfb" },
             Helper { what: "vehicle density 1", at: 0x95_c720, hex: "c5fa100decb5b409c4e279181ddfa76605c5f258150fa86605c5f25dc8c5e857dbc5e25fd2c5eac215b2a7660502c4e3714ac020c5fa1105b8b5b409c3" },
             Helper { what: "vehicle densities reset", at: 0x95_c700, hex: "c4e2791805cfa76605c7050db6b4090000803fc5f81305f9b5b409c3" },
+            Helper {
+                what: "vehicle density reader",
+                at: 0x513_f300,
+                hex: "c5fa10050c8a3605c5fa59051c8a3605c5fa5905108a3605c5fa5905ec893605c5fa5905c8893605c5fa5905cc893605c5fa5905d0893605c5fa5905f8893605c5fa5905f8893605c5fa5d05cc893605c3",
+            },
         ],
     },
     Native {
@@ -443,6 +467,8 @@ pub(crate) const USED: [Native; 17] = [
             Helper { what: "ped density thunk 1", at: 0x4be_15a0, hex: "e94bbff8fe" },
             Helper { what: "ped density 1", at: 0x3b6_d4f0, hex: "c5fa110588832603c3" },
             Helper { what: "ped densities reset", at: 0x62_f310, hex: "c4e27d1805bf7b9905c5fc11055f657a06c5f877c3" },
+            Helper { what: "ped density reader", at: 0x4ed_4f00, hex: "c5fa10057809f001c5fa59056009f001c3" },
+            Helper { what: "ped density reader 2", at: 0xe_9f40, hex: "c5fa10053cb9ce06c5fa590528b9ce06c3" },
         ],
     },
     Native {
@@ -493,6 +519,48 @@ pub(crate) const USED: [Native; 17] = [
             Helper { what: "ped proofs clear", at: 0x4be_4460, hex: "564883ec204885c974248b899c000000e85b2038004885c074144889c1ba010000004889c6e866ea7afb806610fe4883c4205ec3" },
             Helper { what: "ped of a handle", at: 0x526_e340, hex: "564883ec20e8868f1cfb4885c0741e4889c6488b00ba591682944889f1ff500884c074094889f04883c4205ec331f6ebf3" },
             Helper { what: "proofs layer clear", at: 0x39_2ef0, hex: "56574883ec2841b8ffffffff89d64889cfe8cac5e90489f2c78497d4020000ffffffff486bd234c5fc104724c5fc104f" },
+        ],
+    },
+    Native {
+        name: SET_RANDOM_VEHICLE_DENSITY,
+        hash: 0xfa3f_f61b_2cbd_a50c,
+        at: 0x4a8_e170,
+        hex: "56574883ec28837910004889ce7829488d3d5a6304064889f9e8b26957fb488b06c5fa1000e8e65f01004889f94883c4285f5ee908f93000488b0648b90ca5bd2c1bf63ffa488908ebc5",
+        // Its thunk and the store of the float into the cap.
+        helpers: &[
+            Helper { what: "random vehicle density thunk", at: 0x4aa_4180, hex: "e97b5066fe" },
+            Helper { what: "random vehicle density", at: 0x310_9200, hex: "c5fa110514eb3907c3" },
+        ],
+    },
+    Native {
+        name: SET_PARKED_VEHICLE_DENSITY,
+        hash: 0xe065_0b81_a99a_c517,
+        at: 0x4a9_0870,
+        hex: "56574883ec28837910004889ce7829488d3d5a3c04064889f9e8b24257fb488b06c5fa1000e8f60501004889f94883c4285f5ee908d23000488b0648b917c59aa9810b65e0488908ebc5",
+        helpers: &[
+            Helper { what: "parked vehicle density thunk", at: 0x4aa_0e90, hex: "e97b8366fe" },
+            Helper { what: "parked vehicle density", at: 0x310_9210, hex: "c5fa11050ceb3907c3" },
+        ],
+    },
+    Native {
+        name: RESET_RANDOM_VEHICLE_DENSITY,
+        hash: 0x3210_eacb_106a_cab4,
+        at: 0x4a7_f920,
+        hex: "564883ec20837910007821488d35ae4b05064889f1e8065258fbe8d1c103004889f14883c4205ee964e13100488b0148b9b4ca6a10cbea1032488908ebcd",
+        // 1.0 into the set above.
+        helpers: &[
+            Helper { what: "random vehicle density reset", at: 0x4ab_bb10, hex: "c5fa1005c0b35001e9e3d664fe" },
+            Helper { what: "random vehicle density", at: 0x310_9200, hex: "c5fa110514eb3907c3" },
+        ],
+    },
+    Native {
+        name: RESET_PARKED_VEHICLE_DENSITY,
+        hash: 0xeddc_dddd_92a5_c845,
+        at: 0x4a7_fb90,
+        hex: "564883ec20837910007821488d353e4905064889f1e8964f58fbe8d1bc03004889f14883c4205ee9f4de3100488b0148b945c8a592dddddced488908ebcd",
+        helpers: &[
+            Helper { what: "parked vehicle density reset", at: 0x4ab_b880, hex: "c5fa100550b65001e983d964fe" },
+            Helper { what: "parked vehicle density", at: 0x310_9210, hex: "c5fa11050ceb3907c3" },
         ],
     },
 ];
@@ -1018,6 +1086,25 @@ mod tests {
         assert_eq!(global(0x95_c700, helper(0x95_c700).hex, 0xb, 0x13), 0xa4a_7d20);
         assert_eq!(global(0x95_c700, helper(0x95_c700).hex, 0x17, 0x1b), 0xa4a_7d14);
         assert_eq!(global(0x62_f310, helper(0x62_f310).hex, 0xd, 0x11), 0x6dd_5880);
+        // The persistent vehicle densities: handler -> thunk -> the store
+        // into the cap (reset: 1.0 into the same store); the cap is what the
+        // vehicle density reader takes its min with.
+        for (name, thunk, store, cap) in [
+            (SET_RANDOM_VEHICLE_DENSITY, 0x4aa_4180, 0x310_9200, RANDOM_VEHICLE_CAP),
+            (SET_PARKED_VEHICLE_DENSITY, 0x4aa_0e90, 0x310_9210, PARKED_VEHICLE_CAP),
+            (RESET_RANDOM_VEHICLE_DENSITY, 0x4ab_bb10, 0x310_9200, RANDOM_VEHICLE_CAP),
+            (RESET_PARKED_VEHICLE_DENSITY, 0x4ab_b880, 0x310_9210, PARKED_VEHICLE_CAP),
+        ] {
+            let n = native(name);
+            assert!(targets(n.at, n.hex).contains(&thunk), "{name}");
+            assert!(targets(thunk, helper(thunk).hex).contains(&store), "{name}");
+            assert_eq!(global(store, helper(store).hex, 4, 8), cap, "{name}");
+        }
+        let reader = bytes(helper(0x513_f300).hex);
+        assert_eq!(global(0x513_f300, helper(0x513_f300).hex, reader.len() - 5, reader.len() - 1), RANDOM_VEHICLE_CAP);
+        assert_eq!(global(0x513_f300, helper(0x513_f300).hex, 4, 8), FRAME_DENSITIES[0]);
+        assert_eq!(global(0x4ed_4f00, helper(0x4ed_4f00).hex, 4, 8), FRAME_DENSITIES[3]);
+        assert_eq!(global(0xe_9f40, helper(0xe_9f40).hex, 4, 8), FRAME_DENSITIES[4]);
         // The proofs: handler -> the ped -> the command; clear likewise.
         let proofs = targets(0x4bd_82b0, native(SET_ENTITY_PROOFS_ALL).hex);
         assert!(proofs.contains(&0x526_e340) && proofs.contains(&0x4be_1c20));
@@ -1181,9 +1268,20 @@ mod tests {
             assert!(allowed.is_ok(), "{name}");
         }
         // The bench scene's natives among them, each its hash's handler.
-        for name in [GET_ENTITY_HEADING, SET_ENTITY_HEADING, SET_MILLISECONDS_PER_GAME_MINUTE, SET_CURR_WEATHER_STATE, SET_ENTITY_PROOFS_ALL, CLEAR_PED_PROOFS]
-            .into_iter()
-            .chain(DENSITY_FRAME)
+        for name in [
+            GET_ENTITY_HEADING,
+            SET_ENTITY_HEADING,
+            SET_MILLISECONDS_PER_GAME_MINUTE,
+            SET_CURR_WEATHER_STATE,
+            SET_ENTITY_PROOFS_ALL,
+            CLEAR_PED_PROOFS,
+            SET_RANDOM_VEHICLE_DENSITY,
+            SET_PARKED_VEHICLE_DENSITY,
+            RESET_RANDOM_VEHICLE_DENSITY,
+            RESET_PARKED_VEHICLE_DENSITY,
+        ]
+        .into_iter()
+        .chain(DENSITY_FRAME)
         {
             let n = native(name);
             assert!(verified.iter().any(|(v, a)| *v == name && a.is_ok()), "{name}");
