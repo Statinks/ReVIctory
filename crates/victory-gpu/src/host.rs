@@ -175,6 +175,87 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Even presents (`VICTORY_PRESENT_PACE=1`, off by default; A/B-able with
+/// `VICTORY_AB`). Ported from eikkapine/victory-amd PR #74 (420basedonwhat,
+/// from VIctory-NVIDIA RDNA 4 work; 5800X3D + RX 9070 XT): before our
+/// Present, wait until 92% of the recent mean time between presents has
+/// passed. CPU-bound frames came in uneven pairs (about 25 ms then 50 ms);
+/// held this way, frames over 50 ms went 29.6% -> 21.8% and the change from
+/// frame to frame 27.4 -> 7.2 ms there. Nothing is held while the mean is
+/// under 20 ms (menus, loading), nor longer than 15 ms.
+fn even_present() {
+    static STATE: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
+    static HELD: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    #[cfg(feature = "diagnostics")]
+    let picked = crate::ab::pick("VICTORY_PRESENT_PACE");
+    #[cfg(not(feature = "diagnostics"))]
+    let picked: Option<bool> = None;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = picked.unwrap_or_else(|| {
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_PRESENT_PACE").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!("even presents: our Present waits for 92% of the recent mean interval (VICTORY_PRESENT_PACE=1)");
+            }
+            on
+        })
+    });
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some((last, mean)) = *state else {
+        *state = Some((now, 33.3));
+        return;
+    };
+    let since = (now - last).as_secs_f64() * 1e3;
+    let mut end = now;
+    let wait = if on { pace_wait(mean, since) } else { 0.0 };
+    if wait > 0.0 {
+        std::thread::sleep(std::time::Duration::from_secs_f64(wait / 1e3));
+        end = std::time::Instant::now();
+        HELD[0].fetch_add(1, Ordering::Relaxed);
+        HELD[1].fetch_add(((end - now).as_secs_f64() * 1e6) as u64, Ordering::Relaxed);
+    }
+    *state = Some((end, pace_mean(mean, (end - last).as_secs_f64() * 1e3)));
+    if HELD[2].fetch_add(1, Ordering::Relaxed) % 600 == 599 {
+        let (n, us) = (HELD[0].swap(0, Ordering::Relaxed), HELD[1].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "even presents (VICTORY_PRESENT_PACE={}): of the last 600 presents {n} held, {:.0} ms in all; recent mean interval {mean:.1} ms",
+            u8::from(on),
+            us as f64 / 1e3
+        );
+    }
+}
+
+/// How long [`even_present`] holds a present `since` ms after the last one,
+/// with a recent mean interval of `mean` ms.
+fn pace_wait(mean: f64, since: f64) -> f64 {
+    const PACE: f64 = 0.92;
+    const PACED_FROM_MS: f64 = 20.0;
+    const MOST_MS: f64 = 15.0;
+    let target = mean * PACE;
+    if mean >= PACED_FROM_MS && since < target { (target - since).min(MOST_MS) } else { 0.0 }
+}
+
+/// The recent mean interval after one of `interval` ms (intervals outside
+/// 5-100 ms, as at loading, are left out).
+fn pace_mean(mean: f64, interval: f64) -> f64 {
+    const WEIGHT: f64 = 0.1;
+    if (5.0..=100.0).contains(&interval) { mean * (1.0 - WEIGHT) + interval * WEIGHT } else { mean }
+}
+
+#[cfg(test)]
+#[test]
+fn presents_are_held_toward_the_mean_interval() {
+    // Uneven pairs around a 37.5 ms mean: the short one waits to 92% of it.
+    assert!((pace_wait(37.5, 25.0) - 9.5).abs() < 1e-9);
+    assert_eq!(pace_wait(37.5, 50.0), 0.0);
+    // Never over 15 ms, never under a 20 ms mean.
+    assert_eq!(pace_wait(60.0, 10.0), 15.0);
+    assert_eq!(pace_wait(16.7, 1.0), 0.0);
+    assert!((pace_mean(30.0, 40.0) - 31.0).abs() < 1e-9);
+    assert_eq!(pace_mean(30.0, 400.0), 30.0);
+}
+
 /// What the PC can still give us, in bytes: the smaller of its free physical
 /// memory and the commit it has left (`GlobalMemoryStatusEx`'s
 /// `ullAvailPageFile`), for the caches of our own that hold committed memory
@@ -12120,6 +12201,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            even_present();
             let mut showing = crate::timeline::span("the host's Present");
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");

@@ -78,6 +78,17 @@ fn summary(frames: &mut [f32]) -> (f32, f32, f32) {
     (mean, frames[frames.len() / 2], frames[frames.len() * 9 / 10])
 }
 
+/// How even the frames were, in their order: the share over 50 ms (in
+/// percent) and the mean change from one frame to the next (ms).
+fn smoothness(frames: &[f32]) -> (f32, f32) {
+    if frames.is_empty() {
+        return (0.0, 0.0);
+    }
+    let over = frames.iter().filter(|&&f| f > 50.0).count() as f32 * 100.0 / frames.len() as f32;
+    let changes: f32 = frames.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+    (over, changes / frames.len().saturating_sub(1).max(1) as f32)
+}
+
 /// The title's present ends on this thread. `change`: called when another
 /// phase begins, before any switch changes, with what `switch` is and what it
 /// will be.
@@ -109,10 +120,12 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     }
     let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
     let (was, will) = (bits(p.number), bits(number));
+    let (over, change_ms) = smoothness(&p.frames);
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame, \
+         over 50 ms {over:.1}%, frame-to-frame change {change_ms:.1} ms",
         p.number,
         on.join(" "),
         p.frames.len(),
@@ -139,6 +152,8 @@ mod tests {
         assert!(parse("0,VICTORY_A").is_none());
         assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
         assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
+        assert_eq!(smoothness(&[25.0, 55.0, 25.0, 55.0]), (50.0, 30.0));
+        assert_eq!(smoothness(&[]), (0.0, 0.0));
         assert_eq!(pick("VICTORY_NONE_SUCH"), None);
     }
 }
