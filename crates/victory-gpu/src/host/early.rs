@@ -132,6 +132,19 @@ impl Programs {
         let name = i.checked_sub(1).and_then(|i| self.names.get(&self.bound[i].1));
         name.cloned().unwrap_or_else(|| "no program of the title's".to_owned())
     }
+
+    /// Empties the recorded bindings while keeping modest collection
+    /// capacities so list resets do not churn the heap in diagnostics builds.
+    pub(super) fn clear(&mut self, cap_most: usize) {
+        self.names.clear();
+        if self.names.capacity() > cap_most {
+            self.names.shrink_to(cap_most);
+        }
+        self.bound.clear();
+        if self.bound.capacity() > cap_most {
+            self.bound.shrink_to(cap_most);
+        }
+    }
 }
 
 /// A write that title memory does not have yet.

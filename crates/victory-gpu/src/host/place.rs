@@ -99,6 +99,18 @@ fn meet(a: usize, n: usize, b: usize, m: usize) -> bool {
 pub(super) struct Sources(Vec<(usize, usize, usize)>);
 
 impl Sources {
+    /// Whether nothing is kept (for `Deferred::clear_for_reuse`'s test).
+    #[cfg(test)]
+    pub(in crate::host) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Keeps a copy as [`Sources::copied`] does (for tests outside this file).
+    #[cfg(test)]
+    pub(in crate::host) fn copied_for_test(&mut self, dst: usize, src: usize, len: usize) {
+        self.copied(dst, src, len);
+    }
+
     /// The list writes title memory at `[at, at + len)`.
     pub(super) fn written(&mut self, at: usize, len: usize) {
         if !self.0.is_empty() {

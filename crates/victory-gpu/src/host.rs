@@ -2855,6 +2855,10 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Last `(shadow_ptr, address, len)` inserted into `refreshed` since the
+    /// last title write: avoids hashing into `refreshed` on consecutive
+    /// identical refreshes.
+    last_refresh: (usize, usize, usize),
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
@@ -2872,9 +2876,9 @@ struct Deferred {
     /// Which program is bound where in the steps.
     programs: early::Programs,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Last GPU source copied into each aliased host texture in this list.
-    texture_aliases: std::collections::HashMap<usize, usize>,
+    texture_aliases: std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2911,9 +2915,80 @@ impl Deferred {
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
+        self.last_refresh = (0, 0, 0);
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+    }
+
+    /// Empties every field for the list's next recording, as
+    /// `Deferred::default()` would, but keeping the collections' capacity
+    /// (up to 4,096 entries each) so that resets do not
+    /// make and free them again (`VICTORY_CPU_CUTS`). [`ALIVE`] loses the
+    /// uploads held, as on drop. (Every field is named: one added without
+    /// its line here does not compile.)
+    fn clear_for_reuse(&mut self) {
+        const CAP_MOST: usize = 4096;
+        fn vec<T>(v: &mut Vec<T>) {
+            v.clear();
+            if v.capacity() > CAP_MOST {
+                v.shrink_to(CAP_MOST);
+            }
+        }
+        fn set<T: Eq + std::hash::Hash, S: std::hash::BuildHasher>(v: &mut std::collections::HashSet<T, S>) {
+            v.clear();
+            if v.capacity() > CAP_MOST {
+                v.shrink_to(CAP_MOST);
+            }
+        }
+        fn map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(v: &mut std::collections::HashMap<K, V, S>) {
+            v.clear();
+            if v.capacity() > CAP_MOST {
+                v.shrink_to(CAP_MOST);
+            }
+        }
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        let Deferred {
+            copies,
+            uploads,
+            upload_bytes,
+            kept,
+            bound,
+            last_refresh,
+            refreshed,
+            gpu_written,
+            filled,
+            placed,
+            programs,
+            textures,
+            texture_aliases,
+            writes,
+            backs,
+            back_wanted,
+            texture_backs,
+            budget_zeroed,
+            indirect_readable,
+        } = self;
+        vec(copies);
+        vec(uploads);
+        *upload_bytes = 0;
+        vec(kept);
+        set(bound);
+        *last_refresh = (0, 0, 0);
+        set(refreshed);
+        set(gpu_written);
+        map(filled);
+        *placed = Default::default();
+        programs.clear(CAP_MOST);
+        set(textures);
+        map(texture_aliases);
+        vec(writes);
+        vec(backs);
+        vec(back_wanted);
+        vec(texture_backs);
+        *budget_zeroed = false;
+        *indirect_readable = 0;
     }
 }
 
@@ -2921,6 +2996,87 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::{Deferred, Step};
+
+    /// Whether `d` is as `Deferred::default()` makes one (every field named:
+    /// one added without its line here does not compile).
+    fn fresh(d: &Deferred) -> bool {
+        let Deferred {
+            copies,
+            uploads,
+            upload_bytes,
+            kept,
+            bound,
+            last_refresh,
+            refreshed,
+            gpu_written,
+            filled,
+            placed,
+            programs,
+            textures,
+            texture_aliases,
+            writes,
+            backs,
+            back_wanted,
+            texture_backs,
+            budget_zeroed,
+            indirect_readable,
+        } = d;
+        let new = Deferred::default();
+        copies.is_empty()
+            && uploads.is_empty()
+            && *upload_bytes == new.upload_bytes
+            && kept.is_empty()
+            && bound.is_empty()
+            && *last_refresh == new.last_refresh
+            && refreshed.is_empty()
+            && gpu_written.is_empty()
+            && filled.is_empty()
+            && placed.is_empty()
+            && programs.last() == new.programs.last()
+            && textures.is_empty()
+            && texture_aliases.is_empty()
+            && writes.is_empty()
+            && backs.is_empty()
+            && back_wanted.is_empty()
+            && texture_backs.is_empty()
+            && *budget_zeroed == new.budget_zeroed
+            && *indirect_readable == new.indirect_readable
+    }
+
+    #[test]
+    fn cleared_for_reuse_is_a_fresh_one_with_its_room() {
+        assert!(fresh(&Deferred::default()));
+        let mut d = Deferred::default();
+        for i in 0..100 {
+            d.copies.push(Step::Copy(i, i + 1, 4));
+            d.bound.insert(i);
+            d.refreshed.insert((i, i, 4));
+            d.gpu_written.insert((i, i, 8));
+            d.filled.insert((i, 4), i as u64);
+            d.textures.insert(i);
+            d.texture_aliases.insert(i, i + 1);
+        }
+        d.last_refresh = (1, 2, 3);
+        d.placed.copied_for_test(0x1000, 0x8000, 16);
+        assert!(!d.placed.is_empty());
+        d.programs.bind(3, 0x1000, "a program");
+        d.budget_zeroed = true;
+        d.indirect_readable = 7;
+        assert!(!fresh(&d));
+        d.clear_for_reuse();
+        assert!(fresh(&d));
+        assert!(d.copies.capacity() >= 100 && d.refreshed.capacity() >= 100, "its room is kept");
+        // Room past 4,096 entries is given back.
+        d.copies.extend((0..10_000).map(|i| Step::Copy(i, i, 1)));
+        d.clear_for_reuse();
+        assert!(fresh(&d));
+        assert!(d.copies.capacity() <= 4096);
     }
 }
 
@@ -7813,7 +7969,12 @@ impl HostList {
         }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        // (`VICTORY_CPU_CUTS`: emptied in place, keeping its capacity.)
+        if crate::switch::cpu_cuts() {
+            self.deferred().clear_for_reuse();
+        } else {
+            *self.deferred() = Deferred::default();
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.read_copies.lock().unwrap_or_else(|e| e.into_inner()) = ReadCopies::default();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8658,6 +8819,14 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        // (`VICTORY_CPU_CUTS`: the range refreshed last, as often asked
+        // again at once, is in `refreshed` already.)
+        if crate::switch::cpu_cuts() {
+            if deferred.last_refresh == key {
+                return;
+            }
+            deferred.last_refresh = key;
+        }
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
@@ -9383,9 +9552,14 @@ fn refresh_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
             let start = std::time::Instant::now();
             work(i);
             let own = start.elapsed().as_nanos() as u64;
+            let lag = (start - began).as_nanos() as u64;
             seen[0].fetch_add(own, Ordering::Relaxed);
-            seen[1].fetch_max(own, Ordering::Relaxed);
-            seen[2].fetch_max((start - began).as_nanos() as u64, Ordering::Relaxed);
+            if own > seen[1].load(Ordering::Relaxed) {
+                seen[1].fetch_max(own, Ordering::Relaxed);
+            }
+            if lag > seen[2].load(Ordering::Relaxed) {
+                seen[2].fetch_max(lag, Ordering::Relaxed);
+            }
         });
         let wall = began.elapsed().as_nanos() as u64;
         let add = |i: usize, v: u64| FLUSH_SHAPE[i].fetch_add(v, Ordering::Relaxed);

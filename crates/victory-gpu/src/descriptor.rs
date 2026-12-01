@@ -930,6 +930,74 @@ pub(crate) fn null_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// [`release_dynamic`] for each of `ranges`, acquiring [`SHADER_HEAPS`] once
+/// for the batch (`VICTORY_CPU_CUTS`).
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut last: (usize, Option<&host::HostHeap>) = (0, None);
+    for &(heap, first, n) in ranges {
+        let host = if heap == last.0 {
+            last.1
+        } else {
+            let found = heaps
+                .iter()
+                .any(|&(_, _, h)| h == heap)
+                // SAFETY: registered heaps are live (removed when dropped).
+                .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
+                .flatten();
+            last = (heap, found);
+            found
+        };
+        if let Some(host) = host {
+            host.release(first, n);
+        }
+    }
+}
+
+/// `ranges` (heap, first slot, slots) sorted by heap and first slot, with
+/// ranges of one heap that overlap or touch joined: the same slots, each
+/// covered once.
+fn joined_ranges(mut ranges: Vec<(usize, u32, u32)>) -> Vec<(usize, u32, u32)> {
+    ranges.retain(|r| r.2 != 0);
+    ranges.sort_unstable_by_key(|&(h, first, _)| (h, first));
+    let mut out: Vec<(usize, u32, u32)> = Vec::with_capacity(ranges.len());
+    for (heap, first, n) in ranges {
+        if let Some(last) = out.last_mut()
+            && last.0 == heap
+            && first <= last.1.saturating_add(last.2)
+        {
+            let end = first.saturating_add(n);
+            last.2 = last.2.max(end - last.1);
+            continue;
+        }
+        out.push((heap, first, n));
+    }
+    out
+}
+
+/// [`null_dynamic`] for each of `ranges` (`VICTORY_CPU_CUTS`), acquiring
+/// [`SHADER_HEAPS`] once and joining overlapping or adjacent ranges on the
+/// same heap ([`joined_ranges`]) into one `null_range` each.
+#[cfg(windows)]
+pub(crate) fn null_dynamic_batch(ranges: Vec<(usize, u32, u32)>) {
+    if ranges.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for (heap, first, n) in joined_ranges(ranges) {
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.null_range(first, n);
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -1264,6 +1332,90 @@ fn inline() -> bool {
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Append-only count of published placed-view shapes in [`VIEWS`]: lets
+/// [`record_live`] check `PLACED` records with one atomic load (no TLS or lock).
+static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static NAMED_WHOLE_LOCAL: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    /// Direct-mapped cache from placed-view [`Shape`] to its shape number
+    /// (`VICTORY_CPU_CUTS`): shapes are never taken out, so a hit is never
+    /// stale; still, it is emptied whenever the switch has changed since it
+    /// was filled (the epoch it holds, `crate::switch::cpu_cuts_epoch`).
+    static KEPT_SHAPE_INDEX: std::cell::RefCell<Option<(u32, Box<[Option<(Shape, u32)>]>)>> = const { std::cell::RefCell::new(None) };
+}
+
+const KEPT_SHAPE_INDEX_LEN: usize = 512;
+
+/// Counts a view named whole in [`NAMED_WHOLE`]: with the CPU cuts, 64 at
+/// a time per thread; without, at once (with what the thread still held).
+#[inline]
+fn bump_named_whole(which: usize, cuts: bool) {
+    NAMED_WHOLE_LOCAL.with(|cell| {
+        let mut counts = cell.get();
+        counts[which] += 1;
+        if !cuts || counts[which] >= 64 {
+            NAMED_WHOLE[which].fetch_add(u64::from(counts[which]), std::sync::atomic::Ordering::Relaxed);
+            counts[which] = 0;
+        }
+        cell.set(counts);
+    });
+}
+
+#[inline]
+fn hash_shape(shape: &Shape) -> usize {
+    let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(shape.0);
+    for &w in &shape.1 {
+        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    for &w in &shape.2 {
+        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    ((h ^ (h >> 32)) as usize) & (KEPT_SHAPE_INDEX_LEN - 1)
+}
+
+/// What the thread's [`KEPT_SHAPE_INDEX`] holds of `shape` at `epoch`.
+fn kept_shape_index(shape: &Shape, epoch: u32) -> Option<u32> {
+    let slot = hash_shape(shape);
+    KEPT_SHAPE_INDEX.with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .as_ref()
+            .filter(|(at, _)| *at == epoch)
+            .and_then(|(_, slots)| slots[slot].as_ref())
+            .filter(|(s, _)| s == shape)
+            .map(|&(_, idx)| idx)
+    })
+}
+
+/// Keeps `shape`'s number in the thread's [`KEPT_SHAPE_INDEX`], emptying it
+/// first if it was filled at another epoch.
+fn keep_shape_index(shape: Shape, idx: u32, epoch: u32) {
+    let slot = hash_shape(&shape);
+    KEPT_SHAPE_INDEX.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let (at, slots) = cache.get_or_insert_with(|| (epoch, vec![None; KEPT_SHAPE_INDEX_LEN].into_boxed_slice()));
+        if *at != epoch {
+            slots.fill(None);
+            *at = epoch;
+        }
+        slots[slot] = Some((shape, idx));
+    });
+}
+
+/// Whether the CPU cuts are on (`crate::switch::cpu_cuts`), and the epoch
+/// of that answer.
+fn cuts_now() -> (bool, u32) {
+    #[cfg(windows)]
+    {
+        let on = crate::switch::cpu_cuts();
+        (on, crate::switch::cpu_cuts_epoch())
+    }
+    #[cfg(not(windows))]
+    {
+        (false, 0)
+    }
+}
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
@@ -1435,6 +1587,7 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        SHAPE_COUNT.store(self.shapes.len(), std::sync::atomic::Ordering::Release);
         Some(at)
     }
 
@@ -1477,7 +1630,6 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(mut view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if let View::Placed(unordered, resource, desc) = &mut view
         && blanks_filler()
     {
@@ -1487,19 +1639,28 @@ fn words_for(mut view: View) -> [u32; 2] {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    bump_named_whole(0, cuts_now().0);
                     return words;
                 }
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                    // Nearly every placed view has a shape seen before; with
+                    // the CPU cuts, the thread's cache of shapes is asked
+                    // before `VIEWS`.
+                    let (cuts, epoch) = cuts_now();
+                    let idx = cuts.then(|| kept_shape_index(&shape, epoch)).flatten().or_else(|| {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        let found = known.or_else(|| views_write().shape(shape))?;
+                        if cuts {
+                            keep_shape_index(shape, found, epoch);
+                        }
+                        Some(found)
+                    });
+                    if let Some(idx) = idx {
+                        bump_named_whole(1, cuts);
+                        return placed_words(idx, address);
                     }
                 }
             }
@@ -1952,10 +2113,14 @@ pub(crate) fn record_live(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
         0 => generation_of(i) == Some(generation),
         CONSTANT => true,
-        // (Shapes are never taken out.)
+        // (Shapes are never taken out; with the CPU cuts, one atomic count.)
         PLACED => {
             let n = shape_number(i, generation);
-            kept_shape(n).is_some() || views_read().shapes.get(n).is_some()
+            if cuts_now().0 {
+                n < SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire)
+            } else {
+                kept_shape(n).is_some() || views_read().shapes.get(n).is_some()
+            }
         }
         _ => false,
     }
@@ -2359,6 +2524,45 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn joined_ranges_cover_the_same_slots_once() {
+        use super::joined_ranges;
+        // Out of order, two heaps, overlapping, touching, apart, empty.
+        let ranges = vec![(2, 10, 5), (1, 20, 4), (1, 0, 4), (1, 4, 2), (1, 5, 10), (2, 15, 1), (2, 30, 2), (1, 40, 0), (2, 11, 1)];
+        assert_eq!(joined_ranges(ranges.clone()), vec![(1, 0, 15), (1, 20, 4), (2, 10, 6), (2, 30, 2)]);
+        let slots = |rs: &[(usize, u32, u32)]| {
+            let mut all: Vec<(usize, u32)> = rs.iter().flat_map(|&(h, f, n)| (f..f + n).map(move |s| (h, s))).collect();
+            all.sort_unstable();
+            all.dedup();
+            all
+        };
+        let joined = joined_ranges(ranges.clone());
+        assert_eq!(slots(&joined), slots(&ranges));
+        let covered: usize = joined.iter().map(|r| r.2 as usize).sum();
+        assert_eq!(covered, slots(&ranges).len(), "no slot twice");
+        assert!(joined_ranges(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn the_shape_cache_is_emptied_when_the_switch_changes() {
+        use super::{keep_shape_index, kept_shape_index};
+        let a = (false, [1; 14], [2; 14]);
+        let b = (true, [3; 14], [4; 14]);
+        assert_eq!(kept_shape_index(&a, 7), None);
+        keep_shape_index(a, 11, 7);
+        keep_shape_index(b, 12, 7);
+        assert_eq!(kept_shape_index(&a, 7), Some(11));
+        assert_eq!(kept_shape_index(&b, 7), Some(12));
+        // Another epoch (the switch went off and on): nothing kept is given.
+        assert_eq!(kept_shape_index(&a, 8), None);
+        keep_shape_index(b, 13, 8);
+        assert_eq!(kept_shape_index(&b, 8), Some(13));
+        assert_eq!(kept_shape_index(&a, 8), None, "emptied, not only hidden");
+        assert_eq!(kept_shape_index(&b, 7), None);
+        // (Per thread: another thread starts empty.)
+        std::thread::spawn(move || assert_eq!(kept_shape_index(&b, 8), None)).join().unwrap();
+    }
     use super::*;
     use crate::object::{S_OK, slot};
 
