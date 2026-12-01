@@ -47,6 +47,72 @@ macro_rules! toggled {
     }};
 }
 
+/// What [`cpu_cuts`] said last (for code that must not read the switch
+/// itself: the counting allocator, `crate::copystat`).
+static CPU_CUTS_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Bumped each time [`cpu_cuts`] is seen to change: per-thread caches kept
+/// only while it is on are emptied when it differs from theirs.
+static CPU_CUTS_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// CPU cuts of the GPU translation hot paths (`VICTORY_CPU_CUTS=1`, off by
+/// default; with `VICTORY_AB` or `VICTORY_LIVE` naming it, on and off while
+/// the title runs): batched release and nulling of dynamic descriptor slots,
+/// a per-thread cache of placed-view shapes, table entries resolved once per
+/// draw, `Deferred` kept with its capacity across list resets, repeated
+/// identical refreshes skipped, partial selection of due texture slots,
+/// pre-made null views copied, and mirror-cache hits copied straight into the
+/// slot. Ported from the ray-tracing fork's CPU cuts (d614774).
+#[cfg(windows)]
+pub(crate) fn cpu_cuts() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let on = cpu_cuts_read();
+    if CPU_CUTS_SEEN.load(Relaxed) != on && CPU_CUTS_SEEN.swap(on, Relaxed) != on {
+        CPU_CUTS_EPOCH.fetch_add(1, Relaxed);
+    }
+    on
+}
+
+/// What [`cpu_cuts`] said last, without reading the switch (no locks, no
+/// allocation: safe inside the global allocator).
+#[cfg(all(windows, feature = "diagnostics"))]
+#[inline]
+pub(crate) fn cpu_cuts_seen() -> bool {
+    CPU_CUTS_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The number of times [`cpu_cuts`] has changed.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn cpu_cuts_epoch() -> u32 {
+    CPU_CUTS_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn cpu_cuts_read() -> bool {
+    const NAME: &str = "VICTORY_CPU_CUTS";
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::OnceLock;
+        static LIVE: OnceLock<Option<usize>> = OnceLock::new();
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(on) = LIVE.get_or_init(|| crate::bench::live_slot(NAME)).and_then(crate::bench::live_at) {
+            return on;
+        }
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit(NAME)) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var(NAME).is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("CPU cuts of the translation hot paths on (VICTORY_CPU_CUTS=1)");
+        }
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;
