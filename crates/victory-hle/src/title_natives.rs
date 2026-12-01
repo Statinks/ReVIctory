@@ -71,6 +71,7 @@
 //! | `SET_PARKED_VEHICLE_DENSITY`, `RESET_PARKED_VEHICLE_DENSITY` | `+0x4a90870`, `+0x4a7fb90` | (float) / () -> `[+0xa4a7d24]` = value / 1.0; not reset per frame. Labels as above |
 //! | `SET_GAMEPLAY_CAM_HEADING_PITCH` (ours) | `+0x3cd0020` | (float, float) -> `+0x3ce3db0`: a heading request (wrapped to ±π, `+0x422ce70`) and a pitch request (`+0x422d010`) of the gameplay camera, rate 0, which its update takes. Whether the heading is the player's relative one is to be seen live (the bench pipe's `cam`) |
 //! | `GET_GAMEPLAY_CAM_ROT` | `+0x3cd1fc0` | (order) -> the gameplay camera's rotation (`+0x3ce1ff0`: its frame turned into Euler angles) |
+//! | `IDLE_BYTE_CANDIDATE` (ours, experimental) | `+0x3cce090` | () -> `+0x3cea980`: `[+0x92dfac0]` = 1, which `+0x3ceca30` puts back to 0 each frame and the frame's task list reads as a condition. A candidate for GTA V's per-frame INVALIDATE_IDLE_CAM, not tied to the idle camera by its code: only the bench pipe's `idle-byte` calls it |
 //! | `CLEAR_PED_PROOFS` | `+0x4bd4dc0` | (handle) -> `+0x4be4460`: layer 1 back to the ped's own proofs, its priority to -1 (`+0x392ef0`). Known address, as above |
 //!
 //! Not found safely, left out: a gameplay camera heading/pitch native (no
@@ -260,6 +261,7 @@ pub(crate) const RESET_RANDOM_VEHICLE_DENSITY: &str = "RESET_RANDOM_VEHICLE_DENS
 pub(crate) const RESET_PARKED_VEHICLE_DENSITY: &str = "RESET_PARKED_VEHICLE_DENSITY";
 pub(crate) const SET_GAMEPLAY_CAM_HEADING_PITCH: &str = "SET_GAMEPLAY_CAM_HEADING_PITCH";
 pub(crate) const GET_GAMEPLAY_CAM_ROT: &str = "GET_GAMEPLAY_CAM_ROT";
+pub(crate) const IDLE_BYTE_CANDIDATE: &str = "IDLE_BYTE_CANDIDATE";
 
 /// `[+0xa4a7d1c]`: the random vehicles' density cap (`SET_RANDOM_VEHICLE_DENSITY`
 /// writes it, its reset 1.0; `+0x513f300` takes the vehicle density's min
@@ -298,7 +300,7 @@ pub(crate) const DENSITY_FRAME: [&str; 6] = [
 ];
 
 /// The natives the Cheats tab calls (the table in the module's notes).
-pub(crate) const USED: [Native; 23] = [
+pub(crate) const USED: [Native; 24] = [
     Native {
         name: PLAYER_PED_ID,
         hash: 0x6471_f11f_f69d_8a77,
@@ -620,6 +622,17 @@ pub(crate) const USED: [Native; 23] = [
             at: 0x3ce_1ff0,
             hex: "56574883ec6889d64889cfe8101c3901c5fc108080010000c5fc108890010000488d5424204889f94189f0c5fc114a10c5fc1102c5f96f80b0010000c5f969c8c5f172e110c5f85bc9c5f1c6c903c4e279980d497c4702c5f8294a30c5f877e87cd1e6fd904883c4685f5ec3",
         }],
+    },
+    Native {
+        name: IDLE_BYTE_CANDIDATE,
+        hash: 0xddc1_7215_3612_9101,
+        at: 0x3cc_e090,
+        hex: "564883ec20837910007821488d353e64e0064889f1e8966a33fce8d1c801004889f14883c4205ee9f4f90c01488b0148b9019112361572c1dd488908ebcd",
+        // The store of 1, and the per-frame reset to 0.
+        helpers: &[
+            Helper { what: "frame byte set", at: 0x3ce_a980, hex: "c60539515f0501c3" },
+            Helper { what: "frame byte reset", at: 0x3ce_ca30, hex: "4883ec28e8a7f18200c60580305f05004883c428c3" },
+        ],
     },
 ];
 
@@ -1342,6 +1355,7 @@ mod tests {
             RESET_PARKED_VEHICLE_DENSITY,
             SET_GAMEPLAY_CAM_HEADING_PITCH,
             GET_GAMEPLAY_CAM_ROT,
+            IDLE_BYTE_CANDIDATE,
         ]
         .into_iter()
         .chain(DENSITY_FRAME)
