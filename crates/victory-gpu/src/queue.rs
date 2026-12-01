@@ -1178,6 +1178,7 @@ fn frame_ends() {
             behind::leave();
         }
     });
+    crate::bench::presented();
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {

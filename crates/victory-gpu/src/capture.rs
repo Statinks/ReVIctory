@@ -346,6 +346,54 @@ pub(crate) fn save_read_back(
     }
 }
 
+/// A read-back frame's rows, copied out of the buffer (8-bit RGBA or BGRA).
+pub(crate) struct Rows {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pitch: usize,
+    bgra: bool,
+    bytes: Vec<u8>,
+}
+
+impl Rows {
+    /// The pixels as 8-bit RGB, full size.
+    pub(crate) fn rgb(&self) -> Vec<u8> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for p in self.bytes[y * self.pitch..][..w * 4].chunks_exact(4) {
+                if self.bgra {
+                    rgb.extend([p[2], p[1], p[0]]);
+                } else {
+                    rgb.extend_from_slice(&p[..3]);
+                }
+            }
+        }
+        rgb
+    }
+}
+
+/// The rows of a finished read-back (as [`save_read_back`] takes them), to
+/// be made a picture elsewhere; `None` if not 8-bit color.
+pub(crate) fn read_rows(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> Option<Rows> {
+    let f = footprint.Footprint;
+    let bgra = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        _ => return None,
+    };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: as in `save_read_back`: the copy finished; the mapping spans
+    // the footprint's rows.
+    unsafe {
+        buffer.Map(0, None, Some(&mut data)).ok()?;
+        let len = f.RowPitch as usize * f.Height as usize;
+        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
+        buffer.Unmap(0, None);
+        Some(Rows { width: f.Width, height: f.Height, pitch: f.RowPitch as usize, bgra, bytes })
+    }
+}
+
 /// With `VICTORY_DUMP_TARGETS` set: title textures the frames listed in
 /// `VICTORY_CAPTURE_FRAMES` render to or write, in first-use order, saved
 /// at that frame's present as `frame-<n>-<i>-<resource>-<w>x<h>-f<format>.png`
