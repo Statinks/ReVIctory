@@ -12216,6 +12216,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             even_present();
+            // `VICTORY_LOG_LINES=0`: warnings and errors only; a live switch
+            // (bench `set`, `VICTORY_AB`), so its cost can be measured.
+            victory_core::logging::set_quiet(!crate::toggled!("VICTORY_LOG_LINES"));
             let mut showing = crate::timeline::span("the host's Present");
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
