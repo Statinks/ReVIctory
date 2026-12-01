@@ -1523,6 +1523,63 @@ fn slot_prefetch() -> bool {
     crate::toggled!("VICTORY_SLOT_PREFETCH")
 }
 
+/// Whether [`HostHeap::mirror`] looks the view of the record up once and
+/// takes it again while the record still names it ([`Looked`],
+/// `VICTORY_LOOK_ONCE=1`; off by default; A/B-able), instead of once for the
+/// buffer copy made ahead ([`slot_prefetch`]), once for the moved texture
+/// looked at ahead ([`keep_ahead`]) and once more under the slot's lock.
+///
+/// Nearly every call makes its slot again (91,000 to 107,000 a frame: the
+/// title builds its draws' tables anew each frame), so a draw's slot looked
+/// its view up two or three times. `view_at` was 14.4 s of the 790 s of CPU
+/// in 90 s of Key Lento (profile `attach-20261201-020303`; 13 s in Vice City,
+/// `-021040`): the thread's cache of views and of placed shapes (3.3 s and
+/// 3.8 s, a thread-local and a cell borrowed each time) and a placed view
+/// built from its shape (4.2 s). Taken again, the view is the one `view_at`
+/// would give from its cache: the same test ([`super::view_still`]: the
+/// entry's generation, one load), without the cache, the shape or the
+/// building. Measured (`look_once_measured`, diag profile, the thread's
+/// cache warm): three lookups 52 to 54 ns, looked up once 24 to 25 ns, for
+/// a view of an object and a placed one alike.
+fn look_once() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LOOK_ONCE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LOOK_ONCE"))
+}
+
+/// The view of the record words `i` and `generation`, looked up for one call
+/// of [`HostHeap::mirror`] ([`look_once`]).
+struct Looked {
+    i: u32,
+    generation: u32,
+    /// Taken again while the record names it.
+    once: bool,
+    view: Option<View>,
+}
+
+impl Looked {
+    fn new(i: u32, generation: u32, once: bool) -> Self {
+        Looked { i, generation, once, view: None }
+    }
+
+    /// The view the record names now, as [`view_at`] gives it.
+    fn get(&mut self) -> Option<&View> {
+        if !(self.once && self.view.is_some() && super::view_still(self.i, self.generation)) {
+            self.view = view_at(self.i, self.generation);
+        }
+        self.view.as_ref()
+    }
+
+    /// [`Looked::get`], kept.
+    fn take(mut self) -> Option<View> {
+        self.get();
+        self.view
+    }
+}
+
 fn keep_other() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_OTHER") {
@@ -5594,6 +5651,8 @@ impl HostHeap {
         if tag != VIEW_TAG && !for_draw && self.made.get(index) == Some(0) {
             return None;
         }
+        // (Looked up once for all that follows, `VICTORY_LOOK_ONCE`.)
+        let mut looked = Looked::new(i, generation, look_once());
         // A draw's buffer view about to be made: its host copy is made (or
         // found) before the slot's lock is taken, not under it
         // (`VICTORY_SLOT_PREFETCH`, on; `0`: under it, as before). Making a
@@ -5606,10 +5665,10 @@ impl HostHeap {
             && tag == VIEW_TAG
             && slot_prefetch()
             && self.made.get(index) != Some(key)
-            && let Some(view) = view_at(i, generation)
+            && let Some(view) = looked.get()
             && view.is_buffer()
         {
-            let _ = buffer_copy(&view);
+            let _ = buffer_copy(view);
         }
         // (Cheap tests first: this path runs some 110,000 times a frame.)
         if tag == VIEW_TAG
@@ -5617,13 +5676,13 @@ impl HostHeap {
             && !self.sampler
             && self.made.get(index).is_some_and(|shown| shown != 0 && shown != key)
             && self.kept.get(index as usize).is_some_and(|p| !p.load(std::sync::atomic::Ordering::Acquire).is_null())
-            && let Some(view) = view_at(i, generation)
+            && let Some(view) = looked.get()
         {
-            self.keep_safely_ahead(index, key, &view, handle);
+            self.keep_safely_ahead(index, key, view, handle);
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let view = (tag == VIEW_TAG).then(|| looked.take()).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -8852,6 +8911,76 @@ mod tests {
             drop(std::hint::black_box(lock.lock()));
         }
         println!("lock alone {:.1} ns", began.elapsed().as_nanos() as f64 / f64::from(ROUNDS * COUNT));
+    }
+
+    /// A view looked up once for `mirror` ([`Looked`]) is taken again only
+    /// while its record names it, and is the view `view_at` gives.
+    #[test]
+    fn a_view_looked_up_once_goes_with_its_record() {
+        let slots = [0u64; 4 * 2];
+        let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
+        let resource = 0x7781_0000usize as crate::object::This;
+        crate::descriptor::create_srv(std::ptr::null(), resource, std::ptr::null(), a);
+        let words = |at: u64| -> [u32; 3] {
+            // SAFETY: the slots are in `slots`.
+            unsafe { (at as *const [u32; 3]).read_unaligned() }
+        };
+        let [_, i, generation] = words(a);
+        for once in [false, true] {
+            let mut looked = Looked::new(i, generation, once);
+            assert_eq!(looked.get(), Some(&View::Shader(0x7781_0000, None)));
+            assert_eq!(looked.get(), Some(&View::Shader(0x7781_0000, None)));
+            assert_eq!(looked.take(), Some(View::Shader(0x7781_0000, None)));
+        }
+        // A placed view: made from the words and its shape.
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (0x5000_0000, 0x7fe0);
+        let placed = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        crate::descriptor::create_placed_srv(std::ptr::null(), &placed, &desc, b);
+        let [_, pi, pg] = words(b);
+        let mut looked = Looked::new(pi, pg, true);
+        assert_eq!(looked.get(), Some(&View::Placed(false, placed, desc)));
+        assert_eq!(looked.take(), view_at(pi, pg));
+        // Released: not taken again.
+        let mut looked = Looked::new(i, generation, true);
+        assert!(looked.get().is_some());
+        crate::descriptor::forget(0x7781_0000);
+        assert_eq!(looked.get(), None, "released");
+        assert_eq!(looked.take(), None);
+    }
+
+    /// `VICTORY_LOOK_ONCE`, measured: the three lookups of a draw's slot
+    /// `mirror` makes (the copy made ahead, the moved texture looked at
+    /// ahead, under the lock), by `view_at` each time and looked up once.
+    /// `cargo test --locked -p victory-gpu --lib --features diagnostics --
+    /// --ignored look_once_measured --nocapture`
+    #[test]
+    #[ignore = "measurement, prints nanoseconds a call"]
+    fn look_once_measured() {
+        const CALLS: u32 = 2_000_000;
+        let slots = [0u64; 4 * 2];
+        let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
+        crate::descriptor::create_srv(std::ptr::null(), 0x7782_0000usize as crate::object::This, std::ptr::null(), a);
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (0x6000_0000, 0x7fe0);
+        let placed = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        crate::descriptor::create_placed_srv(std::ptr::null(), &placed, &desc, b);
+        for (name, at) in [("object", a), ("placed", b)] {
+            // SAFETY: the slots are in `slots`.
+            let [_, i, generation] = unsafe { (at as *const [u32; 3]).read_unaligned() };
+            let time = |once: bool| {
+                let began = std::time::Instant::now();
+                for _ in 0..CALLS {
+                    let mut looked = Looked::new(std::hint::black_box(i), generation, once);
+                    std::hint::black_box(looked.get().is_some());
+                    std::hint::black_box(looked.get().is_some());
+                    std::hint::black_box(looked.take());
+                }
+                began.elapsed().as_nanos() as f64 / f64::from(CALLS)
+            };
+            let (each, once, each_again) = (time(false), time(true), time(false));
+            println!("{name} view: three lookups {each:.1} ns ({each_again:.1} again), looked up once {once:.1} ns");
+        }
     }
 
     /// A view's title address goes after the strides, at two dwords per
