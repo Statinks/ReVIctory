@@ -23,6 +23,9 @@
 //! | Spawn a cheat vehicle | `+0x3011d30(model hash)`: the spawner cheats 7-15 call (their wrappers, compared at load, hold the hashes; 12 is 7's model again). It looks the model up (`+0x0bf810`), has it loaded at once (`+0x3b25440`) and, with more than 4 free slots in the pool `[+0xabbe8c8]` (+0xc minus +0x10), makes the vehicle 10 m in front of the player and 2 m up. Cheats 7 and 10 keep their wrappers' guard (not while `+0x98f78a9` is set or the player's vehicle's kind, +0xfa, is 12-14). Read back: the model index (`+0x0bf810`), the pool's free slots before and after |
 //! | Add cash | the game's reward packages (`[+0xabb81f8]`, looked up by `+0x312600`): one whose only output is cash (item 0x7c407083), with no inputs, conditions or requirements, given to the player's inventory (`+0x2ede700`) as `+0x332fdd0` gives a package: `+0x1bdfa40(inventory, &id, &request, &flags)`, the request a `+0x670ed20` one (its transaction, `+0x1ce8d10`, adds the outputs). As many times as reach $100,000, at most 20. Read back: cash in the areas 0x96f2de61 and 0x545aa73a (`+0x2ee6510(inventory id, area)`, what the game's own payments read), the transaction ids (`[+0xab3cd80]`: refused) |
 //! | God mode | while on, the heal's refill (`+0x2b83c90`, with its guard) whenever the health is below its most, at most every 250 ms on the game's update. Read back: the health before and after the last refill, how many so far |
+//! | Clock by script native | the game's script native `SET_CLOCK_TIME(hour, 0, 0, false)` (`+0x3cd69a0`, [`crate::title_natives`]), the bridge's proof. Read back: the native `GET_CLOCK_HOURS` and the clock `+0xab5cdd0` |
+//! | Save spot | the natives `PLAYER_PED_ID` then `GET_ENTITY_COORDS(handle, false)`: the position kept (ours, not the game's) |
+//! | Teleport to saved spot | the native `SET_ENTITY_COORDS(handle, spot, false, false, false, false, 0.0)` (`+0x3c13760`), on foot only (no vehicle `[+0xab760c8]`). Read back: `GET_ENTITY_COORDS` before and after, the distance left |
 //!
 //! The player's ped is `[+0xab56e38]` (what every cheat acts on), the player's
 //! vehicle `[+0xab760c8]`; an entity's id is at +0x9c. Every function and
@@ -46,6 +49,7 @@ use std::time::Duration;
 
 use victory_gpu::overlay::feed::{self, Cheat, Outcome};
 
+use crate::title_natives as natives;
 use crate::title_settings::peek;
 
 /// `[+0xab56e38]`: the player's ped.
@@ -361,16 +365,20 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             "reward package",
         ],
         Cheat::GodMode(_) => &["heal cheat", "heal guard", "health refill", "health component", "health values"],
+        // The natives (`title_natives::USED`), checked there.
+        Cheat::NativeClock(_) => &[natives::SET_CLOCK_TIME, natives::GET_CLOCK_HOURS],
+        Cheat::SaveSpot => &[natives::PLAYER_PED_ID, natives::GET_ENTITY_COORDS],
+        Cheat::GoToSpot => &[natives::PLAYER_PED_ID, natives::GET_ENTITY_COORDS, natives::SET_ENTITY_COORDS],
     }
 }
 
 /// `hex` as bytes.
-fn bytes(hex: &str) -> Vec<u8> {
+pub(crate) fn bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect()
 }
 
 /// `n` bytes of our own process at `at`, if they can be read.
-fn read(at: usize, n: usize) -> Option<Vec<u8>> {
+pub(crate) fn read(at: usize, n: usize) -> Option<Vec<u8>> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut out = vec![0u8; n];
@@ -385,7 +393,7 @@ fn read(at: usize, n: usize) -> Option<Vec<u8>> {
 /// its TLS-array loads (`mov r64, gs:[0x58]`) are calls to the loader's
 /// thunks in memory (`victory_loader::tls`). `Err`: the first offset that
 /// differs (or `None`: not readable).
-fn same_code(at: usize, expected: &[u8]) -> Result<(), Option<usize>> {
+pub(crate) fn same_code(at: usize, expected: &[u8]) -> Result<(), Option<usize>> {
     let live = read(at, expected.len()).ok_or(None)?;
     if victory_loader::same_code(&live, expected) {
         return Ok(());
@@ -410,6 +418,13 @@ fn verify(base: usize) -> Vec<(Cheat, Result<(), String>)> {
             let first = at.map_or("not readable".to_owned(), |o| format!("first difference at +{o:#x}"));
             tracing::info!(what = c.what, at = format_args!("{:#x}", c.at), first = %first, "title cheats: the game's code differs from the expected");
             differ.push(c.what);
+        }
+    }
+    // The script natives the tab calls: each compared there, its hash
+    // resolved to it.
+    for (name, allowed) in natives::verify(base) {
+        if allowed.is_err() {
+            differ.push(name);
         }
     }
     Cheat::ALL
@@ -734,7 +749,7 @@ fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
 /// game did, read back.
 fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
     let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
-    if ped == 0 && !matches!(cheat, Cheat::NextWeather | Cheat::SetHour(_) | Cheat::GodMode(false)) {
+    if ped == 0 && !matches!(cheat, Cheat::NextWeather | Cheat::SetHour(_) | Cheat::GodMode(false) | Cheat::NativeClock(_)) {
         return Err("No player in the world yet (the game's player pointer is empty).".to_owned());
     }
     // SAFETY (each call below): the game's own function, its bytes compared
@@ -827,7 +842,91 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
                 None => "On (the health could not be read).".to_owned(),
             })
         }
+        Cheat::NativeClock(hour) => native_clock(base, hour),
+        Cheat::SaveSpot => {
+            let at = player_position(base)?.1;
+            *SPOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+            Ok(format!("Saved {} (GET_ENTITY_COORDS of PLAYER_PED_ID).", place(at)))
+        }
+        Cheat::GoToSpot => go_to_spot(base),
     }
+}
+
+/// The spot Save spot kept (x, y, z).
+static SPOT: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
+
+/// A position as the tab says it.
+fn place(at: [f32; 3]) -> String {
+    format!("x {:.1}, y {:.1}, z {:.1}", at[0], at[1], at[2])
+}
+
+/// The clock set by the script native `SET_CLOCK_TIME`, read back by
+/// `GET_CLOCK_HOURS` and the clock itself.
+fn native_clock(base: usize, hour: u8) -> Result<String, String> {
+    let set = natives::handler(base, natives::SET_CLOCK_TIME)?;
+    let get = natives::handler(base, natives::GET_CLOCK_HOURS)?;
+    let hour = u32::from(hour % 24);
+    let clock = || Some((peek(base + CLOCK_TIME, 4)? as u32, peek(base + CLOCK_TIME + 4, 4)? as u32));
+    let before = clock();
+    // SAFETY (both calls): the natives' handlers, compared at load with the
+    // code they lead to, with the slots their code reads (hours, minutes,
+    // seconds, a bool: false, no extra step; nothing), on the game's update.
+    unsafe { natives::call(set, &[u64::from(hour), 0, 0, 0]) };
+    let said = unsafe { natives::call(get, &[]) }[0] as i64;
+    match (before, clock()) {
+        (Some(was), Some(now)) if now.0 == hour => Ok(format!(
+            "Clock {:02}:{:02} -> {:02}:{:02} by the script native SET_CLOCK_TIME; GET_CLOCK_HOURS says {said}.",
+            was.0, was.1, now.0, now.1
+        )),
+        (_, Some(now)) => Err(format!("The game kept the clock at {:02}:{:02} (GET_CLOCK_HOURS says {said}).", now.0, now.1)),
+        _ => Ok(format!("Set by the script native SET_CLOCK_TIME; GET_CLOCK_HOURS says {said} (the clock could not be read).")),
+    }
+}
+
+/// The player's handle (`PLAYER_PED_ID`) and position (`GET_ENTITY_COORDS`,
+/// its bool false: a ped in a vehicle gives the vehicle's).
+fn player_position(base: usize) -> Result<([u64; 2], [f32; 3]), String> {
+    let id = natives::handler(base, natives::PLAYER_PED_ID)?;
+    let coords = natives::handler(base, natives::GET_ENTITY_COORDS)?;
+    // SAFETY (both calls): the natives' handlers, compared at load, with the
+    // slots their code reads (nothing; the handle's two and the bool), on
+    // the game's update.
+    let ret = unsafe { natives::call(id, &[]) };
+    let handle = [ret[0], ret[1]];
+    if handle == [0, 0] {
+        return Err("PLAYER_PED_ID gave no ped.".to_owned());
+    }
+    let ret = unsafe { natives::call(coords, &[handle[0], handle[1], 0]) };
+    Ok((handle, natives::unvector([ret[0], ret[1]])))
+}
+
+/// The game's world limit for x and y (`+0x5c30320` refuses beyond it).
+const WORLD_LIMIT: f32 = 32_768.0;
+
+/// The player moved to the saved spot by the native `SET_ENTITY_COORDS`.
+fn go_to_spot(base: usize) -> Result<String, String> {
+    let spot = (*SPOT.lock().unwrap_or_else(|e| e.into_inner())).ok_or("No spot saved yet: Save spot first.")?;
+    if spot[..2].iter().any(|v| !v.is_finite() || v.abs() >= WORLD_LIMIT) || !spot[2].is_finite() {
+        return Err(format!("The saved spot ({}) is outside the game's world limits; not moved.", place(spot)));
+    }
+    if peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) != 0 {
+        return Err("Not while in a vehicle (the native would move the ped alone); get out first.".to_owned());
+    }
+    let set = natives::handler(base, natives::SET_ENTITY_COORDS)?;
+    let (handle, before) = player_position(base)?;
+    let to = natives::vector(spot);
+    // SAFETY: the native's handler, compared at load with the code it leads
+    // to, with the slots its code reads: the handle (two), the position
+    // (two), four bools (all false), a float; on the game's update.
+    unsafe { natives::call(set, &[handle[0], handle[1], to[0], to[1], 0, 0, 0, 0, natives::float(0.0)]) };
+    let after = player_position(base)?.1;
+    let distance = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt();
+    let left = distance(after, spot);
+    tracing::info!(before = %place(before), after = %place(after), spot = %place(spot), left, "title cheats: SET_ENTITY_COORDS asked of the game");
+    if distance(after, before) < 0.1 && left > 1.0 {
+        return Err(format!("The game did not move the player (still at {}).", place(after)));
+    }
+    Ok(format!("Moved from {} to {} ({left:.1} m from the saved spot).", place(before), place(after)))
 }
 
 /// God mode's refill, on the game's update: the heal's refill when the
@@ -1089,7 +1188,7 @@ mod tests {
         }
         for cheat in Cheat::ALL {
             for n in ALWAYS.iter().chain(needs(cheat)) {
-                assert!(CHECKS.iter().any(|c| c.what == *n), "{n}");
+                assert!(CHECKS.iter().any(|c| c.what == *n) || natives::USED.iter().any(|u| u.name == *n), "{n}");
             }
         }
         // The globals named are where the compared instructions say: the
@@ -1214,6 +1313,7 @@ mod tests {
         for c in &CHECKS {
             fake.write(c.at, &bytes(c.hex));
         }
+        natives::write_fake(&|at, b| fake.write(at, b));
         assert!(verify(fake.base).iter().all(|(_, a)| a.is_ok()));
         fake.write(NEXT_WEATHER + 3, &[0x90]);
         let allowed = verify(fake.base);
@@ -1401,6 +1501,67 @@ mod tests {
         );
         // SAFETY: our box, written by the fake grant.
         assert_eq!(unsafe { std::ptr::read_volatile(&*cash) }, 101_000);
-        drop((ped, component, pool, vtable, inventory, outputs, entries, table));
+
+        // The natives, as fake handlers taking the game's call context
+        // (rcx: +0 the slots, +8 the result): the clock's set writes the
+        // hours and minutes of its slots, its get gives the hours; the
+        // player's handle is (0x11, 0x22); the position is a block of ours
+        // the set writes from its slots 2 and 3, the get gives.
+        let mut position = Box::new([10.0f32, 20.0, 30.0, 0.0]);
+        let pos = position.as_mut_ptr() as u64;
+        let fake_native = |at: usize, name: &'static str, code: &[u8]| {
+            fake.write(at, code);
+            natives::set_verified(b, name, b + at);
+        };
+        let mut set_clock = vec![0x48, 0x8b, 0x01, 0x8b, 0x10, 0x8b, 0x48, 0x08, 0x48, 0xb8];
+        set_clock.extend(((b + CLOCK_TIME) as u64).to_le_bytes());
+        set_clock.extend([0x89, 0x10, 0x89, 0x48, 0x04, 0xc3]);
+        fake_native(0x3000, natives::SET_CLOCK_TIME, &set_clock);
+        let mut get_hours = vec![0x48, 0xb8];
+        get_hours.extend(((b + CLOCK_TIME) as u64).to_le_bytes());
+        get_hours.extend([0x8b, 0x00, 0x48, 0x8b, 0x51, 0x08, 0x48, 0x98, 0x48, 0x89, 0x02, 0xc3]);
+        fake_native(0x3100, natives::GET_CLOCK_HOURS, &get_hours);
+        fake_native(
+            0x3200,
+            natives::PLAYER_PED_ID,
+            &[0x48, 0x8b, 0x41, 0x08, 0x48, 0xc7, 0x00, 0x11, 0, 0, 0, 0x48, 0xc7, 0x40, 0x08, 0x22, 0, 0, 0, 0xc3],
+        );
+        let mut get_pos = vec![0x48, 0xb8];
+        get_pos.extend(pos.to_le_bytes());
+        get_pos.extend([0xc5, 0xf8, 0x10, 0x00, 0x48, 0x8b, 0x41, 0x08, 0xc5, 0xf8, 0x11, 0x00, 0xc3]);
+        fake_native(0x3300, natives::GET_ENTITY_COORDS, &get_pos);
+        let mut set_pos = vec![0x48, 0x8b, 0x01, 0xc5, 0xf8, 0x10, 0x40, 0x10, 0x48, 0xb8];
+        set_pos.extend(pos.to_le_bytes());
+        set_pos.extend([0xc5, 0xf8, 0x11, 0x00, 0xc3]);
+        fake_native(0x3400, natives::SET_ENTITY_COORDS, &set_pos);
+
+        fake.write(CLOCK_TIME, &[3, 0, 0, 0, 15, 0, 0, 0]);
+        queue(b, Cheat::NativeClock(19));
+        assert_eq!(
+            feed::last_cheat_outcome(Cheat::NativeClock(0)),
+            Some((Outcome::Applied, "Clock 03:15 -> 19:00 by the script native SET_CLOCK_TIME; GET_CLOCK_HOURS says 19.".to_owned()))
+        );
+        queue(b, Cheat::GoToSpot);
+        assert_eq!(feed::last_cheat_outcome(Cheat::GoToSpot), Some((Outcome::Refused, "No spot saved yet: Save spot first.".to_owned())));
+        queue(b, Cheat::SaveSpot);
+        assert_eq!(
+            feed::last_cheat_outcome(Cheat::SaveSpot),
+            Some((Outcome::Applied, "Saved x 10.0, y 20.0, z 30.0 (GET_ENTITY_COORDS of PLAYER_PED_ID).".to_owned()))
+        );
+        // Elsewhere now; in a vehicle: refused, not moved.
+        // SAFETY: our box, which the fake natives read and write.
+        unsafe { std::ptr::write_volatile(pos as *mut f32, 500.0) };
+        fake.write(PLAYER_VEHICLE, &1u64.to_le_bytes());
+        queue(b, Cheat::GoToSpot);
+        assert_eq!(feed::last_cheat_outcome(Cheat::GoToSpot).map(|d| d.0), Some(Outcome::Refused));
+        // SAFETY: as above.
+        assert_eq!(unsafe { std::ptr::read_volatile(pos as *const f32) }, 500.0);
+        fake.write(PLAYER_VEHICLE, &0u64.to_le_bytes());
+        queue(b, Cheat::GoToSpot);
+        assert_eq!(
+            feed::last_cheat_outcome(Cheat::GoToSpot),
+            Some((Outcome::Applied, "Moved from x 500.0, y 20.0, z 30.0 to x 10.0, y 20.0, z 30.0 (0.0 m from the saved spot).".to_owned()))
+        );
+        drop((ped, component, pool, vtable, inventory, outputs, entries, table, position));
     }
 }

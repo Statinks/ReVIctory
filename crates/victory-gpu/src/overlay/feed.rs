@@ -178,6 +178,15 @@ pub enum Cheat {
     /// God mode turned on (`true`) or off: the player's health refilled on
     /// the game's update while on.
     GodMode(bool),
+    /// The clock set to this hour (0-23) by the game's script native
+    /// `SET_CLOCK_TIME`, read back by `GET_CLOCK_HOURS` (the native bridge's
+    /// proof, `victory_hle::title_natives`).
+    NativeClock(u8),
+    /// Where the player is now kept (`GET_ENTITY_COORDS` of
+    /// `PLAYER_PED_ID`), for [`Cheat::GoToSpot`].
+    SaveSpot,
+    /// The player moved to the kept spot (the native `SET_ENTITY_COORDS`).
+    GoToSpot,
 }
 
 /// The game's cheat vehicles the Cheats tab spawns: the number of the
@@ -189,7 +198,7 @@ pub const CHEAT_VEHICLES: [(u8, &str); 8] =
 
 impl Cheat {
     /// Each kind of cheat once (a time of day stands for all hours).
-    pub const ALL: [Cheat; 10] = [
+    pub const ALL: [Cheat; 13] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
@@ -200,6 +209,9 @@ impl Cheat {
         Cheat::SpawnVehicle(0),
         Cheat::AddCash,
         Cheat::GodMode(false),
+        Cheat::NativeClock(0),
+        Cheat::SaveSpot,
+        Cheat::GoToSpot,
     ];
 
     /// A number for passing through the game's task queue: the kind in the
@@ -216,6 +228,9 @@ impl Cheat {
             Cheat::SpawnVehicle(i) => 7 | u32::from(i) << 8,
             Cheat::AddCash => 8,
             Cheat::GodMode(on) => 9 | u32::from(on) << 8,
+            Cheat::NativeClock(h) => 10 | u32::from(h % 24) << 8,
+            Cheat::SaveSpot => 11,
+            Cheat::GoToSpot => 12,
         }
     }
 
@@ -224,6 +239,7 @@ impl Cheat {
             6 => Some(Cheat::SetHour(((code >> 8) % 24) as u8)),
             7 => ((code >> 8) < CHEAT_VEHICLES.len() as u32).then_some(Cheat::SpawnVehicle((code >> 8) as u8)),
             9 if code >> 8 <= 1 => Some(Cheat::GodMode(code >> 8 == 1)),
+            10 => Some(Cheat::NativeClock(((code >> 8) % 24) as u8)),
             kind if code >> 8 == 0 => Cheat::ALL.get(kind as usize).copied().filter(|c| !c.has_value()),
             _ => None,
         }
@@ -236,13 +252,14 @@ impl Cheat {
             Cheat::SetHour(_) => Cheat::SetHour(0),
             Cheat::SpawnVehicle(_) => Cheat::SpawnVehicle(0),
             Cheat::GodMode(_) => Cheat::GodMode(false),
+            Cheat::NativeClock(_) => Cheat::NativeClock(0),
             c => c,
         }
     }
 
     /// Whether the cheat carries a value (its code has bits above the kind).
     fn has_value(self) -> bool {
-        matches!(self, Cheat::SetHour(_) | Cheat::SpawnVehicle(_) | Cheat::GodMode(_))
+        matches!(self, Cheat::SetHour(_) | Cheat::SpawnVehicle(_) | Cheat::GodMode(_) | Cheat::NativeClock(_))
     }
 
     /// What the menu calls it.
@@ -258,6 +275,9 @@ impl Cheat {
             Cheat::SpawnVehicle(_) => "Spawn a cheat vehicle",
             Cheat::AddCash => "Add cash",
             Cheat::GodMode(_) => "God mode",
+            Cheat::NativeClock(_) => "Clock by script native",
+            Cheat::SaveSpot => "Save spot",
+            Cheat::GoToSpot => "Teleport to saved spot",
         }
     }
 }
@@ -513,6 +533,9 @@ mod tests {
         assert_eq!(Cheat::from_code(0x108), None);
         assert_eq!(Cheat::SpawnVehicle(3).kind(), Cheat::SpawnVehicle(0));
         assert_eq!(Cheat::GodMode(true).kind(), Cheat::GodMode(false));
+        assert_eq!(Cheat::from_code(Cheat::NativeClock(19).code()), Some(Cheat::NativeClock(19)));
+        assert_eq!(Cheat::NativeClock(19).kind(), Cheat::NativeClock(0));
+        assert_eq!(Cheat::from_code(0x10b), None);
 
         crate::live::CHEATS.store(false);
         request_cheat(Cheat::Heal);

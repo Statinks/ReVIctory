@@ -1923,6 +1923,11 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::SpawnVehicle(_) => "Spawns a dormant cheat vehicle roughly 10 m ahead of the player.",
         Cheat::AddCash => "Grants ~$100,000 through the game's reward transaction.",
         Cheat::GodMode(_) => "Continuously refills health every update tick. Instant-kill hits can still kill the player.",
+        Cheat::NativeClock(_) => {
+            "Sets the clock through the game's own script native SET_CLOCK_TIME and reads it back with GET_CLOCK_HOURS: a test of the native bridge."
+        }
+        Cheat::SaveSpot => "Remembers where the player stands (the script natives PLAYER_PED_ID and GET_ENTITY_COORDS), for Teleport to saved spot.",
+        Cheat::GoToSpot => "Moves the player to the saved spot with the game's script native SET_ENTITY_COORDS. On foot only.",
     }
 }
 
@@ -2065,6 +2070,31 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
                     title: "Spawn Vehicle".to_owned(),
                     body: cheat_description(Cheat::SpawnVehicle(0)).to_owned(),
                     meta: vec![],
+                    reset_entry: None,
+                };
+            }
+
+            section_heading(ui, "SCRIPT NATIVES");
+            cheat_row(ui, state, &mut inspector, &mut focused_cheat, "cheat.save_spot", Cheat::SaveSpot, "SAVE");
+            cheat_row(ui, state, &mut inspector, &mut focused_cheat, "cheat.go_to_spot", Cheat::GoToSpot, "GO");
+            let native_clock_allowed = allowed_of(Cheat::NativeClock(0));
+            let native_clock_hl = setting_row(ui, state, "cheat.native_clock", Cheat::NativeClock(0).label(), false, |ui, _| {
+                for (hour, text) in CHEAT_HOURS.into_iter().rev() {
+                    if gta_chip(ui, text, false, native_clock_allowed.is_ok()).clicked() {
+                        super::feed::request_cheat(Cheat::NativeClock(hour));
+                    }
+                }
+            });
+            if native_clock_hl {
+                focused_cheat = Some(Cheat::NativeClock(0));
+                inspector = InspectorInfo {
+                    title: Cheat::NativeClock(0).label().to_owned(),
+                    body: cheat_description(Cheat::NativeClock(0)).to_owned(),
+                    meta: vec![(
+                        "Status".to_owned(),
+                        if native_clock_allowed.is_ok() { "Verified" } else { "Unavailable" }.to_owned(),
+                        if native_clock_allowed.is_ok() { TEAL } else { BAD },
+                    )],
                     reset_entry: None,
                 };
             }
