@@ -7165,6 +7165,7 @@ fn window_share() -> bool {
 static WINDOW_SHARED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// For the memory line: [`WINDOW_SHARED`], and whether sharing is on.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn window_shared() -> ([u64; 4], bool) {
     ([0, 1, 2, 3].map(|i| WINDOW_SHARED[i].load(Ordering::Relaxed)), window_share())
 }
@@ -7218,6 +7219,7 @@ fn tail_merge_most() -> u64 {
 static TAIL_SHARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the memory line: [`TAIL_SHARED`], and whether tails are shared.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn tail_shared() -> ([u64; 2], bool) {
     ([0, 1].map(|i| TAIL_SHARED[i].load(Ordering::Relaxed)), tail_share())
 }
@@ -7257,6 +7259,7 @@ static MOVED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// For the memory line: [`MOVED`]; the moved windows not let go yet and
 /// their bytes; and whether windows are moved.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn window_moved() -> ([u64; 5], [u64; 2], bool) {
     let waiting = {
         let draining = DRAINING.lock().unwrap_or_else(|e| e.into_inner());
