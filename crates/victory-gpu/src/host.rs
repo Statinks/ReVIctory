@@ -4045,6 +4045,11 @@ fn late_helper() {
             }
         };
         let Some(target) = target else {
+            // With `VICTORY_TOLD_WAKE=1` the line looks first: the resets
+            // take their time ([`told_wake`]).
+            if told_wake() {
+                told_wakes(&[crate::land::stat::HELPER_WAKES]);
+            }
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
             helping.next("helper: looking at what queues hold");
@@ -4697,6 +4702,48 @@ fn read_backs(list: &HostList) {
 /// run play-20261127-013509-fast).
 pub(crate) fn land_tell_first() -> bool {
     crate::toggled!("VICTORY_LAND_TELL_FIRST")
+}
+
+/// Whether the line of submissions (`VICTORY_ASYNC_SUBMIT`, `crate::queue`)
+/// is woken at each fence a landing sets and each value it writes for the
+/// title, and by the helper as soon as it is poked after a landing, before it
+/// resets the landed lists (`VICTORY_TOLD_WAKE=1`; off by default: woken once
+/// a landing has told the title all it tells, with `VICTORY_LAND_TELL_FIRST`,
+/// and by the helper after the resets, as before).
+///
+/// From foxhound PR #166 by imad7x ("AMD Radeon speed-ups", closed unmerged
+/// on 2026-12-01; its maintainer asked for this part on its own), there
+/// behind its lab file's switch `f`. The line's thread stands at a queue's
+/// wait for a fence or a value in memory and looks again every millisecond
+/// unless woken; the author found it standing at such a value 10 ms a frame
+/// until the helper had reset the landed lists and woken it (RX 7900 GRE,
+/// i5-12500, prison room). The PR as a whole, with its other changes and
+/// DLSS Quality through an FSR layer, measured 45.1 -> 42.1 ms a frame with
+/// ray tracing off and 72.2 -> 51.5 ms with it on (7-minute runs); this part
+/// was not measured alone. Here the landing already wakes the line once its
+/// telling is done, so what is left is the time a landing of several flights
+/// spends on the later flights' read-backs, and the helper's resets without
+/// `VICTORY_LAND_TELL_FIRST`. The frame line "the line of submissions woken
+/// at what a landing told" counts the wake-ups.
+pub(crate) fn told_wake() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TOLD_WAKE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TOLD_WAKE"))
+}
+
+/// With [`told_wake`]: a fence set or a value written for the title by a
+/// landing, or the helper poked after one, wakes the line of submissions;
+/// counted under `stats` (`crate::land::stat`) if it had anything in it.
+fn told_wakes(stats: &[usize]) {
+    if !crate::queue::line_on() || !crate::queue::told_moved() {
+        return;
+    }
+    for &stat in stats {
+        crate::land::count(stat, 1);
+    }
 }
 
 fn read_backs_now(list: &HostList) {
@@ -5858,8 +5905,17 @@ impl Host {
         // Whether a fence or a value in memory was told.
         let mut told = false;
         let mut telling = std::time::Instant::now();
-        for item in items {
+        let (wake, count) = (told_wake(), items.len());
+        for (k, item) in items.into_iter().enumerate() {
             told |= !matches!(item, Late::Run(_));
+            // With `VICTORY_TOLD_WAKE=1`: the line looks at once at what it
+            // was told ([`told_wake`]), counted apart when things of the
+            // landing are still to come.
+            let woken: &[usize] = if k + 1 < count {
+                &[crate::land::stat::TOLD_WAKES, crate::land::stat::TOLD_WAKES_AHEAD]
+            } else {
+                &[crate::land::stat::TOLD_WAKES]
+            };
             telling = match item {
                 Late::Run(flight) => {
                     last = flight.number;
@@ -5876,12 +5932,20 @@ impl Host {
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
-                    let _write_guard = crate::watch::our_write_guard(at, bytes);
-                    what.write(at as *mut u8, bytes);
+                    {
+                        let _write_guard = crate::watch::our_write_guard(at, bytes);
+                        what.write(at as *mut u8, bytes);
+                    }
+                    if wake {
+                        told_wakes(woken);
+                    }
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
                     crate::fence::set(fence as crate::object::This, value);
+                    if wake {
+                        told_wakes(woken);
+                    }
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };

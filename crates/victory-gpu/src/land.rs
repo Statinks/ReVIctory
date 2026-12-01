@@ -136,7 +136,14 @@ pub(crate) mod stat {
     /// Of that: waiting for the locks a texture's read-back takes (the
     /// runtime's mapping changes, the tickets).
     pub(crate) const TEXBACK_WAIT_US: usize = 34;
-    pub(crate) const COUNT: usize = 35;
+    /// With `VICTORY_TOLD_WAKE=1` (`crate::host::told_wake`): the line of
+    /// submissions woken with something in it at a fence set or a value
+    /// written by a landing, those of them with things of the landing still
+    /// to come, and by the helper before it reset the landed lists.
+    pub(crate) const TOLD_WAKES: usize = 35;
+    pub(crate) const TOLD_WAKES_AHEAD: usize = 36;
+    pub(crate) const HELPER_WAKES: usize = 37;
+    pub(crate) const COUNT: usize = 38;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -165,6 +172,14 @@ pub(crate) fn log(frames: f64) {
         );
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if crate::host::told_wake() {
+        tracing::info!(
+            "the line of submissions woken at what a landing told, per frame (VICTORY_TOLD_WAKE=1, foxhound PR #166): {:.1} at              a fence or value, {:.1} of them ahead of the rest of their landing; {:.1} by the helper before it reset the landed lists",
+            s[stat::TOLD_WAKES],
+            s[stat::TOLD_WAKES_AHEAD],
+            s[stat::HELPER_WAKES],
+        );
+    }
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
     }
