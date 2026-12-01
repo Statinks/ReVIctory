@@ -1961,6 +1961,21 @@ pub(crate) fn record_live(i: u32, generation: u32) -> bool {
     }
 }
 
+/// Whether a view [`view_at`] gave for the record words `i` and
+/// `generation` is still the one it would give: the test its own cache of
+/// views makes before it gives one again ([`kept_view`]). An entry's view
+/// changes only with its generation; constant and placed views are made
+/// from the words alone (and shapes are never taken out). `false`: not
+/// known without the lock, look it up again.
+#[cfg(windows)]
+fn view_still(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => generation_of(i) == Some(generation),
+        CONSTANT | PLACED => true,
+        _ => false,
+    }
+}
+
 fn generation_of(i: u32) -> Option<u32> {
     use std::sync::atomic::Ordering::Acquire;
     let chunk = GENERATIONS_SEEN.get(i as usize / GENERATION_CHUNK)?.load(Acquire);
