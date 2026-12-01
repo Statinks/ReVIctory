@@ -150,7 +150,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let decoded_id = decoded::file_id(&kept, &files.first);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, decoded_id });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -284,6 +285,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// What the decoded cache knows this file by ([`decoded::file_id`]);
+    /// 0: its requests are not kept.
+    decoded_id: u64,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -1151,6 +1155,9 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            if let Some(line) = decoded::line() {
+                tracing::info!("dstorage: decoded cache (VICTORY_DSTORAGE_CACHE_MB): {line}");
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1840,7 +1847,18 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    // What was decoded for the same file, offset and sizes before, copied
+    // instead of read and decoded again (`VICTORY_DSTORAGE_CACHE_MB`).
+    let keep = decoded::key(request);
+    if let Some(key) = keep
+        && let Some(done) = decoded::hit(key, request, size)
+    {
+        return done.map_err(|hr| fail(hr, "copying decoded bytes kept"));
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    let started = std::time::Instant::now();
+    // The decoded bytes, for the cache (a copy only when it is on).
+    let mut kept: Option<Vec<u8>> = None;
     if super::xmem::streaming_1155() {
         // As at 11:55: the source and the inflated bytes in buffers made for
         // the request (`read_source_1155`).
@@ -1854,12 +1872,21 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         } else {
             source
         };
-        into_destination(request, size, |out| match tables {
-            Some(tables) => bcpack::decode(bc, &source, out, tables)
-                .map(|()| out.len())
-                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        into_destination(request, size, |out| {
+            let n = match tables {
+                Some(tables) => bcpack::decode(bc, &source, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+            }?;
+            if keep.is_some() {
+                kept = Some(out[..n].to_vec());
+            }
+            Ok(n)
         })?;
+        if let (Some(key), Some(bytes)) = (keep, kept) {
+            decoded::keep(key, bytes, started.elapsed());
+        }
         tracing::trace!(
             options = format_args!("{options:#x}"),
             offset = request.offset,
@@ -1875,12 +1902,18 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     with_source(request, &SOURCE, |source| {
         let source = source.map_err(|hr| fail(hr, "reading the source"))?;
         // The console's order: zlib first, then BCPack.
-        let unpack = |source: &[u8]| {
-            into_destination(request, size, |out| match tables {
-                Some(tables) => bcpack::decode(bc, source, out, tables)
-                    .map(|()| out.len())
-                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+        let mut unpack = |source: &[u8]| {
+            into_destination(request, size, |out| {
+                let n = match tables {
+                    Some(tables) => bcpack::decode(bc, source, out, tables)
+                        .map(|()| out.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                    None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+                }?;
+                if keep.is_some() {
+                    kept = Some(out[..n].to_vec());
+                }
+                Ok(n)
             })
         };
         if bc != 0 && options & ZLIB != 0 {
@@ -1892,6 +1925,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             unpack(source)
         }
     })?;
+    if let (Some(key), Some(bytes)) = (keep, kept) {
+        decoded::keep(key, bytes, started.elapsed());
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1946,6 +1982,335 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+/// The decoded cache (`VICTORY_DSTORAGE_CACHE_MB=<n>`; unset or 0: off):
+/// what compressed requests from a file decoded to (zlib and/or BCPack),
+/// kept up to `n` MB, the least recently used dropped first. A request for
+/// the same file, offset, sizes and options as one kept is copied into its
+/// destination instead of read and decoded again.
+///
+/// Why: inflating zlib on the workers is one of the costliest functions of
+/// the process (AMD uProf, 90 s of the mega build, 2026-12-01:
+/// `inflate_fast_help_avx2` 22.0 s of about 790 s CPU at Key Lento,
+/// attach-20261201-020303, 26.6 s in dense Vice City, attach-20261201-021040),
+/// and it grows with streaming (play-20261201-020110-fast-softpages: 200-360
+/// MB/s decoded, 3,000-5,800 requests a second, 7-10 busy workers in the
+/// city). The console decodes in hardware, so its title can drop what it has
+/// just used and stream it again for nothing; the host may have the memory to
+/// keep it. Whether the title does stream the same requests again is what the
+/// line every 5 s says (`dstorage: decoded cache`): its hits, and the misses
+/// "decoded before but dropped for room or too large" (too large: over an
+/// eighth of the budget), among about the last 262,144 such requests;
+/// `VICTORY_DSTORAGE_CACHE_MB=1` keeps next to nothing and so only counts the
+/// repeats (about 6 MB of keys).
+///
+/// Only requests from files are kept (the title's packages, which we open
+/// shared for reading only, so nothing writes them while open), known by
+/// path, size and last write time ([`file_id`]): a memory source can hold
+/// other bytes at the same address later. A miss costs a copy of what it
+/// decoded into a buffer of its own; a hit saves the read and the decoding
+/// (zlib about 1.2 ms a MB on one thread, BCPack 4-7 ms) for a copy. The
+/// memory is the risk (the Vice City run went down to 261 MB of free host
+/// RAM), so it is off by default.
+pub(crate) mod decoded {
+    use super::*;
+    use std::collections::HashSet;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+
+    /// How many keys of requests decoded and not held the repeat count keeps.
+    const GONE_KEPT: usize = 1 << 18;
+
+    /// What a request's decoded bytes depend on.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub(crate) struct Key {
+        file: u64,
+        offset: u64,
+        source_size: u32,
+        destination_size: u32,
+        intermediate_size: u32,
+        options: u64,
+    }
+
+    /// Since the last line.
+    #[derive(Default)]
+    struct Totals {
+        hits: u64,
+        hit_bytes: u64,
+        hit_ns: u64,
+        misses: u64,
+        miss_bytes: u64,
+        miss_ns: u64,
+        again: u64,
+        again_bytes: u64,
+        too_big: u64,
+        dropped_bytes: u64,
+    }
+
+    pub(crate) struct Cache {
+        budget: u64,
+        held: u64,
+        /// The bytes, and when last used (a key of `by_use`).
+        entries: HashMap<Key, (Arc<Vec<u8>>, u64)>,
+        by_use: BTreeMap<u64, Key>,
+        next_use: u64,
+        /// Hashes of keys decoded and not held, oldest first.
+        gone: HashSet<u64>,
+        gone_order: VecDeque<u64>,
+        totals: Totals,
+        since: Option<std::time::Instant>,
+    }
+
+    impl Cache {
+        pub(crate) fn new(budget: u64) -> Cache {
+            Cache {
+                budget,
+                held: 0,
+                entries: HashMap::new(),
+                by_use: BTreeMap::new(),
+                next_use: 0,
+                gone: HashSet::new(),
+                gone_order: VecDeque::new(),
+                totals: Totals::default(),
+                since: None,
+            }
+        }
+
+        /// The bytes kept for `key`, now the most recently used.
+        fn get(&mut self, key: Key) -> Option<Arc<Vec<u8>>> {
+            let (bytes, used) = self.entries.get_mut(&key)?;
+            self.by_use.remove(used);
+            *used = self.next_use;
+            self.by_use.insert(self.next_use, key);
+            self.next_use += 1;
+            Some(Arc::clone(bytes))
+        }
+
+        fn hit(&mut self, bytes: usize, took: std::time::Duration) {
+            self.since.get_or_insert_with(std::time::Instant::now);
+            self.totals.hits += 1;
+            self.totals.hit_bytes += bytes as u64;
+            self.totals.hit_ns += took.as_nanos() as u64;
+        }
+
+        /// A miss that decoded `bytes` in `took`: kept if there is room,
+        /// dropping the least recently used.
+        fn keep(&mut self, key: Key, bytes: Vec<u8>, took: std::time::Duration) {
+            self.since.get_or_insert_with(std::time::Instant::now);
+            let len = bytes.len() as u64;
+            self.totals.misses += 1;
+            self.totals.miss_bytes += len;
+            self.totals.miss_ns += took.as_nanos() as u64;
+            if self.gone.remove(&hash(&key)) {
+                self.totals.again += 1;
+                self.totals.again_bytes += len;
+            }
+            if self.entries.contains_key(&key) {
+                return; // decoded by another worker meanwhile
+            }
+            if len > self.budget / 8 {
+                self.totals.too_big += 1;
+                self.forget(&key);
+                return;
+            }
+            while self.held + len > self.budget {
+                let Some((_, old)) = self.by_use.pop_first() else {
+                    break;
+                };
+                if let Some((bytes, _)) = self.entries.remove(&old) {
+                    self.held -= bytes.len() as u64;
+                    self.totals.dropped_bytes += bytes.len() as u64;
+                }
+                self.forget(&old);
+            }
+            self.held += len;
+            self.entries.insert(key, (Arc::new(bytes), self.next_use));
+            self.by_use.insert(self.next_use, key);
+            self.next_use += 1;
+        }
+
+        /// Remembers that `key` was decoded and is not held.
+        fn forget(&mut self, key: &Key) {
+            let h = hash(key);
+            if self.gone.insert(h) {
+                self.gone_order.push_back(h);
+                if self.gone_order.len() > GONE_KEPT
+                    && let Some(old) = self.gone_order.pop_front()
+                {
+                    self.gone.remove(&old);
+                }
+            }
+        }
+
+        /// The line every 5 s, and the counts started again.
+        fn line(&mut self) -> String {
+            let t = std::mem::take(&mut self.totals);
+            let secs = self.since.take().map_or(0.0, |s| s.elapsed().as_secs_f64());
+            let mb = |b: u64| b as f64 / 1e6;
+            let ms = |ns: u64| ns as f64 / 1e6;
+            // What the hits would have cost decoded at the misses' rate.
+            let saved = if t.miss_bytes > 0 {
+                (t.hit_bytes as f64 * t.miss_ns as f64 / t.miss_bytes as f64 - t.hit_ns as f64).max(0.0) / 1e6
+            } else {
+                0.0
+            };
+            format!(
+                "last {secs:.1} s: {} hits, {:.1} MB copied in {:.0} ms (about {saved:.0} ms of worker time saved); \
+                 {} misses, {:.1} MB read and decoded in {:.0} ms; {} of the misses decoded before \
+                 but dropped for room or too large ({:.1} MB), {} too large to keep; {:.1} MB dropped; \
+                 holds {:.0} of {:.0} MB in {} requests",
+                t.hits,
+                mb(t.hit_bytes),
+                ms(t.hit_ns),
+                t.misses,
+                mb(t.miss_bytes),
+                ms(t.miss_ns),
+                t.again,
+                mb(t.again_bytes),
+                t.too_big,
+                mb(t.dropped_bytes),
+                mb(self.held),
+                mb(self.budget),
+                self.entries.len(),
+            )
+        }
+    }
+
+    fn hash(key: &Key) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+
+    /// The budget in MB: `VICTORY_DSTORAGE_CACHE_MB`, 0 when unset; the
+    /// tests run with 64, so every one of them goes through the cache.
+    fn budget_mb() -> u64 {
+        let set = std::env::var("VICTORY_DSTORAGE_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if cfg!(test) { set.unwrap_or(64) } else { set.unwrap_or(0) }
+    }
+
+    pub(crate) fn cache() -> Option<&'static Mutex<Cache>> {
+        static CACHE: OnceLock<Option<Mutex<Cache>>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let mb = budget_mb();
+                tracing::info!(mb, "dstorage: decoded cache (VICTORY_DSTORAGE_CACHE_MB, 0: off)");
+                (mb > 0).then(|| Mutex::new(Cache::new(mb << 20)))
+            })
+            .as_ref()
+    }
+
+    fn lock(cache: &Mutex<Cache>) -> MutexGuard<'_, Cache> {
+        cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the cache knows a file just opened by: the same number for the
+    /// same path, size and last write time, from 1; 0 with the cache off or
+    /// when the host does not say the size and time.
+    pub(super) fn file_id(path: &str, file: &std::fs::File) -> u64 {
+        static FILES: Mutex<Vec<(String, u64, u128)>> = Mutex::new(Vec::new());
+        if cache().is_none() {
+            return 0;
+        }
+        let Ok(meta) = file.metadata() else {
+            return 0;
+        };
+        let Some(written) = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) else {
+            return 0;
+        };
+        let this = (path.to_lowercase(), meta.len(), written.as_nanos());
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let at = files.iter().position(|f| *f == this).unwrap_or_else(|| {
+            files.push(this);
+            files.len() - 1
+        });
+        at as u64 + 1
+    }
+
+    /// The key of a request the cache takes: compressed, from a file it
+    /// knows; `None` with the cache off.
+    pub(super) fn key(request: &Request) -> Option<Key> {
+        cache()?;
+        let options = request.options;
+        if options & MEMORY_SOURCE != 0 || options & (ZLIB | BCPACK) == 0 || request.source.is_null() {
+            return None;
+        }
+        // SAFETY: a file object we created; the title keeps it open.
+        let file = unsafe { &*request.source.cast::<Instance<File>>() }.state.decoded_id;
+        (file != 0).then_some(Key {
+            file,
+            offset: request.offset,
+            source_size: request.source_size,
+            destination_size: request.destination_size,
+            intermediate_size: request.intermediate_size,
+            options: options & (ZLIB | BCPACK),
+        })
+    }
+
+    /// Writes the bytes kept for `key` to the request's destination, if
+    /// there are any.
+    pub(super) fn hit(key: Key, request: &Request, size: usize) -> Option<Result<(), HRESULT>> {
+        let cache = cache()?;
+        let started = std::time::Instant::now();
+        let bytes = lock(cache).get(key)?;
+        let done = into_destination(request, size, |out| {
+            let n = bytes.len().min(out.len());
+            out[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
+        });
+        if done.is_ok() {
+            lock(cache).hit(bytes.len(), started.elapsed());
+        }
+        Some(done)
+    }
+
+    /// A miss decoded to `bytes` in `took`.
+    pub(super) fn keep(key: Key, bytes: Vec<u8>, took: std::time::Duration) {
+        if let Some(cache) = cache() {
+            lock(cache).keep(key, bytes, took);
+        }
+    }
+
+    /// The line every 5 s; `None` with the cache off.
+    pub(super) fn line() -> Option<String> {
+        cache().map(|cache| lock(cache).line())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn key(offset: u64) -> Key {
+            Key { file: 1, offset, source_size: 10, destination_size: 100, intermediate_size: 0, options: ZLIB }
+        }
+
+        #[test]
+        fn keeps_the_most_recently_used_within_the_budget() {
+            let mut cache = Cache::new(800);
+            let none = std::time::Duration::ZERO;
+            for offset in 0..8 {
+                cache.keep(key(offset), vec![offset as u8; 100], none);
+            }
+            assert_eq!(cache.held, 800);
+            // 0 used again, so 1 goes first.
+            assert_eq!(cache.get(key(0)).as_deref(), Some(&vec![0; 100]));
+            cache.keep(key(8), vec![8; 100], none);
+            assert!(cache.get(key(1)).is_none());
+            assert!(cache.get(key(0)).is_some());
+            assert_eq!(cache.held, 800);
+            // 1 decoded again counts as a repeat dropped for room.
+            cache.keep(key(1), vec![1; 100], none);
+            assert_eq!(cache.totals.again, 1);
+            // Over an eighth of the budget: never kept, but counted again.
+            cache.keep(key(20), vec![0; 101], none);
+            assert!(cache.get(key(20)).is_none());
+            cache.keep(key(20), vec![0; 101], none);
+            assert_eq!((cache.totals.too_big, cache.totals.again), (2, 2));
+            assert!(cache.line().contains("12 misses"));
+            assert_eq!(cache.totals.misses, 0);
+        }
+    }
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -2494,6 +2859,40 @@ mod tests {
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
+        void(queue, 0x40);
+    }
+
+    /// The decoded cache (on at 64 MB in the tests): a request whose key it
+    /// holds gets the bytes held, without reading or decoding; the same
+    /// request again after a miss gets what was decoded.
+    #[test]
+    fn decoded_cache_answers_a_request_it_holds() {
+        let plain = pattern(200_000);
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let run = |r: &Request| {
+            enqueue(queue, r);
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            assert_eq!(wait(array, 0), S_OK);
+        };
+        let mut out = vec![0u8; plain.len()];
+        let held = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
+        let key = decoded::key(&held).expect("a key with the cache on");
+        let stand_in: Vec<u8> = plain.iter().map(|b| !b).collect();
+        decoded::keep(key, stand_in.clone(), Duration::ZERO);
+        run(&held);
+        assert!(out == stand_in, "copied from the cache");
+
+        // A miss decodes, keeps it, and the next one is the same bytes.
+        let mut first = vec![0u8; plain.len() + 7];
+        let mut again = vec![0u8; plain.len() + 7];
+        for out in [&mut first, &mut again] {
+            run(&request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len()));
+        }
+        assert!(first[..plain.len()] == plain[..], "decoded");
+        assert!(first == again, "the same bytes again");
         void(queue, 0x40);
     }
 
