@@ -216,6 +216,22 @@ pub enum Cheat {
     SaveSpot,
     /// The player moved to the kept spot (the native `SET_ENTITY_COORDS`).
     GoToSpot,
+    /// The player moved to a spot of the bench's file ([`bench_spots`]: its
+    /// index there) and turned to its heading (`SET_ENTITY_COORDS`, then
+    /// `SET_ENTITY_HEADING`).
+    GoToNamedSpot(u8),
+    /// Where the player is and its heading kept in the bench's file, as the
+    /// next free `spotN` ([`next_spot_name`]).
+    SaveNamedSpot,
+    /// The clock held at the time it is when turned on.
+    FreezeClock(bool),
+    /// The weather held clear.
+    WeatherClear(bool),
+    /// No new traffic or pedestrians (the per-frame densities held at 0).
+    NoTraffic(bool),
+    /// The player proofed against all damage and kept without a wanted
+    /// level.
+    Invincible(bool),
 }
 
 /// The game's cheat vehicles the Cheats tab spawns: the number of the
@@ -227,7 +243,7 @@ pub const CHEAT_VEHICLES: [(u8, &str); 8] =
 
 impl Cheat {
     /// Each kind of cheat once (a time of day stands for all hours).
-    pub const ALL: [Cheat; 13] = [
+    pub const ALL: [Cheat; 19] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
@@ -241,6 +257,12 @@ impl Cheat {
         Cheat::NativeClock(0),
         Cheat::SaveSpot,
         Cheat::GoToSpot,
+        Cheat::GoToNamedSpot(0),
+        Cheat::SaveNamedSpot,
+        Cheat::FreezeClock(false),
+        Cheat::WeatherClear(false),
+        Cheat::NoTraffic(false),
+        Cheat::Invincible(false),
     ];
 
     /// A number for passing through the game's task queue: the kind in the
@@ -260,6 +282,12 @@ impl Cheat {
             Cheat::NativeClock(h) => 10 | u32::from(h % 24) << 8,
             Cheat::SaveSpot => 11,
             Cheat::GoToSpot => 12,
+            Cheat::GoToNamedSpot(i) => 13 | u32::from(i) << 8,
+            Cheat::SaveNamedSpot => 14,
+            Cheat::FreezeClock(on) => 15 | u32::from(on) << 8,
+            Cheat::WeatherClear(on) => 16 | u32::from(on) << 8,
+            Cheat::NoTraffic(on) => 17 | u32::from(on) << 8,
+            Cheat::Invincible(on) => 18 | u32::from(on) << 8,
         }
     }
 
@@ -269,6 +297,11 @@ impl Cheat {
             7 => ((code >> 8) < CHEAT_VEHICLES.len() as u32).then_some(Cheat::SpawnVehicle((code >> 8) as u8)),
             9 if code >> 8 <= 1 => Some(Cheat::GodMode(code >> 8 == 1)),
             10 => Some(Cheat::NativeClock(((code >> 8) % 24) as u8)),
+            13 if code >> 8 <= 0xff => Some(Cheat::GoToNamedSpot((code >> 8) as u8)),
+            15 if code >> 8 <= 1 => Some(Cheat::FreezeClock(code >> 8 == 1)),
+            16 if code >> 8 <= 1 => Some(Cheat::WeatherClear(code >> 8 == 1)),
+            17 if code >> 8 <= 1 => Some(Cheat::NoTraffic(code >> 8 == 1)),
+            18 if code >> 8 <= 1 => Some(Cheat::Invincible(code >> 8 == 1)),
             kind if code >> 8 == 0 => Cheat::ALL.get(kind as usize).copied().filter(|c| !c.has_value()),
             _ => None,
         }
@@ -282,13 +315,29 @@ impl Cheat {
             Cheat::SpawnVehicle(_) => Cheat::SpawnVehicle(0),
             Cheat::GodMode(_) => Cheat::GodMode(false),
             Cheat::NativeClock(_) => Cheat::NativeClock(0),
+            Cheat::GoToNamedSpot(_) => Cheat::GoToNamedSpot(0),
+            Cheat::FreezeClock(_) => Cheat::FreezeClock(false),
+            Cheat::WeatherClear(_) => Cheat::WeatherClear(false),
+            Cheat::NoTraffic(_) => Cheat::NoTraffic(false),
+            Cheat::Invincible(_) => Cheat::Invincible(false),
             c => c,
         }
     }
 
     /// Whether the cheat carries a value (its code has bits above the kind).
     fn has_value(self) -> bool {
-        matches!(self, Cheat::SetHour(_) | Cheat::SpawnVehicle(_) | Cheat::GodMode(_) | Cheat::NativeClock(_))
+        matches!(
+            self,
+            Cheat::SetHour(_)
+                | Cheat::SpawnVehicle(_)
+                | Cheat::GodMode(_)
+                | Cheat::NativeClock(_)
+                | Cheat::GoToNamedSpot(_)
+                | Cheat::FreezeClock(_)
+                | Cheat::WeatherClear(_)
+                | Cheat::NoTraffic(_)
+                | Cheat::Invincible(_)
+        )
     }
 
     /// What the menu calls it.
@@ -307,9 +356,172 @@ impl Cheat {
             Cheat::NativeClock(_) => "Clock by script native",
             Cheat::SaveSpot => "Save spot",
             Cheat::GoToSpot => "Teleport to saved spot",
+            Cheat::GoToNamedSpot(_) => "Go to bench spot",
+            Cheat::SaveNamedSpot => "Save bench spot",
+            Cheat::FreezeClock(_) => "Freeze clock",
+            Cheat::WeatherClear(_) => "Hold clear weather",
+            Cheat::NoTraffic(_) => "No traffic or pedestrians",
+            Cheat::Invincible(_) => "Invincible, never wanted",
+        }
+    }
+
+    /// Whether the cheat is one the HLE side keeps on from frame to frame
+    /// (on or off, [`held`]).
+    pub fn is_hold(self) -> bool {
+        matches!(self, Cheat::FreezeClock(_) | Cheat::WeatherClear(_) | Cheat::NoTraffic(_) | Cheat::Invincible(_))
+    }
+}
+
+/// The cheat a line of text names (the local control channel's words):
+/// `go-spot <n>` (the n-th spot of the bench's file, from 0, or a spot's
+/// name), `save-spot`, `freeze-clock on|off`, `weather-clear on|off`,
+/// `no-traffic on|off`, `invincible on|off`, `clock <hour>` (the native
+/// clock), `save-spot-legacy` and `go-spot-legacy` (the spot kept in
+/// memory). Case and extra spaces do not matter.
+pub fn cheat_from_name(text: &str) -> Option<Cheat> {
+    let words: Vec<String> = text.split_whitespace().map(str::to_ascii_lowercase).collect();
+    let on = |w: &str| match w {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["go-spot", n] => match n.parse::<u8>() {
+            Ok(i) => Some(Cheat::GoToNamedSpot(i)),
+            Err(_) => spot_index(&read_bench_spots(), text.split_whitespace().nth(1)?).map(Cheat::GoToNamedSpot),
+        },
+        ["save-spot"] => Some(Cheat::SaveNamedSpot),
+        ["freeze-clock", v] => on(v).map(Cheat::FreezeClock),
+        ["weather-clear", v] => on(v).map(Cheat::WeatherClear),
+        ["no-traffic", v] => on(v).map(Cheat::NoTraffic),
+        ["invincible", v] => on(v).map(Cheat::Invincible),
+        ["clock", h] => h.parse::<u8>().ok().filter(|h| *h < 24).map(Cheat::NativeClock),
+        ["save-spot-legacy"] => Some(Cheat::SaveSpot),
+        ["go-spot-legacy"] => Some(Cheat::GoToSpot),
+        _ => None,
+    }
+}
+
+/// The index of the spot named `name` (case aside) among `spots`, if it is
+/// one of the first 256.
+fn spot_index(spots: &[BenchSpot], name: &str) -> Option<u8> {
+    spots.iter().position(|s| s.name.eq_ignore_ascii_case(name)).and_then(|i| u8::try_from(i).ok())
+}
+
+/// A spot of the bench: a name (no spaces), where (x, y, z) and the
+/// heading (the game's: radians, as `GET_ENTITY_HEADING` gives it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BenchSpot {
+    pub name: String,
+    pub at: [f32; 3],
+    pub heading: f32,
+}
+
+/// The bench's spots file: `%LOCALAPPDATA%\revictory\bench-spots.txt`, one
+/// spot a line, `name x y z heading`; `#` starts a comment line. The user
+/// may edit it; Save bench spot adds a line at its end.
+pub fn bench_spots_path() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("bench-spots.txt"))
+}
+
+/// The spots of a spots file's text, in its order: lines that are not
+/// `name x y z heading` (five words, the four numbers finite) are left
+/// out.
+pub fn parse_bench_spots(text: &str) -> Vec<BenchSpot> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let [name, x, y, z, heading] = words[..] else { return None };
+            let n = |w: &str| w.parse::<f32>().ok().filter(|v| v.is_finite());
+            Some(BenchSpot { name: name.to_owned(), at: [n(x)?, n(y)?, n(z)?], heading: n(heading)? })
+        })
+        .collect()
+}
+
+/// A spot as its line in the file (no line end).
+pub fn format_bench_spot(spot: &BenchSpot) -> String {
+    format!("{} {:.3} {:.3} {:.3} {:.4}", spot.name, spot.at[0], spot.at[1], spot.at[2], spot.heading)
+}
+
+/// The first of `spot1`, `spot2`, ... that no spot is named.
+pub fn next_spot_name(spots: &[BenchSpot]) -> String {
+    (1u32..).map(|i| format!("spot{i}")).find(|name| !spots.iter().any(|s| s.name.eq_ignore_ascii_case(name))).unwrap_or_default()
+}
+
+/// The text with `spot` added as its last line, in the text's own line
+/// ends (CRLF when it has them).
+pub fn add_bench_spot(text: &str, spot: &BenchSpot) -> String {
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = text.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(end);
+    }
+    out.push_str(&format_bench_spot(spot));
+    out.push_str(end);
+    out
+}
+
+/// The spots in the file now (none when it is missing or unreadable).
+pub fn read_bench_spots() -> Vec<BenchSpot> {
+    bench_spots_path().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Vec::new, |t| parse_bench_spots(&t))
+}
+
+/// Adds `spot` at the end of the file (made, with its folder, when
+/// missing), the user's lines kept as they are; where the file is.
+pub fn save_bench_spot(spot: &BenchSpot) -> Result<std::path::PathBuf, String> {
+    let path = bench_spots_path().ok_or("LOCALAPPDATA is not set")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "# Bench spots: name x y z heading (radians), one a line.\n".to_owned(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    std::fs::write(&path, add_bench_spot(&text, spot)).map_err(|e| format!("{}: {e}", path.display()))?;
+    *BENCH_SPOTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(path)
+}
+
+/// The file's spots as last read, and when (the menu reads it at most
+/// once a second).
+static BENCH_SPOTS: Mutex<Option<(Instant, Vec<BenchSpot>)>> = Mutex::new(None);
+
+/// The spots of the file for the menu (read again at most once a second).
+pub fn bench_spots() -> Vec<BenchSpot> {
+    let mut cached = BENCH_SPOTS.lock().unwrap_or_else(|e| e.into_inner());
+    match cached.as_ref() {
+        Some((at, spots)) if at.elapsed().as_secs_f32() < 1.0 => spots.clone(),
+        _ => {
+            let spots = read_bench_spots();
+            *cached = Some((Instant::now(), spots.clone()));
+            spots
         }
     }
 }
+
+/// Which holds are on ([`Cheat::is_hold`]), one bit each by the kind.
+static HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A hold is on or off now (the HLE side made it so).
+pub fn set_held(cheat: Cheat, on: bool) {
+    let bit = 1u32 << (cheat.kind().code() & 31);
+    if on {
+        HELD.fetch_or(bit, Relaxed);
+    } else {
+        HELD.fetch_and(!bit, Relaxed);
+    }
+}
+
+/// Whether a hold is on.
+pub fn held(cheat: Cheat) -> bool {
+    HELD.load(Relaxed) & 1u32 << (cheat.kind().code() & 31) != 0
+}
+
 
 /// What the HLE side said of each cheat (whether the game's functions are
 /// the ones expected), and what came of the ones asked for.
@@ -387,9 +599,10 @@ pub fn cheat_outcome(cheat: Cheat, outcome: Outcome, text: String) {
     cheats.done.push((cheat, outcome, text, Instant::now()));
 }
 
-/// The menu asks for `cheat` (a click). Refused when the tab is off, when
-/// the HLE side said it cannot be made, or when too many wait.
-pub(crate) fn request_cheat(cheat: Cheat) {
+/// The menu (a click) or the local control channel asks for `cheat`.
+/// Refused when the tab is off, when the HLE side said it cannot be made,
+/// or when too many wait.
+pub fn request_cheat(cheat: Cheat) {
     let refused = |why: &str| cheat_outcome(cheat, Outcome::Refused, why.to_owned());
     if !cheats_enabled() {
         return refused("Cheats are off (Switches, Overlay, Cheats tab).");
@@ -535,6 +748,84 @@ mod tests {
         assert!(title_settings_forced());
         assert_eq!(take_title_settings_request(), Some(vec![("hairQuality", 1)]));
         assert!(!title_settings_forced());
+    }
+
+    /// The spots file: five words a line, comments and bad lines left out;
+    /// a spot added keeps the text's line ends and ends with one.
+    #[test]
+    fn the_bench_spots_file_is_read_and_added_to() {
+        let text = "# bench\r\nspot1 10.5 -20 30.25 1.5708\r\n\r\n  bridge  1 2 3 -0.5  \r\nbad 1 2 3\r\nnan 1 2 NaN 0\r\nmore 1 2 3 4 5\r\nword 1 x 3 0\r\n";
+        let spots = parse_bench_spots(text);
+        assert_eq!(
+            spots,
+            vec![
+                BenchSpot { name: "spot1".into(), at: [10.5, -20.0, 30.25], heading: 1.5708 },
+                BenchSpot { name: "bridge".into(), at: [1.0, 2.0, 3.0], heading: -0.5 },
+            ]
+        );
+        assert_eq!(next_spot_name(&spots), "spot2");
+        assert_eq!(next_spot_name(&[]), "spot1");
+        assert_eq!(spot_index(&spots, "BRIDGE"), Some(1));
+        assert_eq!(spot_index(&spots, "none"), None);
+        let spot = BenchSpot { name: "spot2".into(), at: [-1.25, 2.0, 300.5], heading: 3.0 };
+        assert_eq!(format_bench_spot(&spot), "spot2 -1.250 2.000 300.500 3.0000");
+        let added = add_bench_spot(text, &spot);
+        assert_eq!(added, format!("{text}spot2 -1.250 2.000 300.500 3.0000\r\n"));
+        assert_eq!(parse_bench_spots(&added).last(), Some(&spot));
+        assert_eq!(add_bench_spot("a 1 2 3 4", &spot), "a 1 2 3 4\nspot2 -1.250 2.000 300.500 3.0000\n");
+        assert_eq!(add_bench_spot("", &spot), "spot2 -1.250 2.000 300.500 3.0000\n");
+        assert_eq!(parse_bench_spots(&add_bench_spot("a 1 2 3 4", &spot)).len(), 2);
+    }
+
+    /// The control channel's words.
+    #[test]
+    fn a_cheat_is_named() {
+        assert_eq!(cheat_from_name("go-spot 3"), Some(Cheat::GoToNamedSpot(3)));
+        assert_eq!(cheat_from_name("  GO-SPOT   0 "), Some(Cheat::GoToNamedSpot(0)));
+        assert_eq!(cheat_from_name("go-spot 256"), None);
+        assert_eq!(cheat_from_name("go-spot"), None);
+        assert_eq!(cheat_from_name("save-spot"), Some(Cheat::SaveNamedSpot));
+        assert_eq!(cheat_from_name("freeze-clock on"), Some(Cheat::FreezeClock(true)));
+        assert_eq!(cheat_from_name("freeze-clock off"), Some(Cheat::FreezeClock(false)));
+        assert_eq!(cheat_from_name("freeze-clock"), None);
+        assert_eq!(cheat_from_name("freeze-clock maybe"), None);
+        assert_eq!(cheat_from_name("weather-clear ON"), Some(Cheat::WeatherClear(true)));
+        assert_eq!(cheat_from_name("no-traffic on"), Some(Cheat::NoTraffic(true)));
+        assert_eq!(cheat_from_name("invincible off"), Some(Cheat::Invincible(false)));
+        assert_eq!(cheat_from_name("clock 19"), Some(Cheat::NativeClock(19)));
+        assert_eq!(cheat_from_name("clock 24"), None);
+        assert_eq!(cheat_from_name("save-spot-legacy"), Some(Cheat::SaveSpot));
+        assert_eq!(cheat_from_name("go-spot-legacy"), Some(Cheat::GoToSpot));
+        assert_eq!(cheat_from_name("heal"), None);
+        assert_eq!(cheat_from_name(""), None);
+        assert_eq!(cheat_from_name("save-spot now"), None);
+    }
+
+    /// The new kinds through the queue's codes, and the holds' state.
+    #[test]
+    fn the_bench_cheats_have_codes() {
+        for c in [
+            Cheat::GoToNamedSpot(0),
+            Cheat::GoToNamedSpot(255),
+            Cheat::SaveNamedSpot,
+            Cheat::FreezeClock(true),
+            Cheat::WeatherClear(true),
+            Cheat::NoTraffic(false),
+            Cheat::Invincible(true),
+        ] {
+            assert_eq!(Cheat::from_code(c.code()), Some(c));
+        }
+        assert_eq!(Cheat::GoToNamedSpot(9).kind(), Cheat::GoToNamedSpot(0));
+        assert_eq!(Cheat::NoTraffic(true).kind(), Cheat::NoTraffic(false));
+        assert_eq!(Cheat::from_code(0x20f), None);
+        assert_eq!(Cheat::from_code(0x10e), None);
+        assert!(Cheat::FreezeClock(true).is_hold() && !Cheat::SaveNamedSpot.is_hold());
+        assert!(!held(Cheat::WeatherClear(false)));
+        set_held(Cheat::WeatherClear(true), true);
+        assert!(held(Cheat::WeatherClear(false)));
+        assert!(!held(Cheat::NoTraffic(false)));
+        set_held(Cheat::WeatherClear(false), false);
+        assert!(!held(Cheat::WeatherClear(true)));
     }
 
     use super::last_cheat_outcome as last_outcome;
