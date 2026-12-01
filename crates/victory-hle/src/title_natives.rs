@@ -69,6 +69,8 @@
 //! | `SET_ENTITY_PROOFS_ALL` | `+0x4bd82b0` | (handle, bool, level 1-6) -> `+0x4be1c20`: the ped's (`+0x526e340`) proofs, all (0x9249) or none, on layer 1 at that priority (`+0x62fb00`, kept unless a higher one is there); a ped not ready gets it later (a deferred command). The address was known (swavehub); its handler is its one caller |
 //! | `SET_RANDOM_VEHICLE_DENSITY`, `RESET_RANDOM_VEHICLE_DENSITY` | `+0x4a8e170`, `+0x4a7f920` | (float) / () -> `[+0xa4a7d1c]` = value / 1.0: the cap `+0x513f300` takes the vehicle density's min with; not reset per frame. The dumper's labels, and GamingCommunityCC/gta6-offsets-dumper's table names them too |
 //! | `SET_PARKED_VEHICLE_DENSITY`, `RESET_PARKED_VEHICLE_DENSITY` | `+0x4a90870`, `+0x4a7fb90` | (float) / () -> `[+0xa4a7d24]` = value / 1.0; not reset per frame. Labels as above |
+//! | `SET_GAMEPLAY_CAM_HEADING_PITCH` (ours) | `+0x3cd0020` | (float, float) -> `+0x3ce3db0`: a heading request (wrapped to ±π, `+0x422ce70`) and a pitch request (`+0x422d010`) of the gameplay camera, rate 0, which its update takes. Whether the heading is the player's relative one is to be seen live (the bench pipe's `cam`) |
+//! | `GET_GAMEPLAY_CAM_ROT` | `+0x3cd1fc0` | (order) -> the gameplay camera's rotation (`+0x3ce1ff0`: its frame turned into Euler angles) |
 //! | `CLEAR_PED_PROOFS` | `+0x4bd4dc0` | (handle) -> `+0x4be4460`: layer 1 back to the ped's own proofs, its priority to -1 (`+0x392ef0`). Known address, as above |
 //!
 //! Not found safely, left out: a gameplay camera heading/pitch native (no
@@ -256,6 +258,8 @@ pub(crate) const SET_RANDOM_VEHICLE_DENSITY: &str = "SET_RANDOM_VEHICLE_DENSITY"
 pub(crate) const SET_PARKED_VEHICLE_DENSITY: &str = "SET_PARKED_VEHICLE_DENSITY";
 pub(crate) const RESET_RANDOM_VEHICLE_DENSITY: &str = "RESET_RANDOM_VEHICLE_DENSITY";
 pub(crate) const RESET_PARKED_VEHICLE_DENSITY: &str = "RESET_PARKED_VEHICLE_DENSITY";
+pub(crate) const SET_GAMEPLAY_CAM_HEADING_PITCH: &str = "SET_GAMEPLAY_CAM_HEADING_PITCH";
+pub(crate) const GET_GAMEPLAY_CAM_ROT: &str = "GET_GAMEPLAY_CAM_ROT";
 
 /// `[+0xa4a7d1c]`: the random vehicles' density cap (`SET_RANDOM_VEHICLE_DENSITY`
 /// writes it, its reset 1.0; `+0x513f300` takes the vehicle density's min
@@ -294,7 +298,7 @@ pub(crate) const DENSITY_FRAME: [&str; 6] = [
 ];
 
 /// The natives the Cheats tab calls (the table in the module's notes).
-pub(crate) const USED: [Native; 21] = [
+pub(crate) const USED: [Native; 23] = [
     Native {
         name: PLAYER_PED_ID,
         hash: 0x6471_f11f_f69d_8a77,
@@ -568,6 +572,54 @@ pub(crate) const USED: [Native; 21] = [
             Helper { what: "parked vehicle density reset", at: 0x4ab_b880, hex: "c5fa100550b65001e983d964fe" },
             Helper { what: "parked vehicle density", at: 0x310_9210, hex: "c5fa11050ceb3907c3" },
         ],
+    },
+    Native {
+        name: SET_GAMEPLAY_CAM_HEADING_PITCH,
+        hash: 0x19a2_2eb7_9460_2c16,
+        at: 0x3cd_0020,
+        hex: "56574883ec28837910004889ce782e488d3daa44e0064889f9e8024b33fc488b06c5fa1000c5fa104808e8613d01004889f94883c4285f5ee953da0c01488b0648b9162c6094b72ea219488908ebc0",
+        // (heading, pitch) -> each a request of the gameplay camera's
+        // (+0x9a627b8 / +0x9a627cc, under the lock +0x9a62808), rate 0.
+        helpers: &[
+            Helper {
+                what: "camera heading and pitch",
+                at: 0x3ce_3db0,
+                hex: "4883ec38c5f829742420c5f828f1c5f057c94531c0e856905400c5f828c6c5f828742420c5f057c94531c04883c438e9dc915400",
+            },
+            Helper {
+                what: "camera heading request",
+                at: 0x422_ce20,
+                hex: "534883ec40c5f8297c2430c5f8297424204489c3c5f828f1c5f828f8e83f38fd00c5f828c7c5f828cec5f828742420c5f8287c24304189d84883c4405be90e000000",
+            },
+            Helper {
+                what: "camera heading request (body)",
+                at: 0x422_ce70,
+                hex: "56534883ec78c57829542460c578294c2450c57829442440c5f8297c2430c5f8297424204489c3c5f828f1c5f828f8e8cca3c7fc84c00f84e3000000488d35555983054889f1e82508edfbc4e279180d1ccdf201c57a100db4a0d901c4413857c0c5bac2c702c443714ad100c5fa100da0a0d901c5aa58c7e83339d101c4c17a5cc2c5fac20de5ccf201028b055bb47206c4c142c2d102c578285424604889f1c4c3794ac110c5b258cfc578284c2450c5bac2c902c57828442440c4e3794acf10c5f8287c2430c4e3794ac120c5fa110573588305c5fa11356f58830566c705735883050100881d6c588305890562588305c5f8287424208b055a58830589057c588305c5f810053c588305c5f811055c5883054883c4785b5ee9a154",
+            },
+            Helper {
+                what: "camera pitch request",
+                at: 0x422_cfc0,
+                hex: "534883ec40c5f8297c2430c5f8297424204489c3c5f828f1c5f828f8e89f36fd00c5f828c7c5f828cec5f828742420c5f8287c24304189d84883c4405be90e000000",
+            },
+            Helper {
+                what: "camera pitch request (body)",
+                at: 0x422_d010,
+                hex: "56534883ec48c5f8297c2430c5f8297424204489c3c5f828f1c5f828f8e83ea2c7fc84c07479488d35cb5783054889f1e89b06edfbc5f828c7e8c27e22018b0508b37206c5fa110570578305c5fa11356c57830566c705705783050100881d69578305c5f828742420c5f8287c24304889f18905505783058b054e578305890570578305c5f8100530578305c5f81105505783054883c4485b5ee981532ffcc5f828742420c5f8287c24304883c4485b5ec3",
+            },
+        ],
+    },
+    Native {
+        name: GET_GAMEPLAY_CAM_ROT,
+        hash: 0xa7d6_a859_fdad_2d4a,
+        at: 0x3cd_1fc0,
+        hex: "5657534883ec30837910004889ce783c488d3d0925e0064889f9e8612b33fc488b06488d5c24204889d98b10e8ffff0000c5f82803488b46084889f9c5f811004883c4305b5f5ee9a4ba0c01488b0648b94a2dadfd59a8d6a7488908ebb2",
+        // (rotation order) -> the gameplay camera's frame (`+0x5073c10`'s
+        // director, +0x180..) as Euler angles (16 bytes).
+        helpers: &[Helper {
+            what: "gameplay camera rotation",
+            at: 0x3ce_1ff0,
+            hex: "56574883ec6889d64889cfe8101c3901c5fc108080010000c5fc108890010000488d5424204889f94189f0c5fc114a10c5fc1102c5f96f80b0010000c5f969c8c5f172e110c5f85bc9c5f1c6c903c4e279980d497c4702c5f8294a30c5f877e87cd1e6fd904883c4685f5ec3",
+        }],
     },
 ];
 
@@ -1288,6 +1340,8 @@ mod tests {
             SET_PARKED_VEHICLE_DENSITY,
             RESET_RANDOM_VEHICLE_DENSITY,
             RESET_PARKED_VEHICLE_DENSITY,
+            SET_GAMEPLAY_CAM_HEADING_PITCH,
+            GET_GAMEPLAY_CAM_ROT,
         ]
         .into_iter()
         .chain(DENSITY_FRAME)
