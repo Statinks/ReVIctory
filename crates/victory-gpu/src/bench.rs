@@ -637,7 +637,16 @@ impl Bench {
                 Order::Mark(label) => {
                     self.finish(open.take());
                     *paused = false;
-                    let raw = Raw { label: label.clone(), ..Raw::default() };
+                    // The switches as the segment begins: a `set` right after
+                    // its `end` acts at once, before the end is taken at the
+                    // next present (run 20261201-060235: every row showed the
+                    // next segment's state).
+                    let raw = Raw {
+                        label: label.clone(),
+                        ab_bits: crate::ab::bits(),
+                        live: self.live.label(),
+                        ..Raw::default()
+                    };
                     *open = Some(Open { label, began: now, raw });
                 }
                 Order::End => self.finish(open.take()),
@@ -654,9 +663,7 @@ impl Bench {
 
     /// Ends `open`, which the writing thread then writes.
     fn finish(&self, open: Option<Open>) {
-        let Some(mut open) = open else { return };
-        open.raw.ab_bits = crate::ab::bits();
-        open.raw.live = self.live.label();
+        let Some(open) = open else { return };
         self.send(Job::Segment(open.raw));
     }
 
