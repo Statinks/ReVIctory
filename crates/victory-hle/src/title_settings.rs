@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-use victory_gpu::overlay::feed::TitleKnob;
+use victory_gpu::overlay::feed::{LOD_KNOBS, TitleKnob, lod_index, lod_knob};
 use victory_loader::settings_hook;
 use victory_loader::title_quality::{KNOBS, TITLE};
 
@@ -69,6 +69,23 @@ fn levels(collection: usize) -> Option<Vec<u32>> {
     KNOBS.iter().map(|k| peek(collection + k.offset, 4).map(|v| v as u32)).collect()
 }
 
+/// The draw-distance values ([`LOD_KNOBS`]), in their order.
+fn lod_values(collection: usize) -> Option<Vec<f32>> {
+    LOD_KNOBS.iter().map(|k| peek(collection + k.1, 4).map(|v| f32::from_bits(v as u32))).collect()
+}
+
+/// Whether draw-distance values read look like the title's (a LOD scale
+/// above 0, the others in their ranges): only then are they offered, so
+/// another layout, or settings not loaded yet, offer nothing.
+fn lod_plausible(v: &[f32]) -> bool {
+    v.len() == 3
+        && v.iter().all(|x| x.is_finite())
+        && v[0] > 0.0
+        && v[0] <= 4.0
+        && (0.0..=32.0).contains(&v[1])
+        && (-8.0..=8.0).contains(&v[2])
+}
+
 /// `name=value` for each level.
 fn describe(levels: &[u32]) -> String {
     KNOBS.iter().zip(levels).map(|(k, v)| format!("{}={v}", k.name)).collect::<Vec<_>>().join(", ")
@@ -93,6 +110,8 @@ fn run(base: usize) {
     }
     let mut last: Option<Vec<u32>> = None;
     let mut start: Option<Vec<u32>> = None;
+    let mut lod_last: Option<Vec<u32>> = None;
+    let mut lod_start: Option<Vec<u32>> = None;
     loop {
         // Once a second, for the overlay's menu.
         std::thread::sleep(Duration::from_secs(1));
@@ -104,13 +123,39 @@ fn run(base: usize) {
             start = Some(now.clone());
         }
         let at_start = start.as_deref().unwrap_or(&now);
-        let knobs = KNOBS
-            .iter()
-            .zip(now.iter().zip(at_start))
-            .map(|(k, (&value, &start))| TitleKnob { name: k.name, value, start, max: k.max })
-            .collect();
+        // The draw-distance values, first in the menu (indices into the
+        // values it offers), once they look like the title's.
+        let lod = collection(base).and_then(lod_values).filter(|v| lod_plausible(v));
+        let lod_now: Option<Vec<u32>> = lod.as_ref().map(|v| LOD_KNOBS.iter().zip(v).map(|(k, &x)| lod_index(k.2, x)).collect());
+        if lod_start.is_none() && start.is_some() {
+            lod_start.clone_from(&lod_now);
+        }
+        let mut knobs: Vec<TitleKnob> = Vec::new();
+        if let Some(lod_now) = &lod_now {
+            let lod_at_start = lod_start.as_deref().unwrap_or(lod_now);
+            knobs.extend(LOD_KNOBS.iter().zip(lod_now.iter().zip(lod_at_start)).map(|(k, (&value, &start))| TitleKnob {
+                name: k.0,
+                value,
+                start,
+                max: k.2.len() as u32 - 1,
+            }));
+        }
+        knobs.extend(
+            KNOBS.iter().zip(now.iter().zip(at_start)).map(|(k, (&value, &start))| TitleKnob { name: k.name, value, start, max: k.max }),
+        );
         victory_gpu::overlay::feed::publish_title_settings(knobs, editable(), update_seen());
-        check_expected(&now);
+        check_expected(&now, lod_now.as_deref());
+        if let Some(values) = &lod
+            && lod_last.as_ref() != lod_now.as_ref()
+        {
+            tracing::info!(
+                lod_scale = values[0],
+                small_cull = values[1],
+                vehicle_lod_bias = values[2],
+                "title settings: the draw-distance values (the menu's Title tab can change them; settings.xml keeps them)"
+            );
+            lod_last.clone_from(&lod_now);
+        }
         if last.as_ref() != Some(&now) {
             if last.is_some() || now.iter().any(|&v| v != 0) {
                 tracing::info!(levels = %describe(&now), "title settings: the live quality levels (VICTORY_TITLE_QUALITY can set them)");
@@ -288,7 +333,7 @@ fn apply_requested(base: usize, manager: *mut u8) -> Result<(), String> {
 
 /// After a request: whether the levels read back hold what it set, at
 /// least 1.5 s on (the probe's look, once a second).
-fn check_expected(now: &[u32]) {
+fn check_expected(now: &[u32], lod: Option<&[u32]>) {
     use victory_gpu::overlay::feed::{Outcome, title_settings_outcome};
     let mut expected = EXPECTED.lock().unwrap_or_else(|e| e.into_inner());
     let Some((at, set)) = expected.as_ref() else { return };
@@ -298,8 +343,13 @@ fn check_expected(now: &[u32]) {
     let mut held = Vec::new();
     let mut lost = Vec::new();
     for (name, value) in set {
-        let Some(i) = KNOBS.iter().position(|k| k.name == *name) else { continue };
-        let live = now.get(i).copied().unwrap_or(u32::MAX);
+        let live = if let Some(i) = KNOBS.iter().position(|k| k.name == *name) {
+            now.get(i).copied().unwrap_or(u32::MAX)
+        } else if let Some(i) = LOD_KNOBS.iter().position(|k| k.0 == *name) {
+            lod.and_then(|l| l.get(i).copied()).unwrap_or(u32::MAX)
+        } else {
+            continue;
+        };
         if live == *value {
             held.push(format!("{name} {value}"));
         } else {
@@ -339,14 +389,22 @@ fn request(base: usize, manager: *mut u8, changes: &[(&'static str, u32)]) -> Re
     unsafe {
         std::ptr::copy_nonoverlapping(manager.add(settings_hook::CURRENT), wrapper.0.as_mut_ptr(), settings_hook::WRAPPER_LEN);
         for (name, value) in changes {
-            let Some(knob) = KNOBS.iter().find(|k| k.name == *name) else { continue };
-            if *value > knob.max {
-                continue;
+            if let Some(knob) = KNOBS.iter().find(|k| k.name == *name) {
+                if *value > knob.max {
+                    continue;
+                }
+                let at = settings_hook::COLLECTION + knob.offset;
+                let was = wrapper.0.as_ptr().add(at).cast::<u32>().read();
+                wrapper.0.as_mut_ptr().add(at).cast::<u32>().write(*value);
+                said.push(format!("{name} {was} -> {value}"));
+            } else if let Some((offset, choices)) = lod_knob(name) {
+                // A draw-distance value: the index of a value offered.
+                let Some(&x) = choices.get(*value as usize) else { continue };
+                let at = settings_hook::COLLECTION + offset;
+                let was = f32::from_bits(wrapper.0.as_ptr().add(at).cast::<u32>().read());
+                wrapper.0.as_mut_ptr().add(at).cast::<u32>().write(x.to_bits());
+                said.push(format!("{name} {was:.2} -> {x:.2}"));
             }
-            let at = settings_hook::COLLECTION + knob.offset;
-            let was = wrapper.0.as_ptr().add(at).cast::<u32>().read();
-            wrapper.0.as_mut_ptr().add(at).cast::<u32>().write(*value);
-            said.push(format!("{name} {was} -> {value}"));
         }
     }
     if said.is_empty() {
@@ -366,6 +424,17 @@ fn request(base: usize, manager: *mut u8, changes: &[(&'static str, u32)]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draw-distance values are offered only when they look like the title's.
+    #[test]
+    fn draw_distance_values_are_checked() {
+        assert!(lod_plausible(&[1.0, 1.0, 0.0]));
+        assert!(lod_plausible(&[0.35, 2.5, 0.5]));
+        assert!(!lod_plausible(&[0.0, 0.0, 0.0]));
+        assert!(!lod_plausible(&[f32::NAN, 1.0, 0.0]));
+        assert!(!lod_plausible(&[1.0e9, 1.0, 0.0]));
+        assert!(!lod_plausible(&[1.0, 1.0]));
+    }
 
     #[test]
     fn levels_are_described_by_name() {

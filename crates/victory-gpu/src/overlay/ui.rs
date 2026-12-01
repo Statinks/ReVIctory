@@ -1644,6 +1644,9 @@ fn diagnostics_tab(ui: &mut egui::Ui, actions: &mut Vec<Action>, state: &mut Men
 /// mean where that is known.
 fn knob_label(name: &str) -> &'static str {
     match name {
+        "lodScale" => "Draw distance (LOD)",
+        "smallCullThreshold" => "Small-object cull",
+        "vehicleLodBias" => "Vehicle LOD bias",
         "ambientLightingQuality" => "Ambient lighting",
         "directionalShadowQuality" => "Sun shadows",
         "globalIlluminationQuality" => "Global illumination",
@@ -1676,6 +1679,9 @@ fn knob_label(name: &str) -> &'static str {
 
 fn knob_description(name: &str) -> &'static str {
     match name {
+        "lodScale" => "How far the game keeps detailed models before it switches to simpler ones. Lower draws fewer objects a frame, which is where this PC's frame time goes in dense areas; distant objects get simpler sooner. 1.00 is what this PC ran, 0.75 the Series X console, 0.50 the Series S, 0.35 the fewest draws. Kept in the game's settings.xml for the next launch.",
+        "smallCullThreshold" => "How small a distant object may get before the game stops drawing it. Higher culls more small objects (fewer draws, sparser distance). The game's own value is 1.0. Kept in the game's settings.xml.",
+        "vehicleLodBias" => "Pushes vehicles to their simpler models sooner. 0.0 is the game's own; 0.5 and 1.0 draw less for traffic. Kept in the game's settings.xml.",
         "directionalShadowQuality" => "Controls the cascade resolution of sunlight shadows across the city and terrain. Lowering this saves significant GPU shadow-pass time.",
         "localShadowQuality" => "Controls the shadow map tile resolution for headlights, streetlamps, and indoor point/spot lights.",
         "globalIlluminationQuality" => "Controls bounce-lighting fidelity across interiors and streets. High GPU cost in dense urban areas.",
@@ -1690,8 +1696,27 @@ fn knob_description(name: &str) -> &'static str {
     }
 }
 
+/// The text of draw-distance value `name` at index `v` of its values
+/// ([`super::feed::LOD_KNOBS`]), long or short.
+fn lod_value(name: &str, v: u32, long: bool) -> Option<String> {
+    let (_, choices) = super::feed::lod_knob(name)?;
+    let x = *choices.get(v as usize)?;
+    let tag = match name {
+        "lodScale" if x <= 0.4 => "fewest draws",
+        "lodScale" if x <= 0.55 => "Series S",
+        "lodScale" if x <= 0.8 => "Series X",
+        "lodScale" => "PC",
+        "smallCullThreshold" | "vehicleLodBias" if v == 0 => "game's own",
+        _ => "",
+    };
+    Some(if long && !tag.is_empty() { format!("{x:.2} ({tag})") } else { format!("{x:.2}") })
+}
+
 /// The text of value `v` of a level.
 pub(crate) fn knob_value(name: &str, v: u32) -> String {
+    if let Some(text) = lod_value(name, v, true) {
+        return text;
+    }
     match (name, v) {
         ("directionalShadowQuality", 0) => "1536 px cascades".to_owned(),
         ("directionalShadowQuality", 1) => "1280 px cascades".to_owned(),
@@ -1706,6 +1731,9 @@ pub(crate) fn knob_value(name: &str, v: u32) -> String {
 
 /// Short display label inside the compact inline stepper.
 fn knob_short_value(name: &str, v: u32) -> String {
+    if let Some(text) = lod_value(name, v, false) {
+        return text;
+    }
     match (name, v) {
         ("directionalShadowQuality", 0) => "1536 px".to_owned(),
         ("directionalShadowQuality", 1) => "1280 px".to_owned(),
@@ -2635,6 +2663,11 @@ pub(crate) mod tests {
         assert_eq!(knob_value("directionalShadowQuality", 3), "4096 px cascades");
         assert_eq!(knob_value("treeQuality", 2), "Level 2");
         assert_eq!(knob_label("imposterQuality"), "Far trees");
+        assert_eq!(knob_value("lodScale", 0), "0.35 (fewest draws)");
+        assert_eq!(knob_value("lodScale", 3), "1.00 (PC)");
+        assert_eq!(knob_value("vehicleLodBias", 0), "0.00 (game's own)");
+        assert_eq!(super::super::feed::lod_index(&[0.35, 0.5, 0.75, 1.0], 0.74), 2);
+        assert_eq!(super::super::feed::lod_index(&[0.35, 0.5, 0.75, 1.0], 9.0), 3);
         let k = TitleKnob { name: "treeQuality", value: 5, start: 0, max: 7 };
         assert_eq!(knob_choices(&k), 0..=5);
         let k = TitleKnob { name: "treeQuality", value: 0, start: 1, max: 7 };

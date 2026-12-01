@@ -43,6 +43,33 @@ pub(crate) fn sections() -> Vec<(&'static str, f32, Vec<(String, String)>)> {
     sections.iter().map(|s| (s.name, s.at.elapsed().as_secs_f32(), s.rows.clone())).collect()
 }
 
+/// The title's draw-distance values: floats of its settings object that
+/// `settings.xml` holds (so the game keeps a change for the next launch), at
+/// their offsets in that object (game_scarlett_master.exe 1.0.2.1: its
+/// settings apply at +0x22434a0 reads them there; after ToLIManl/VIctory-Hydra
+/// ecbd78be and eikkapine/victory-amd #58's VICTORY_LOD_KNOBS), and the values
+/// the menu offers. The menu's knob for one holds an index into its values.
+pub const LOD_KNOBS: &[(&str, usize, &[f32])] = &[
+    ("lodScale", 0xd4, &[0.35, 0.5, 0.75, 1.0]),
+    ("smallCullThreshold", 0x10c, &[1.0, 1.5, 2.5, 4.0]),
+    ("vehicleLodBias", 0x184, &[0.0, 0.5, 1.0]),
+];
+
+/// The offset and the values offered of draw-distance value `name`, if it
+/// is one ([`LOD_KNOBS`]).
+pub fn lod_knob(name: &str) -> Option<(usize, &'static [f32])> {
+    LOD_KNOBS.iter().find(|k| k.0 == name).map(|k| (k.1, k.2))
+}
+
+/// The index of the value of `choices` nearest `v`.
+pub fn lod_index(choices: &[f32], v: f32) -> u32 {
+    choices
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - v).abs().total_cmp(&(b.1 - v).abs()))
+        .map_or(0, |(i, _)| i as u32)
+}
+
 /// A quality level of the title's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TitleKnob {
