@@ -35,7 +35,7 @@
 //! | Save bench spot | `GET_ENTITY_COORDS` and `GET_ENTITY_HEADING` of `PLAYER_PED_ID`, added to `%LOCALAPPDATA%\revictory\bench-spots.txt` (`feed::save_bench_spot`) as the next free `spotN` |
 //! | Go to bench spot | as Teleport to saved spot, to the file's spot, then `SET_ENTITY_HEADING` to its heading. Read back: the position and the heading |
 //! | Freeze clock (hold) | `SET_MILLISECONDS_PER_GAME_MINUTE(2^28)` (the length before kept, set back when off); each frame the game minute and the clock are read, and set again (`SET_CLOCK_TIME`) only if they moved |
-//! | Hold clear weather (hold) | the season's sun ([`CLEAR_WEATHERS`]: AM_Sunny_W in winter, by the types' names in `feed::WEATHER_NAMES`, each checked by its hash), held by the game's own persist (`+0x2371e60(index, 0)`, what `SET_WEATHER_TYPE` reaches; the held type `[+0xab461cc]`), set again whenever it is not that; off: `+0x2370e70` (held type -1) |
+//! | Hold clear weather (hold) | the season's clear sky ([`CLEAR_WEATHERS`]: AM_Clear_W in winter, by the types' names in `feed::WEATHER_NAMES`, each checked by its hash), held by the game's own persist (`+0x2371e60(index, 0)`, what `SET_WEATHER_TYPE` reaches; the held type `[+0xab461cc]`), set again whenever it is not that; off: `+0x2370e70` (held type -1) |
 //! | Weather type (hold; the pipe's `weather <name\|index>`) | that type, held as above |
 //! | No traffic or pedestrians (hold) | `SET_RANDOM_VEHICLE_DENSITY(0)` and `SET_PARKED_VEHICLE_DENSITY(0)` (caps the game does not reset; the ones before put back when off); the eight per-frame densities (`title_natives::FRAME_DENSITIES`, reset to 1 by the game each frame) stored at 0 at every call of the game's task-queue function (many a frame, so before the population reads them whatever the frame's order), and their six natives called each frame |
 //! | Invincible, never wanted (hold) | `SET_ENTITY_PROOFS_ALL(player, true, 6)` when on, again every 2 s or for a new player ped; each frame the wanted level read, cleared (`+0x2367480`, as Clear wanted) when above 0; off: `CLEAR_PED_PROOFS` |
@@ -1316,7 +1316,10 @@ const HOLD_RELEASE: u32 = 0xffff_fffc;
 /// others): the types are `feed::WEATHER_NAMES`. Bench run 20261201-064423:
 /// a clear blue sky with hard sun shadows was AM_Sunny_W blending to
 /// AM_HighPressure_W (52/48); the base type SUNNY (1) was cloudy and dim.
-const CLEAR_WEATHERS: [&str; 6] = ["AM_Sunny{}", "AM_Clear{}", "AM_HighPressure{}", "AM_Sunny", "AM_Clear", "SUNNY"];
+/// Held alone (2026-12-01 screenshots at the same spot), AM_Sunny_W drew
+/// clouds and dimmer light, AM_Clear_W (50) and AM_HighPressure_W (48) the
+/// clear sky: the season's Clear comes first.
+const CLEAR_WEATHERS: [&str; 6] = ["AM_Clear{}", "AM_HighPressure{}", "AM_Sunny{}", "AM_Clear", "AM_Sunny", "SUNNY"];
 
 /// What the bench's holds keep, on the game's update.
 struct Holds {
@@ -2379,25 +2382,25 @@ mod tests {
         release.extend(imm((b + WEATHER_PERSIST) as u64));
         release.extend([0xc7, 0x00, 0xff, 0xff, 0xff, 0xff, 0xc3]);
         fake.write(WEATHER_CLEAR_PERSIST, &release);
-        // Winter, blending AM_Sunny_W to AM_HighPressure_W: the winter sun.
+        // Winter, blending AM_Sunny_W to AM_HighPressure_W: the winter clear sky.
         fake.write(WEATHER_FROM, &[52, 0, 0, 0, 48, 0, 0, 0]);
         fake.write(WEATHER_PERSIST, &(-1i32).to_le_bytes());
         assert_eq!(
             weather_clear(b, true).unwrap(),
-            "On: weather 52 AM_Sunny_W / 48 AM_HighPressure_W -> 52 AM_Sunny_W, held there by the game."
+            "On: weather 52 AM_Sunny_W / 48 AM_HighPressure_W -> 50 AM_Clear_W, held there by the game."
         );
         // A script let it go: the frame holds it again.
         fake.write(WEATHER_PERSIST, &(-1i32).to_le_bytes());
         hold_tick(b);
-        assert_eq!(weather_held(b), Some(52));
+        assert_eq!(weather_held(b), Some(50));
         weather_clear(b, false).unwrap();
         assert_eq!(weather_held(b), Some(-1));
         assert!(!HOLDING.load(Relaxed));
-        // Other seasons and none: their own sun, else the plain AM_Sunny.
-        assert_eq!(pick_clear(&live, Some(usize::from(feed::weather_index("AM_Rain_Sp").unwrap()))), Some(("AM_Sunny_Sp".to_owned(), 67)));
-        assert_eq!(pick_clear(&live, Some(usize::from(feed::weather_index("AM_Fog_Au").unwrap()))), Some(("AM_Sunny_Au".to_owned(), 123)));
-        assert_eq!(pick_clear(&live, Some(4)), Some(("AM_Sunny".to_owned(), 21)));
-        assert_eq!(pick_clear(&live, None), Some(("AM_Sunny".to_owned(), 21)));
+        // Other seasons and none: their own clear sky, else the plain AM_Clear.
+        assert_eq!(pick_clear(&live, Some(usize::from(feed::weather_index("AM_Rain_Sp").unwrap()))), Some(("AM_Clear_Sp".to_owned(), 66)));
+        assert_eq!(pick_clear(&live, Some(usize::from(feed::weather_index("AM_Fog_Au").unwrap()))), Some(("AM_Clear_Au".to_owned(), 121)));
+        assert_eq!(pick_clear(&live, Some(4)), Some(("AM_Clear".to_owned(), 19)));
+        assert_eq!(pick_clear(&live, None), Some(("AM_Clear".to_owned(), 19)));
         // Any type by index, held; one past the list refused.
         assert!(weather_type(b, 48).unwrap().ends_with("-> 48 AM_HighPressure_W, held there by the game."));
         assert_eq!(weather_held(b), Some(48));
