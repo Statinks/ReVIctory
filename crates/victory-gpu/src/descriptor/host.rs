@@ -5815,6 +5815,35 @@ impl HostHeap {
             && super::record_live(i, generation)
     }
 
+    /// The title slots whose host slot shows one of `buffers` (raw pointers)
+    /// are made again at their next draw or pass over the heap: as if their
+    /// record were new, and named among the changed buffer slots. Until then
+    /// they show what they showed. Returns how many (`VICTORY_WINDOW_MOVE`).
+    pub(crate) fn unmake_showing(&self, buffers: &std::collections::HashSet<usize>) -> u64 {
+        if self.sampler || buffers.is_empty() {
+            return 0;
+        }
+        let mut n = 0;
+        for index in 0..self.count {
+            let Some(p) = self.kept.get(index as usize) else {
+                break;
+            };
+            let raw = p.load(std::sync::atomic::Ordering::Acquire);
+            if raw.is_null() || !buffers.contains(&(raw as usize)) {
+                continue;
+            }
+            let _held = self.made.lock(index);
+            if p.load(std::sync::atomic::Ordering::Acquire) != raw {
+                continue;
+            }
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            self.changed.put(index);
+            n += 1;
+        }
+        n
+    }
+
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {

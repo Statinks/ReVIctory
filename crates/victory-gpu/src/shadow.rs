@@ -3673,6 +3673,10 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    if window_move() {
+        move_covered();
+        drain_moved();
+    }
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_ram());
@@ -7230,6 +7234,122 @@ fn tail_holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, need: u6
     windows.filter(|&(s, l)| s <= address && s.saturating_add(l) >= need).min()
 }
 
+/// Whether a window that only descriptor slots hold, and that lies wholly
+/// inside another window, is moved onto that window (`VICTORY_WINDOW_MOVE=1`,
+/// with [`window_share`]; off by default): its keys stand for the window over
+/// it from then on, the slots that show it are made again (on the window over
+/// it, at their next draw or pass over the heap), and it is let go once nothing
+/// holds it. Without this a window a slot shows stays until the title writes
+/// the slot again, which for a slot it never writes again is never: after
+/// window and tail sharing, windows still lay about twice over title memory
+/// (9.8 GB over 4.9 GB, play-20261201-011501), nearly all held by slots.
+fn window_move() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| window_share() && std::env::var_os("VICTORY_WINDOW_MOVE").is_some_and(|v| v == "1"))
+}
+
+/// Windows moved off [`LOOSE`] ([`window_move`]), until nothing holds them.
+static DRAINING: Mutex<Vec<Arc<Shadow>>> = Mutex::new(Vec::new());
+
+/// Since the start ([`window_move`]): windows moved and their bytes; slots
+/// made again on the window over them; moved windows let go and their bytes.
+static MOVED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// For the memory line: [`MOVED`]; the moved windows not let go yet and
+/// their bytes; and whether windows are moved.
+pub(crate) fn window_moved() -> ([u64; 5], [u64; 2], bool) {
+    let waiting = {
+        let draining = DRAINING.lock().unwrap_or_else(|e| e.into_inner());
+        [draining.len() as u64, draining.iter().map(|s| s.len).sum()]
+    };
+    ([0, 1, 2, 3, 4].map(|i| MOVED[i].load(Ordering::Relaxed)), waiting, window_move())
+}
+
+/// Of `windows` (their own keys, start and bytes), each that lies wholly
+/// inside another, with the one over it ([`window_move`]): of those over it,
+/// the one that begins lowest, then the longest. A window over another is
+/// never itself inside a third.
+fn covered(windows: &[(u64, u64)]) -> Vec<((u64, u64), (u64, u64))> {
+    let mut sorted = windows.to_vec();
+    sorted.sort_by_key(|&(s, l)| (s, std::cmp::Reverse(l)));
+    let mut over: Option<(u64, u64)> = None;
+    let mut out = Vec::new();
+    for (s, l) in sorted {
+        let e = s.saturating_add(l);
+        match over {
+            Some((os, ol)) if os.saturating_add(ol) >= e => out.push(((s, l), (os, ol))),
+            _ => over = Some((s, l)),
+        }
+    }
+    out
+}
+
+/// [`window_move`]: moves the windows that only slots hold and that lie
+/// inside another onto it, and has the slots that show them made again. On
+/// the sweep's thread, once a second at most.
+fn move_covered() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 1_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let mut buffers = std::collections::HashSet::new();
+    let mut moved: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let own: Vec<(u64, u64)> = map.iter().filter(|(k, s)| own_key(k, s) && s.place.is_none()).map(|(k, _)| *k).collect();
+        for (inner, over) in covered(&own) {
+            let (Some(b), Some(a)) = (map.get(&inner).cloned(), map.get(&over).cloned()) else {
+                continue;
+            };
+            let keys = keys_of(&map, &b);
+            // Held by its keys (and `b`) alone: no list, pass or thread has it,
+            // only slots (one held by nothing at all goes when idle, as before).
+            if Arc::strong_count(&b) != keys.len() + 1 || crate::host::references(&b.buffer) <= 1 {
+                continue;
+            }
+            for k in keys {
+                map.insert(k, a.clone());
+            }
+            buffers.insert(windows::core::Interface::as_raw(&b.buffer) as usize);
+            moved.push(b);
+        }
+        if !moved.is_empty() {
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+            LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    if moved.is_empty() {
+        return;
+    }
+    MOVED[0].fetch_add(moved.len() as u64, Ordering::Relaxed);
+    MOVED[1].fetch_add(moved.iter().map(|s| s.len).sum(), Ordering::Relaxed);
+    let slots = crate::descriptor::unmake_showing(&buffers);
+    MOVED[2].fetch_add(slots, Ordering::Relaxed);
+    DRAINING.lock().unwrap_or_else(|e| e.into_inner()).extend(moved);
+}
+
+/// [`window_move`]: lets go of the moved windows nothing holds any more
+/// (no slot shows them, no list or thread has them).
+fn drain_moved() {
+    let gone: Vec<Arc<Shadow>> = {
+        let mut draining = DRAINING.lock().unwrap_or_else(|e| e.into_inner());
+        let (gone, stay): (Vec<_>, Vec<_>) = draining
+            .drain(..)
+            .partition(|s| Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1);
+        *draining = stay;
+        gone
+    };
+    for shadow in gone {
+        MOVED[3].fetch_add(1, Ordering::Relaxed);
+        MOVED[4].fetch_add(shadow.len, Ordering::Relaxed);
+        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        crate::host::retire(shadow);
+    }
+}
+
 /// The span (start, bytes) a new tail `(start, len)` grows to by taking in
 /// the windows of `windows` (start, bytes) that it overlaps, as long as the
 /// whole stays within `most` bytes ([`tail_share`]); windows wholly inside
@@ -7382,6 +7502,22 @@ mod reuse_tests {
         assert_eq!(tail_merged(&[(c + 4 * m, 14 * m)], c, 6 * m, 16 * m), (c, 6 * m));
         // Wholly inside, or not touching: nothing changes.
         assert_eq!(tail_merged(&[(c + m, m), (c + 6 * m, m)], c, 6 * m, 16 * m), (c, 6 * m));
+    }
+
+    /// Each window wholly inside another is paired with the one over it:
+    /// the lowest start, then the longest; one over another is never paired.
+    #[test]
+    fn windows_inside_others_are_paired_with_the_one_over_them() {
+        use super::covered;
+        let m = 1 << 20;
+        let c = 0x1_0000_0000;
+        // [c, c+6M) holds [c+1M, c+2M) and [c+4M, c+6M); [c+5M, c+8M) reaches past it.
+        let w = [(c + m, m), (c, 6 * m), (c + 4 * m, 2 * m), (c + 5 * m, 3 * m)];
+        assert_eq!(covered(&w), vec![((c + m, m), (c, 6 * m)), ((c + 4 * m, 2 * m), (c, 6 * m))]);
+        // The same start, longer first: the shorter is inside it.
+        assert_eq!(covered(&[(c, m), (c, 2 * m)]), vec![((c, m), (c, 2 * m))]);
+        // Nothing inside anything.
+        assert!(covered(&[(c, 2 * m), (c + m, 2 * m)]).is_empty());
     }
 
     /// A new window supersedes the shorter ones from its start only.

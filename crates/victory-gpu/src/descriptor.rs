@@ -131,6 +131,25 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Has the host slots of every shader-visible heap that show one of
+/// `buffers` (raw pointers) made again at their next draw or pass over the
+/// heap (`crate::shadow` moved those windows, `VICTORY_WINDOW_MOVE`). Returns
+/// how many.
+#[cfg(windows)]
+pub(crate) fn unmake_showing(buffers: &std::collections::HashSet<usize>) -> u64 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // the `SHADER_HEAPS` lock held here.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            n += host.unmake_showing(buffers);
+        }
+    }
+    n
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.

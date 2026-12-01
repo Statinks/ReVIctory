@@ -1183,6 +1183,21 @@ fn log_memory() {
         u8::from(tail_sharing),
         lists[3],
     );
+    let (moved, waiting, moving) = crate::shadow::window_moved();
+    if moving {
+        tracing::info!(
+            "memory, windows moved (VICTORY_WINDOW_MOVE=1): since the start {} windows only slots held moved onto a \
+             window over them ({:.0} MB), {} slots made again on it, {} moved windows let go once nothing held them \
+             ({:.0} MB); {} waiting for their slots ({:.0} MB)",
+            moved[0],
+            mb(moved[1]),
+            moved[2],
+            moved[3],
+            mb(moved[4]),
+            waiting[0],
+            mb(waiting[1]),
+        );
+    }
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
             ("working set", working),
