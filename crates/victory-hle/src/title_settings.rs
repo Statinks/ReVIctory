@@ -74,6 +74,30 @@ fn lod_values(collection: usize) -> Option<Vec<f32>> {
     LOD_KNOBS.iter().map(|k| peek(collection + k.1, 4).map(|v| f32::from_bits(v as u32))).collect()
 }
 
+/// The key the menu keeps draw-distance value `name` under (overlay.txt).
+fn lod_key(name: &str) -> String {
+    format!("title_{name}")
+}
+
+/// Of the draw-distance values the menu kept ([`lod_key`]), those that differ
+/// from the live ones `now` (indices into the values offered): the changes
+/// that ask for them again.
+fn saved_lod(now: &[u32]) -> Vec<(&'static str, u32)> {
+    saved_lod_from(now, |key| victory_gpu::overlay::saved_setting(key))
+}
+
+fn saved_lod_from(now: &[u32], saved: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, u32)> {
+    LOD_KNOBS
+        .iter()
+        .zip(now)
+        .filter_map(|(k, &live)| {
+            let want: f32 = saved(&lod_key(k.0))?.trim().parse().ok().filter(|x: &f32| x.is_finite())?;
+            let i = lod_index(k.2, want);
+            (i != live).then_some((k.0, i))
+        })
+        .collect()
+}
+
 /// Whether draw-distance values read look like the title's (a LOD scale
 /// above 0, the others in their ranges): only then are they offered, so
 /// another layout, or settings not loaded yet, offer nothing.
@@ -112,6 +136,7 @@ fn run(base: usize) {
     let mut start: Option<Vec<u32>> = None;
     let mut lod_last: Option<Vec<u32>> = None;
     let mut lod_start: Option<Vec<u32>> = None;
+    let mut lod_asked_again = false;
     loop {
         // Once a second, for the overlay's menu.
         std::thread::sleep(Duration::from_secs(1));
@@ -129,6 +154,19 @@ fn run(base: usize) {
         let lod_now: Option<Vec<u32>> = lod.as_ref().map(|v| LOD_KNOBS.iter().zip(v).map(|(k, &x)| lod_index(k.2, x)).collect());
         if lod_start.is_none() && start.is_some() {
             lod_start.clone_from(&lod_now);
+        }
+        // Once the title's settings are loaded: the values the menu kept
+        // ([`saved_lod`]) are asked for again, the game keeping none itself.
+        if !lod_asked_again
+            && lod_start.is_some()
+            && let Some(lod_now) = &lod_now
+        {
+            lod_asked_again = true;
+            let changes = saved_lod(lod_now);
+            if !changes.is_empty() {
+                tracing::info!(?changes, "title settings: the draw-distance values the menu kept asked for again at the start");
+                victory_gpu::overlay::feed::request_title_settings(changes);
+            }
         }
         let mut knobs: Vec<TitleKnob> = Vec::new();
         if let Some(lod_now) = &lod_now {
@@ -152,7 +190,7 @@ fn run(base: usize) {
                 lod_scale = values[0],
                 small_cull = values[1],
                 vehicle_lod_bias = values[2],
-                "title settings: the draw-distance values (the menu's Title tab can change them; settings.xml keeps them)"
+                "title settings: the draw-distance values (the menu's Title tab can change them, and keeps the choice for the next start)"
             );
             lod_last.clone_from(&lod_now);
         }
@@ -352,6 +390,12 @@ fn check_expected(now: &[u32], lod: Option<&[u32]>) {
         };
         if live == *value {
             held.push(format!("{name} {value}"));
+            // A draw-distance value the game took: kept for the next start.
+            if let Some((_, choices)) = lod_knob(name)
+                && let Some(x) = choices.get(*value as usize)
+            {
+                victory_gpu::overlay::save_setting(&lod_key(name), &format!("{x}"));
+            }
         } else {
             lost.push(format!("{name} is {live}, not {value}"));
         }
@@ -424,6 +468,22 @@ fn request(base: usize, manager: *mut u8, changes: &[(&'static str, u32)]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kept draw-distance values that differ from the live ones are asked
+    /// for again; equal, missing or unreadable ones are not.
+    #[test]
+    fn kept_draw_distance_values_are_asked_again() {
+        let kept = |key: &str| match key {
+            "title_lodScale" => Some("0.35".to_owned()),
+            "title_smallCullThreshold" => Some("1".to_owned()),
+            "title_vehicleLodBias" => Some("nonsense".to_owned()),
+            _ => None,
+        };
+        // Live: lodScale 1.00 (index 3), cull 1.0 (index 0), bias 0.0 (index 0).
+        assert_eq!(saved_lod_from(&[3, 0, 0], kept), vec![("lodScale", 0)]);
+        assert!(saved_lod_from(&[0, 0, 0], kept).is_empty());
+        assert!(saved_lod_from(&[3, 0, 0], |_| None).is_empty());
+    }
 
     /// Draw-distance values are offered only when they look like the title's.
     #[test]

@@ -61,6 +61,12 @@ pub fn saved_setting(key: &str) -> Option<String> {
     saved(key)
 }
 
+/// [`save`], for the title's settings the menu keeps from run to run
+/// (`victory_hle::title_settings`: the draw-distance values).
+pub fn save_setting(key: &str, value: &str) {
+    save(key, value);
+}
+
 /// Saves `key=value`, keeping the other keys.
 pub(crate) fn save(key: &str, value: &str) {
     let Some(path) = settings_file() else { return };

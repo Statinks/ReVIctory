@@ -43,9 +43,11 @@ pub(crate) fn sections() -> Vec<(&'static str, f32, Vec<(String, String)>)> {
     sections.iter().map(|s| (s.name, s.at.elapsed().as_secs_f32(), s.rows.clone())).collect()
 }
 
-/// The title's draw-distance values: floats of its settings object that
-/// `settings.xml` holds (so the game keeps a change for the next launch), at
-/// their offsets in that object (game_scarlett_master.exe 1.0.2.1: its
+/// The title's draw-distance values: floats of its settings object
+/// (`settings.xml` lists them, but the game neither takes them from the file
+/// nor writes a change back, run play-20261201-024058: the menu keeps its own
+/// choice, `title_<name>` in overlay.txt, and asks for it again at each
+/// start), at their offsets in that object (game_scarlett_master.exe 1.0.2.1: its
 /// settings apply at +0x22434a0 reads them there; after ToLIManl/VIctory-Hydra
 /// ecbd78be and eikkapine/victory-amd #58's VICTORY_LOD_KNOBS), and the values
 /// the menu offers. The menu's knob for one holds an index into its values.
@@ -437,7 +439,7 @@ pub(crate) fn title_settings() -> Option<TitleSettings> {
 
 /// The menu asks for these levels (name, value); a request not taken yet
 /// is replaced.
-pub(crate) fn request_title_settings(changes: Vec<(&'static str, u32)>) {
+pub fn request_title_settings(changes: Vec<(&'static str, u32)>) {
     tracing::info!(?changes, "menu: the title's quality levels asked for (applied by the title's next settings update)");
     *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(changes);
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());

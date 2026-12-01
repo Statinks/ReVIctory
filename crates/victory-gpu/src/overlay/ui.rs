@@ -1679,9 +1679,9 @@ fn knob_label(name: &str) -> &'static str {
 
 fn knob_description(name: &str) -> &'static str {
     match name {
-        "lodScale" => "How far the game keeps detailed models before it switches to simpler ones. Lower draws fewer objects a frame, which is where this PC's frame time goes in dense areas; distant objects get simpler sooner. 1.00 is what this PC ran, 0.75 the Series X console, 0.50 the Series S, 0.35 the fewest draws. Kept in the game's settings.xml for the next launch.",
-        "smallCullThreshold" => "How small a distant object may get before the game stops drawing it. Higher culls more small objects (fewer draws, sparser distance). The game's own value is 1.0. Kept in the game's settings.xml.",
-        "vehicleLodBias" => "Pushes vehicles to their simpler models sooner. 0.0 is the game's own; 0.5 and 1.0 draw less for traffic. Kept in the game's settings.xml.",
+        "lodScale" => "How far the game keeps detailed models before it switches to simpler ones. Lower draws fewer objects a frame, which is where this PC's frame time goes in dense areas; distant objects get simpler sooner. 1.00 is what this PC ran, 0.75 the Series X console, 0.50 the Series S, 0.35 the fewest draws. The menu keeps your choice and asks the game for it again at each start (the game does not keep it itself).",
+        "smallCullThreshold" => "How small a distant object may get before the game stops drawing it. Higher culls more small objects (fewer draws, sparser distance). The game's own value is 1.0. The menu keeps your choice and asks the game for it again at each start (the game does not keep it itself).",
+        "vehicleLodBias" => "Pushes vehicles to their simpler models sooner. 0.0 is the game's own; 0.5 and 1.0 draw less for traffic. The menu keeps your choice and asks the game for it again at each start (the game does not keep it itself).",
         "directionalShadowQuality" => "Controls the cascade resolution of sunlight shadows across the city and terrain. Lowering this saves significant GPU shadow-pass time.",
         "localShadowQuality" => "Controls the shadow map tile resolution for headlights, streetlamps, and indoor point/spot lights.",
         "globalIlluminationQuality" => "Controls bounce-lighting fidelity across interiors and streets. High GPU cost in dense urban areas.",
