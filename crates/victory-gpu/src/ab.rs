@@ -29,8 +29,12 @@ fn asked() -> Option<&'static Asked> {
 /// The switches that are on now, a bit each.
 static BITS: AtomicU32 = AtomicU32::new(0);
 
-/// Whether `switch` is on now, if it is one of those that change.
+/// Whether `switch` is on now, if it is one of those that change (a live
+/// override of the bench's, `crate::bench`, first).
 pub(crate) fn pick(switch: &str) -> Option<bool> {
+    if let Some(on) = crate::bench::live(switch) {
+        return Some(on);
+    }
     bit(switch).map(on)
 }
 

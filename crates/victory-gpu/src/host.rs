@@ -5995,7 +5995,10 @@ impl Host {
         stage.next("landing: the rest");
         self.log_messages();
         crate::land::spent(crate::land::stat::REST, telling);
-        RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let landed_us = landing.elapsed().as_micros() as u64;
+        RELAY_STATS[4].fetch_add(landed_us, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::bench::landed(landed_us);
         {
             let mut line = line();
             let Line {
@@ -6809,6 +6812,8 @@ impl Host {
             if turn_prep.is_none() {
                 crate::watch::ask_once(&ranges);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::bench::asked(split.so_far());
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -11851,8 +11856,11 @@ impl Host {
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
+            // A bench shot asked for (`crate::bench`) is this frame.
             #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let shot = crate::bench::take_shot();
+            #[cfg(feature = "diagnostics")]
+            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || shot.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             let slot = if late_free_present() && !read_now {
@@ -11986,7 +11994,7 @@ impl Host {
                 }
             }
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = (crate::capture::wanted(frame) || shot.is_some())
                 .then(|| {
                     if composed {
                         list.ResourceBarrier(&[transition(
@@ -12115,8 +12123,14 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
             #[cfg(feature = "diagnostics")]
-            if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+            if let Some((buffer, footprint)) = &capture
+                && crate::capture::wanted(frame)
+            {
+                crate::capture::save_read_back(frame, buffer, footprint);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(name) = shot {
+                crate::bench::save_shot(name, capture.as_ref().map(|(b, f)| (b, f)));
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);

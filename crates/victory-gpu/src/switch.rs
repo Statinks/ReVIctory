@@ -17,7 +17,8 @@ pub(crate) fn on(name: &str) -> bool {
 
 /// A switch that is on unless its variable is `0`, read once; with
 /// `VICTORY_AB` naming it (diagnostics builds, `crate::ab`), on and off while
-/// the title runs.
+/// the title runs; with `VICTORY_LIVE` naming it, a bench override
+/// (`crate::bench`) first.
 #[cfg(windows)]
 #[macro_export]
 #[doc(hidden)]
@@ -25,13 +26,17 @@ macro_rules! toggled {
     ($name:literal) => {{
         #[cfg(feature = "diagnostics")]
         {
+            static LIVE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
-            match BIT.get_or_init(|| match $crate::ab::bit($name) {
-                Some(bit) => Err(bit),
-                None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
-            }) {
-                Ok(on) => *on,
-                Err(bit) => $crate::ab::on(*bit),
+            match LIVE.get_or_init(|| $crate::bench::live_slot($name)).and_then($crate::bench::live_at) {
+                Some(on) => on,
+                None => match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                    Some(bit) => Err(bit),
+                    None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
+                }) {
+                    Ok(on) => *on,
+                    Err(bit) => $crate::ab::on(*bit),
+                },
             }
         }
         #[cfg(not(feature = "diagnostics"))]
