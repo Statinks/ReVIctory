@@ -2046,6 +2046,38 @@ pub(crate) mod decoded {
         again_bytes: u64,
         too_big: u64,
         dropped_bytes: u64,
+        /// Given back for free memory under [`low_mb`]: bytes, times; misses
+        /// not kept for it.
+        given_back: u64,
+        given_back_times: u64,
+        not_kept_low: u64,
+    }
+
+    /// Free memory under which the cache gives bytes back and keeps no more,
+    /// in MB (`VICTORY_DSTORAGE_CACHE_LOW_MB`, 1536 by default): run
+    /// play-20261201-042317 went down to 242 MB free (the smaller of free
+    /// physical memory and commit left), run 044726 to 1,075 MB.
+    fn low_mb() -> u64 {
+        static LOW: OnceLock<u64> = OnceLock::new();
+        *LOW.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_CACHE_LOW_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1536)
+        })
+    }
+
+    fn no_free_known() -> Option<u64> {
+        None
+    }
+
+    /// What the PC can still give, in bytes: the smaller of its free physical
+    /// memory and the commit it has left (as `victory_gpu`'s
+    /// `available_ram`).
+    fn free_now() -> Option<u64> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPhys.min(m.ullAvailPageFile))
     }
 
     pub(crate) struct Cache {
@@ -2062,6 +2094,11 @@ pub(crate) mod decoded {
         since: Option<std::time::Instant>,
         /// What caches of [`GHOST_MB`] would have caught.
         ghost: Ghost,
+        /// Free memory in bytes, and when it was last asked (every 250 ms).
+        free: Option<u64>,
+        free_asked: Option<std::time::Instant>,
+        free_source: fn() -> Option<u64>,
+        low: u64,
     }
 
     /// The cache sizes [`Ghost`] counts for, in MB.
@@ -2196,7 +2233,43 @@ pub(crate) mod decoded {
                 totals: Totals::default(),
                 since: None,
                 ghost: Ghost::default(),
+                free: None,
+                free_asked: None,
+                // The tests do not depend on this PC's free memory.
+                free_source: if cfg!(test) { no_free_known } else { free_now },
+                low: low_mb() << 20,
             }
+        }
+
+        /// Whether free memory is under [`low_mb`] now (asked at most every
+        /// 250 ms); if so, gives back the least recently used bytes, as many
+        /// as free memory is short of it.
+        fn short_of_memory(&mut self) -> bool {
+            let due = self.free_asked.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250));
+            if !due {
+                return self.free.is_some_and(|f| f < self.low);
+            }
+            self.free_asked = Some(std::time::Instant::now());
+            self.free = (self.free_source)();
+            let Some(free) = self.free.filter(|&f| f < self.low) else {
+                return false;
+            };
+            let target = self.held.saturating_sub(self.low - free);
+            let before = self.held;
+            while self.held > target {
+                let Some((_, old)) = self.by_use.pop_first() else {
+                    break;
+                };
+                if let Some((bytes, _)) = self.entries.remove(&old) {
+                    self.held -= bytes.len() as u64;
+                }
+                self.forget(&old);
+            }
+            if self.held < before {
+                self.totals.given_back += before - self.held;
+                self.totals.given_back_times += 1;
+            }
+            true
         }
 
         /// The bytes kept for `key`, now the most recently used.
@@ -2236,6 +2309,11 @@ pub(crate) mod decoded {
             }
             if len > self.budget / 8 {
                 self.totals.too_big += 1;
+                self.forget(&key);
+                return;
+            }
+            if self.short_of_memory() {
+                self.totals.not_kept_low += 1;
                 self.forget(&key);
                 return;
             }
@@ -2284,7 +2362,9 @@ pub(crate) mod decoded {
                 "last {secs:.1} s: {} hits, {:.1} MB copied in {:.0} ms (about {saved:.0} ms of worker time saved); \
                  {} misses, {:.1} MB read and decoded in {:.0} ms; {} of the misses decoded before \
                  but dropped for room or too large ({:.1} MB), {} too large to keep; {:.1} MB dropped; \
-                 holds {:.0} of {:.0} MB in {} requests; {}",
+                 holds {:.0} of {:.0} MB in {} requests; given back for free memory under {} MB \
+                 (VICTORY_DSTORAGE_CACHE_LOW_MB) {:.1} MB in {} times, {} misses not kept for it, \
+                 free now {:.0} MB; {}",
                 t.hits,
                 mb(t.hit_bytes),
                 ms(t.hit_ns),
@@ -2298,6 +2378,11 @@ pub(crate) mod decoded {
                 mb(self.held),
                 mb(self.budget),
                 self.entries.len(),
+                self.low >> 20,
+                mb(t.given_back),
+                t.given_back_times,
+                t.not_kept_low,
+                self.free.map_or(0.0, mb),
                 self.ghost.line(),
             )
         }
@@ -2435,6 +2520,35 @@ pub(crate) mod decoded {
             assert_eq!((cache.totals.too_big, cache.totals.again), (2, 2));
             assert!(cache.line().contains("12 misses"));
             assert_eq!(cache.totals.misses, 0);
+        }
+
+        /// With free memory under the low mark the cache gives back what it is
+        /// short of, oldest first, and keeps no new bytes until it is above.
+        #[test]
+        fn gives_bytes_back_when_free_memory_is_low() {
+            static FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10_000);
+            let none = std::time::Duration::ZERO;
+            let mut cache = Cache::new(1000);
+            cache.low = 1000;
+            cache.free_source = || Some(FREE.load(std::sync::atomic::Ordering::Relaxed));
+            for offset in 0..8 {
+                cache.keep(key(offset), vec![0; 100], none);
+            }
+            assert_eq!(cache.held, 800);
+            // 300 short of the low mark: the three oldest go, the new one is not kept.
+            FREE.store(700, std::sync::atomic::Ordering::Relaxed);
+            cache.free_asked = None;
+            cache.keep(key(8), vec![0; 100], none);
+            assert_eq!(cache.held, 500);
+            assert!(cache.get(key(0)).is_none() && cache.get(key(2)).is_none());
+            assert!(cache.get(key(3)).is_some());
+            assert_eq!((cache.totals.given_back, cache.totals.not_kept_low), (300, 1));
+            // Room again: kept.
+            FREE.store(5_000, std::sync::atomic::Ordering::Relaxed);
+            cache.free_asked = None;
+            cache.keep(key(9), vec![0; 100], none);
+            assert_eq!(cache.held, 600);
+            assert!(cache.line().contains("given back for free memory under 0 MB"));
         }
 
         /// A key used again is caught by the sizes that hold the bytes of the
