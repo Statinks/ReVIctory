@@ -1956,6 +1956,22 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         }
         Cheat::SaveSpot => "Remembers where the player stands (the script natives PLAYER_PED_ID and GET_ENTITY_COORDS), for Teleport to saved spot.",
         Cheat::GoToSpot => "Moves the player to the saved spot with the game's script native SET_ENTITY_COORDS. On foot only.",
+        Cheat::GoToNamedSpot(_) => {
+            "Moves the player to a spot of bench-spots.txt (%LOCALAPPDATA%\\revictory) with SET_ENTITY_COORDS, then turns it to the spot's heading with SET_ENTITY_HEADING. On foot only."
+        }
+        Cheat::SaveNamedSpot => {
+            "Adds where the player stands and its heading (GET_ENTITY_COORDS, GET_ENTITY_HEADING) to bench-spots.txt as the next free spotN. The file is yours to edit: name x y z heading (radians), one a line."
+        }
+        Cheat::FreezeClock(_) => {
+            "Holds the time of day: a game minute made 2^28 ms long (SET_MILLISECONDS_PER_GAME_MINUTE), the clock set back (SET_CLOCK_TIME) should it move. Off: the game minute's length as before."
+        }
+        Cheat::WeatherClear(_) => "Sets the weather to the clear type (SET_CURR_WEATHER_STATE) and sets it again whenever the game moves it on.",
+        Cheat::NoTraffic(_) => {
+            "Holds the game's per-frame vehicle and pedestrian densities at 0, every frame: no new traffic or pedestrians. Those already there leave as the game removes them."
+        }
+        Cheat::Invincible(_) => {
+            "Sets all of the player's proofs (SET_ENTITY_PROOFS_ALL), again every 2 s, and clears the wanted level whenever it rises. Off: CLEAR_PED_PROOFS."
+        }
     }
 }
 
@@ -2123,6 +2139,79 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
                         if native_clock_allowed.is_ok() { "Verified" } else { "Unavailable" }.to_owned(),
                         if native_clock_allowed.is_ok() { TEAL } else { BAD },
                     )],
+                    reset_entry: None,
+                };
+            }
+
+            // The bench scene: holds (on/off, kept by the game's update
+            // each frame) and the spots file.
+            section_heading(ui, "BENCH SCENE");
+            for (key, c) in [
+                ("cheat.freeze_clock", Cheat::FreezeClock(false)),
+                ("cheat.weather_clear", Cheat::WeatherClear(false)),
+                ("cheat.no_traffic", Cheat::NoTraffic(false)),
+                ("cheat.invincible", Cheat::Invincible(false)),
+            ] {
+                let allowed = allowed_of(c);
+                let mut on = super::feed::held(c);
+                let hl = setting_row(ui, state, key, c.label(), on, |ui, on_light| {
+                    let fg = if on_light { INK_DARK } else { TEXT };
+                    ui.add_enabled_ui(allowed.is_ok(), |ui| {
+                        if gta_toggle(ui, &mut on, on_light).changed() {
+                            super::feed::request_cheat(match c {
+                                Cheat::FreezeClock(_) => Cheat::FreezeClock(on),
+                                Cheat::WeatherClear(_) => Cheat::WeatherClear(on),
+                                Cheat::NoTraffic(_) => Cheat::NoTraffic(on),
+                                _ => Cheat::Invincible(on),
+                            });
+                        }
+                        ui.label(RichText::new(if on { "On" } else { "Off" }).size(12.5).color(fg));
+                    });
+                });
+                if hl {
+                    focused_cheat = Some(c);
+                    inspector = InspectorInfo {
+                        title: c.label().to_owned(),
+                        body: cheat_description(c).to_owned(),
+                        meta: vec![(
+                            "Status".to_owned(),
+                            if allowed.is_ok() { "Verified" } else { "Unavailable" }.to_owned(),
+                            if allowed.is_ok() { TEAL } else { BAD },
+                        )],
+                        reset_entry: None,
+                    };
+                }
+            }
+            let spots = super::feed::bench_spots();
+            let save_text = format!("SAVE AS {}", super::feed::next_spot_name(&spots).to_uppercase());
+            cheat_row(ui, state, &mut inspector, &mut focused_cheat, "cheat.save_bench_spot", Cheat::SaveNamedSpot, &save_text);
+            let go_allowed = allowed_of(Cheat::GoToNamedSpot(0));
+            ui.add_space(4.0);
+            if spots.is_empty() {
+                ui.label(RichText::new("No bench spots yet: save one, or write bench-spots.txt.").size(11.0).color(FAINT));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (i, spot) in spots.iter().enumerate().take(256) {
+                    let resp = gta_chip(ui, &spot.name, false, go_allowed.is_ok());
+                    if resp.hovered() {
+                        state.selected_key = "cheat.go_bench_spot".to_owned();
+                    }
+                    if resp.clicked() {
+                        super::feed::request_cheat(Cheat::GoToNamedSpot(i as u8));
+                    }
+                }
+            });
+            if state.selected_key == "cheat.go_bench_spot" {
+                focused_cheat = Some(Cheat::GoToNamedSpot(0));
+                inspector = InspectorInfo {
+                    title: Cheat::GoToNamedSpot(0).label().to_owned(),
+                    body: cheat_description(Cheat::GoToNamedSpot(0)).to_owned(),
+                    meta: spots
+                        .iter()
+                        .take(8)
+                        .map(|s| (s.name.clone(), format!("{:.0} {:.0} {:.0}, {:.2} rad", s.at[0], s.at[1], s.at[2], s.heading), TEXT))
+                        .collect(),
                     reset_entry: None,
                 };
             }

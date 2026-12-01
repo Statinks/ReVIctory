@@ -27,6 +27,23 @@
 //! | Save spot | the natives `PLAYER_PED_ID` then `GET_ENTITY_COORDS(handle, false)`: the position kept (ours, not the game's) |
 //! | Teleport to saved spot | the native `SET_ENTITY_COORDS(handle, spot, false, false, false, false, 0.0)` (`+0x3c13760`), on foot only (no vehicle `[+0xab760c8]`). Read back: `GET_ENTITY_COORDS` before and after, the distance left |
 //!
+//! The bench scene (fixed, repeatable spots in a held world), with the
+//! natives of [`crate::title_natives`]'s second table:
+//!
+//! | cheat | how |
+//! |---|---|
+//! | Save bench spot | `GET_ENTITY_COORDS` and `GET_ENTITY_HEADING` of `PLAYER_PED_ID`, added to `%LOCALAPPDATA%\revictory\bench-spots.txt` (`feed::save_bench_spot`) as the next free `spotN` |
+//! | Go to bench spot | as Teleport to saved spot, to the file's spot, then `SET_ENTITY_HEADING` to its heading. Read back: the position and the heading |
+//! | Freeze clock (hold) | `SET_MILLISECONDS_PER_GAME_MINUTE(2^28)` (the length before kept, set back when off); each frame the game minute and the clock are read, and set again (`SET_CLOCK_TIME`) only if they moved |
+//! | Hold clear weather (hold) | the weather type whose hash is `atStringHash("clear")` (else `"extrasunny"`) in the types list; `SET_CURR_WEATHER_STATE(it, it, 0, false)` when on and again whenever the weather from/to read are not it |
+//! | No traffic or pedestrians (hold) | each frame the six per-frame density natives with 0 (the game puts them back to 1 itself) |
+//! | Invincible, never wanted (hold) | `SET_ENTITY_PROOFS_ALL(player, true, 6)` when on, again every 2 s or for a new player ped; each frame the wanted level read, cleared (`+0x2367480`, as Clear wanted) when above 0; off: `CLEAR_PED_PROOFS` |
+//!
+//! The holds start off, last while the game runs, and are made on the
+//! game's update thread: [`update_point`] (once a frame) hands one closure
+//! to task queue 4 (or runs it at once) while any is on; nothing more than
+//! an atomic load otherwise. Turning the tab off lets them go.
+//!
 //! The player's ped is `[+0xab56e38]` (what every cheat acts on), the player's
 //! vehicle `[+0xab760c8]`; an entity's id is at +0x9c. Every function and
 //! the instructions that name these globals are compared at load, as the
@@ -369,6 +386,25 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
         Cheat::NativeClock(_) => &[natives::SET_CLOCK_TIME, natives::GET_CLOCK_HOURS],
         Cheat::SaveSpot => &[natives::PLAYER_PED_ID, natives::GET_ENTITY_COORDS],
         Cheat::GoToSpot => &[natives::PLAYER_PED_ID, natives::GET_ENTITY_COORDS, natives::SET_ENTITY_COORDS],
+        Cheat::GoToNamedSpot(_) => &[
+            natives::PLAYER_PED_ID,
+            natives::GET_ENTITY_COORDS,
+            natives::SET_ENTITY_COORDS,
+            natives::GET_ENTITY_HEADING,
+            natives::SET_ENTITY_HEADING,
+        ],
+        Cheat::SaveNamedSpot => &[natives::PLAYER_PED_ID, natives::GET_ENTITY_COORDS, natives::GET_ENTITY_HEADING],
+        Cheat::FreezeClock(_) => &[natives::SET_MILLISECONDS_PER_GAME_MINUTE, natives::SET_CLOCK_TIME],
+        Cheat::WeatherClear(_) => &[natives::SET_CURR_WEATHER_STATE],
+        Cheat::NoTraffic(_) => &natives::DENSITY_FRAME,
+        Cheat::Invincible(_) => &[
+            natives::PLAYER_PED_ID,
+            natives::SET_ENTITY_PROOFS_ALL,
+            natives::CLEAR_PED_PROOFS,
+            "set wanted level",
+            "wanted component",
+            "raise wanted level",
+        ],
     }
 }
 
@@ -530,7 +566,7 @@ fn thread_point() {
 pub(crate) fn update_point() {
     static ON: OnceLock<bool> = OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("VICTORY_CHEATS_ON_UPDATE").is_none_or(|v| v != "0"))
-        && (feed::cheats_pending() || GOD.load(Relaxed) || !feed::cheats_enabled())
+        && (feed::cheats_pending() || GOD.load(Relaxed) || HOLDING.load(Relaxed) || !feed::cheats_enabled())
     {
         point(true);
     }
@@ -580,6 +616,11 @@ fn point(on_update: bool) {
             tracing::info!("title cheats: god mode off (the Cheats tab was turned off)");
             feed::cheat_outcome(Cheat::GodMode(false), Outcome::Applied, "Off: the Cheats tab was turned off.".to_owned());
         }
+        // The bench's holds let go, on the game's update thread (where
+        // their natives may be called).
+        if on_update && HOLDING.load(Relaxed) {
+            run(&HOLD_RELEASE);
+        }
         return;
     }
     let base = BASE.load(Relaxed);
@@ -590,7 +631,9 @@ fn point(on_update: bool) {
     // God mode alone: nothing to do until its next refill is due (checked
     // before the TLS reads, the title calls in often).
     let god_due = GOD.load(Relaxed) && god_due();
-    if !feed::cheats_pending() && !god_due {
+    // The bench's holds: once a frame, from the game's update.
+    let hold_due = on_update && HOLDING.load(Relaxed);
+    if !feed::cheats_pending() && !god_due && !hold_due {
         return;
     }
     let has_queues = thread_has_queues();
@@ -629,6 +672,9 @@ fn point(on_update: bool) {
     if god_due && GOD.load(Relaxed) {
         GOD_LAST.store(millis_since_start(), Relaxed);
         hand(GOD_TICK);
+    }
+    if hold_due && HOLDING.load(Relaxed) {
+        hand(HOLD_TICK);
     }
 }
 
@@ -698,6 +744,11 @@ extern "system" fn run(code: *const u32) {
         let _ = std::panic::catch_unwind(|| god_tick(base));
         return;
     }
+    if code == HOLD_TICK || code == HOLD_RELEASE {
+        // (As above.)
+        let _ = std::panic::catch_unwind(|| if code == HOLD_TICK { hold_tick(base) } else { release_holds(base) });
+        return;
+    }
     let Some(cheat) = Cheat::from_code(code) else { return };
     // (A panic must not unwind into the game's code.)
     let done = std::panic::catch_unwind(|| apply(base, cheat)).unwrap_or_else(|_| Err("a panic in our code".to_owned()));
@@ -749,7 +800,19 @@ fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
 /// game did, read back.
 fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
     let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
-    if ped == 0 && !matches!(cheat, Cheat::NextWeather | Cheat::SetHour(_) | Cheat::GodMode(false) | Cheat::NativeClock(_)) {
+    if ped == 0
+        && !matches!(
+            cheat,
+            Cheat::NextWeather
+                | Cheat::SetHour(_)
+                | Cheat::GodMode(false)
+                | Cheat::NativeClock(_)
+                | Cheat::FreezeClock(_)
+                | Cheat::WeatherClear(_)
+                | Cheat::NoTraffic(_)
+                | Cheat::Invincible(false)
+        )
+    {
         return Err("No player in the world yet (the game's player pointer is empty).".to_owned());
     }
     // SAFETY (each call below): the game's own function, its bytes compared
@@ -849,6 +912,12 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             Ok(format!("Saved {} (GET_ENTITY_COORDS of PLAYER_PED_ID).", place(at)))
         }
         Cheat::GoToSpot => go_to_spot(base),
+        Cheat::GoToNamedSpot(i) => go_to_named_spot(base, i),
+        Cheat::SaveNamedSpot => save_named_spot(base),
+        Cheat::FreezeClock(on) => freeze_clock(base, on),
+        Cheat::WeatherClear(on) => weather_clear(base, on),
+        Cheat::NoTraffic(on) => no_traffic(base, on),
+        Cheat::Invincible(on) => invincible(base, on),
     }
 }
 
@@ -906,8 +975,24 @@ const WORLD_LIMIT: f32 = 32_768.0;
 /// The player moved to the saved spot by the native `SET_ENTITY_COORDS`.
 fn go_to_spot(base: usize) -> Result<String, String> {
     let spot = (*SPOT.lock().unwrap_or_else(|e| e.into_inner())).ok_or("No spot saved yet: Save spot first.")?;
+    let moved = move_player(base, spot, "the saved spot")?;
+    Ok(format!("Moved from {} to {} ({:.1} m from the saved spot).", place(moved.before), place(moved.after), moved.left))
+}
+
+/// Where [`move_player`] moved the player from and to: the player's handle,
+/// the positions read before and after, and how far from the spot.
+struct Moved {
+    handle: [u64; 2],
+    before: [f32; 3],
+    after: [f32; 3],
+    left: f32,
+}
+
+/// The player moved to `spot` (`what` it is, for the texts) by the native
+/// `SET_ENTITY_COORDS`, on foot only.
+fn move_player(base: usize, spot: [f32; 3], what: &str) -> Result<Moved, String> {
     if spot[..2].iter().any(|v| !v.is_finite() || v.abs() >= WORLD_LIMIT) || !spot[2].is_finite() {
-        return Err(format!("The saved spot ({}) is outside the game's world limits; not moved.", place(spot)));
+        return Err(format!("{what} ({}) is outside the game's world limits; not moved.", place(spot)));
     }
     if peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) != 0 {
         return Err("Not while in a vehicle (the native would move the ped alone); get out first.".to_owned());
@@ -926,7 +1011,436 @@ fn go_to_spot(base: usize) -> Result<String, String> {
     if distance(after, before) < 0.1 && left > 1.0 {
         return Err(format!("The game did not move the player (still at {}).", place(after)));
     }
-    Ok(format!("Moved from {} to {} ({left:.1} m from the saved spot).", place(before), place(after)))
+    Ok(Moved { handle, before, after, left })
+}
+
+/// The heading (radians) of the player's entity `handle` (`GET_ENTITY_HEADING`).
+fn heading_of(base: usize, handle: [u64; 2]) -> Result<f32, String> {
+    let get = natives::handler(base, natives::GET_ENTITY_HEADING)?;
+    // SAFETY: the native's handler, compared at load with the code it leads
+    // to, with the slots its code reads (the handle's two); it writes a
+    // float into the result's first slot. On the game's update.
+    let ret = unsafe { natives::call(get, &[handle[0], handle[1]]) };
+    Ok(f32::from_bits(ret[0] as u32))
+}
+
+/// How far apart two headings are (radians, 0..π).
+fn heading_gap(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(std::f32::consts::TAU);
+    d.min(std::f32::consts::TAU - d)
+}
+
+/// The player's position and heading kept in the bench's file, as the next
+/// free `spotN`.
+fn save_named_spot(base: usize) -> Result<String, String> {
+    let (handle, at) = player_position(base)?;
+    let heading = heading_of(base, handle)?;
+    if !at.iter().chain([&heading]).all(|v| v.is_finite()) {
+        return Err(format!("The game gave no usable position or heading ({}, heading {heading}); not saved.", place(at)));
+    }
+    let spots = feed::read_bench_spots();
+    let spot = feed::BenchSpot { name: feed::next_spot_name(&spots), at, heading };
+    let path = feed::save_bench_spot(&spot)?;
+    tracing::info!(spot = %feed::format_bench_spot(&spot), file = %path.display(), "title cheats: bench spot saved");
+    Ok(format!(
+        "Saved {} ({}, heading {heading:.3} rad, {:.0}°) as spot {} (from 0) in {}.",
+        spot.name,
+        place(at),
+        heading.to_degrees(),
+        spots.len(),
+        path.display()
+    ))
+}
+
+/// The player moved to spot `i` of the bench's file and turned to its
+/// heading.
+fn go_to_named_spot(base: usize, i: u8) -> Result<String, String> {
+    let spots = feed::read_bench_spots();
+    let spot = spots.get(usize::from(i)).ok_or_else(|| format!("No spot {i} in the bench's file ({} spots, counted from 0).", spots.len()))?;
+    go_to_bench_spot(base, spot)
+}
+
+/// [`go_to_named_spot`] for `spot`.
+fn go_to_bench_spot(base: usize, spot: &feed::BenchSpot) -> Result<String, String> {
+    if !spot.heading.is_finite() {
+        return Err(format!("Spot {}'s heading is not a number; not moved.", spot.name));
+    }
+    let turn = natives::handler(base, natives::SET_ENTITY_HEADING)?;
+    let moved = move_player(base, spot.at, &format!("Spot {}", spot.name))?;
+    // SAFETY: the native's handler, compared at load with the code it leads
+    // to, with the slots its code reads: the handle (two), the heading (a
+    // float, radians); on the game's update.
+    unsafe { natives::call(turn, &[moved.handle[0], moved.handle[1], natives::float(spot.heading)]) };
+    let now = heading_of(base, moved.handle)?;
+    let off = heading_gap(now, spot.heading);
+    tracing::info!(spot = %spot.name, heading = spot.heading, read = now, "title cheats: SET_ENTITY_HEADING asked of the game");
+    let text = format!(
+        "At {}: moved to {} ({:.1} m from the spot), heading {now:.3} rad ({:.1}° from the spot's).",
+        spot.name,
+        place(moved.after),
+        moved.left,
+        off.to_degrees()
+    );
+    if off > 0.05 {
+        return Err(format!("{text} The game did not take the heading."));
+    }
+    Ok(text)
+}
+
+/// The game minute's length while the clock is held (2^28 ms: three days
+/// of ours a game minute).
+const FROZEN_MINUTE: u32 = 1 << 28;
+/// The game minute's length its reset native sets.
+const DEFAULT_MINUTE: u32 = 5000;
+/// The proofs' priority (1-6) Invincible sets them at: the highest, so a
+/// script's own lower one does not keep them off.
+const PROOF_LEVEL: u64 = 6;
+/// Invincible sets the proofs again this often (ms), in case the game or a
+/// script cleared them.
+const PROOF_EVERY: u64 = 2000;
+/// The closure captures of the holds' frame and of letting them all go.
+const HOLD_TICK: u32 = 0xffff_fffd;
+const HOLD_RELEASE: u32 = 0xffff_fffc;
+/// The weather types Hold clear weather looks for, by `atStringHash`.
+const CLEAR_WEATHERS: [&str; 2] = ["clear", "extrasunny"];
+
+/// What the bench's holds keep, on the game's update.
+struct Holds {
+    /// Freeze clock: the time held (hours, minutes, seconds) and the game
+    /// minute's length before.
+    clock: Option<([u32; 3], u32)>,
+    /// Hold clear weather: the type's hash and index.
+    weather: Option<(u32, u32)>,
+    /// No traffic or pedestrians.
+    traffic: bool,
+    /// Invincible: the ped last proofed, and when (ms since start).
+    invincible: Option<(usize, u64)>,
+    /// Frames held, and when that was last logged.
+    ticks: u64,
+    logged: (u64, u64),
+}
+
+static HOLDS: std::sync::Mutex<Holds> =
+    std::sync::Mutex::new(Holds { clock: None, weather: None, traffic: false, invincible: None, ticks: 0, logged: (0, 0) });
+/// Whether any hold is on (one load per frame of the game's).
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+fn holds() -> std::sync::MutexGuard<'static, Holds> {
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// After a hold changed: the atomic and the menu's state.
+fn holds_changed(h: &Holds) {
+    feed::set_held(Cheat::FreezeClock(true), h.clock.is_some());
+    feed::set_held(Cheat::WeatherClear(true), h.weather.is_some());
+    feed::set_held(Cheat::NoTraffic(true), h.traffic);
+    feed::set_held(Cheat::Invincible(true), h.invincible.is_some());
+    HOLDING.store(h.clock.is_some() || h.weather.is_some() || h.traffic || h.invincible.is_some(), Relaxed);
+}
+
+/// The clock's hours, minutes and seconds.
+fn clock_now(base: usize) -> Option<[u32; 3]> {
+    Some([peek(base + CLOCK_TIME, 4)? as u32, peek(base + CLOCK_TIME + 4, 4)? as u32, peek(base + CLOCK_TIME + 8, 4)? as u32])
+}
+
+/// The game minute's length now (ms).
+fn game_minute(base: usize) -> Option<u32> {
+    peek(base + natives::GAME_MINUTE, 4).map(|v| v as u32)
+}
+
+/// The game minute set to `ms` by `SET_MILLISECONDS_PER_GAME_MINUTE`.
+fn set_game_minute(base: usize, ms: u32) -> Result<(), String> {
+    let set = natives::handler(base, natives::SET_MILLISECONDS_PER_GAME_MINUTE)?;
+    // SAFETY: the native's handler, compared at load with the code it leads
+    // to, with the slot its code reads (an int); on the game's update.
+    unsafe { natives::call(set, &[u64::from(ms)]) };
+    Ok(())
+}
+
+/// The clock set to `t` by `SET_CLOCK_TIME` (its bool false).
+fn set_clock(base: usize, t: [u32; 3]) -> Result<(), String> {
+    let set = natives::handler(base, natives::SET_CLOCK_TIME)?;
+    // SAFETY: as `native_clock` calls it: hours, minutes, seconds, false.
+    unsafe { natives::call(set, &[u64::from(t[0]), u64::from(t[1]), u64::from(t[2]), 0]) };
+    Ok(())
+}
+
+/// Freeze clock on (the time now held) or off (the game minute's length
+/// set back).
+fn freeze_clock(base: usize, on: bool) -> Result<String, String> {
+    let mut h = holds();
+    if !on {
+        let Some((_, before)) = h.clock.take() else { return Ok("Off (it was not on).".to_owned()) };
+        holds_changed(&h);
+        let ms = if before == 0 || before == FROZEN_MINUTE { DEFAULT_MINUTE } else { before };
+        set_game_minute(base, ms)?;
+        return Ok(format!("Off: the clock runs again (a game minute lasts {} ms).", game_minute(base).unwrap_or(ms)));
+    }
+    natives::handler(base, natives::SET_CLOCK_TIME)?;
+    let time = clock_now(base).ok_or("The clock cannot be read.")?;
+    let before = match h.clock {
+        Some((_, before)) => before,
+        None => game_minute(base).ok_or("The game minute's length cannot be read.")?,
+    };
+    set_game_minute(base, FROZEN_MINUTE)?;
+    if game_minute(base) != Some(FROZEN_MINUTE) {
+        return Err(format!("The game kept its game minute at {} ms; the clock is not held.", game_minute(base).unwrap_or(0)));
+    }
+    h.clock = Some((time, before));
+    holds_changed(&h);
+    Ok(format!(
+        "On: the clock is held at {:02}:{:02}:{:02} (a game minute lasts 2^28 ms instead of {before} ms; set again should it move).",
+        time[0], time[1], time[2]
+    ))
+}
+
+/// RAGE's `atStringHash` (Jenkins one-at-a-time over the lowercased text),
+/// what the weather types are named by in GTA V.
+fn string_hash(text: &str) -> u32 {
+    let mut h = 0u32;
+    for c in text.bytes().map(|c| c.to_ascii_lowercase()) {
+        h = h.wrapping_add(u32::from(c));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// The weather types' hashes, in the game's order (their index).
+fn weather_types(base: usize) -> Vec<u32> {
+    let count = peek(base + natives::WEATHER_TYPE_COUNT, 4).unwrap_or(0) as usize;
+    let list = peek(base + natives::WEATHER_TYPES, 8).unwrap_or(0) as usize;
+    if list == 0 || count == 0 || count > 256 {
+        return Vec::new();
+    }
+    (0..count).map_while(|i| peek(list + i * natives::WEATHER_TYPE_SIZE, 4).map(|v| v as u32)).collect()
+}
+
+/// The weather blended from and to (type indices).
+fn weather_now(base: usize) -> Option<(u32, u32)> {
+    Some((peek(base + WEATHER_FROM, 4)? as u32, peek(base + WEATHER_TO, 4)? as u32))
+}
+
+/// The weather set to type `hash` from and to by `SET_CURR_WEATHER_STATE`.
+fn set_weather(base: usize, hash: u32) -> Result<(), String> {
+    let set = natives::handler(base, natives::SET_CURR_WEATHER_STATE)?;
+    // SAFETY: the native's handler, compared at load with the code it leads
+    // to, with the slots its code reads: two hashes, the blend (a float),
+    // a bool (false); on the game's update.
+    unsafe { natives::call(set, &[u64::from(hash), u64::from(hash), natives::float(0.0), 0]) };
+    Ok(())
+}
+
+/// Hold clear weather on (set now and held) or off.
+fn weather_clear(base: usize, on: bool) -> Result<String, String> {
+    let mut h = holds();
+    if !on {
+        let was = h.weather.take();
+        holds_changed(&h);
+        return Ok(if was.is_some() { "Off: the weather moves on from here." } else { "Off (it was not on)." }.to_owned());
+    }
+    natives::handler(base, natives::SET_CURR_WEATHER_STATE)?;
+    let types = weather_types(base);
+    let found = CLEAR_WEATHERS.iter().find_map(|name| {
+        let hash = string_hash(name);
+        types.iter().position(|t| *t == hash).map(|i| (*name, hash, i as u32))
+    });
+    let Some((name, hash, index)) = found else {
+        let listed: Vec<String> = types.iter().map(|t| format!("{t:#010x}")).collect();
+        tracing::info!(types = %listed.join(" "), "title cheats: no weather type is named clear or extrasunny by its hash");
+        return Err(format!(
+            "No weather type of the game's ({}) is named CLEAR or EXTRASUNNY by its hash; nothing changed (the log lists them).",
+            types.len()
+        ));
+    };
+    let before = weather_now(base);
+    set_weather(base, hash)?;
+    let after = weather_now(base);
+    if after != Some((index, index)) {
+        return Err(format!("The game kept the weather at {after:?} (from/to), not type {index} ({name}); not held."));
+    }
+    h.weather = Some((hash, index));
+    holds_changed(&h);
+    let before = before.map_or("unreadable".to_owned(), |(from, to)| format!("{from}/{to}"));
+    Ok(format!("On: weather types {before} -> {index}/{index} ({name}, {hash:#010x}), held there."))
+}
+
+/// The six per-frame density natives called with `value`.
+fn set_densities(base: usize, value: f32) -> Result<(), String> {
+    let all = natives::DENSITY_FRAME.map(|name| natives::handler(base, name));
+    for handler in all {
+        // SAFETY: each native's handler, compared at load with the code it
+        // leads to (a store of a float into a global), with the slot its
+        // code reads (a float); on the game's update.
+        unsafe { natives::call(handler?, &[natives::float(value)]) };
+    }
+    Ok(())
+}
+
+/// No traffic or pedestrians on (the densities held at 0 each frame) or
+/// off (the game puts them back to 1 itself).
+fn no_traffic(base: usize, on: bool) -> Result<String, String> {
+    let mut h = holds();
+    if !on {
+        let was = h.traffic;
+        h.traffic = false;
+        holds_changed(&h);
+        return Ok(if was { "Off: the game's own densities from the next frame." } else { "Off (it was not on)." }.to_owned());
+    }
+    set_densities(base, 0.0)?;
+    h.traffic = true;
+    holds_changed(&h);
+    Ok("On: vehicle and pedestrian densities held at 0 each frame (no new ones; those there leave as the game removes them).".to_owned())
+}
+
+/// The player's proofs all set (`SET_ENTITY_PROOFS_ALL`, true) or cleared
+/// (`CLEAR_PED_PROOFS`); the handle given.
+fn set_proofs(base: usize, on: bool) -> Result<[u64; 2], String> {
+    let id = natives::handler(base, natives::PLAYER_PED_ID)?;
+    // SAFETY: as `player_position` calls it.
+    let ret = unsafe { natives::call(id, &[]) };
+    let handle = [ret[0], ret[1]];
+    if handle == [0, 0] {
+        return Err("PLAYER_PED_ID gave no ped.".to_owned());
+    }
+    if on {
+        let set = natives::handler(base, natives::SET_ENTITY_PROOFS_ALL)?;
+        // SAFETY: the native's handler, compared at load with the code it
+        // leads to, with the slots its code reads: the handle (two), a bool
+        // (true), the priority (1-6); on the game's update.
+        unsafe { natives::call(set, &[handle[0], handle[1], 1, PROOF_LEVEL]) };
+    } else {
+        let clear = natives::handler(base, natives::CLEAR_PED_PROOFS)?;
+        // SAFETY: as above, with the handle alone.
+        unsafe { natives::call(clear, &[handle[0], handle[1]]) };
+    }
+    Ok(handle)
+}
+
+/// The wanted level cleared (as Clear wanted) when above 0; the level
+/// before.
+fn keep_unwanted(base: usize, ped: usize) -> Option<i32> {
+    let level = wanted_level(base, ped)?;
+    if level > 0 {
+        type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
+        // SAFETY: the game's set wanted level (compared at load), as Clear
+        // wanted calls it, on the game's update.
+        unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
+    }
+    Some(level)
+}
+
+/// Invincible on (proofs set, wanted kept at 0) or off (proofs cleared).
+fn invincible(base: usize, on: bool) -> Result<String, String> {
+    let mut h = holds();
+    let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+    if !on {
+        let was = h.invincible.take();
+        holds_changed(&h);
+        if was.is_none() {
+            return Ok("Off (it was not on).".to_owned());
+        }
+        if ped == 0 {
+            return Ok("Off (no player now: nothing to clear).".to_owned());
+        }
+        set_proofs(base, false)?;
+        return Ok("Off: the player's proofs cleared (CLEAR_PED_PROOFS); the wanted level is the game's again.".to_owned());
+    }
+    set_proofs(base, true)?;
+    let wanted = keep_unwanted(base, ped);
+    h.invincible = Some((ped, millis_since_start()));
+    holds_changed(&h);
+    Ok(format!(
+        "On: all the player's proofs set (SET_ENTITY_PROOFS_ALL, priority {PROOF_LEVEL}), again every 2 s; the wanted level ({}) cleared whenever above 0.",
+        wanted.map_or("unreadable".to_owned(), |w| w.to_string())
+    ))
+}
+
+/// The holds' frame, on the game's update: each one on made so again,
+/// cheaply (reads first, a native only where needed).
+fn hold_tick(base: usize) {
+    if base == 0 || !HOLDING.load(Relaxed) {
+        return;
+    }
+    let mut h = holds();
+    h.ticks += 1;
+    let mut said: Vec<String> = Vec::new();
+    if let Some((time, _)) = h.clock {
+        if game_minute(base).is_some_and(|ms| ms != FROZEN_MINUTE) {
+            let _ = set_game_minute(base, FROZEN_MINUTE);
+            said.push("game minute set again".to_owned());
+        }
+        if clock_now(base).is_some_and(|now| now[..2] != time[..2]) {
+            let _ = set_clock(base, time);
+            said.push("clock set again".to_owned());
+        }
+    }
+    if let Some((hash, index)) = h.weather
+        && weather_now(base).is_some_and(|w| w != (index, index))
+    {
+        let _ = set_weather(base, hash);
+        said.push("weather set again".to_owned());
+    }
+    if h.traffic {
+        let _ = set_densities(base, 0.0);
+    }
+    if let Some((last, when)) = h.invincible {
+        let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+        if ped != 0 {
+            let now = millis_since_start();
+            if (ped != last || now.saturating_sub(when) >= PROOF_EVERY) && set_proofs(base, true).is_ok() {
+                h.invincible = Some((ped, now));
+            }
+            if keep_unwanted(base, ped).is_some_and(|w| w > 0) {
+                said.push("wanted level cleared".to_owned());
+            }
+        }
+    }
+    // The log: what was set again at once, the frames held every 30 s.
+    let ms = millis_since_start();
+    if !said.is_empty() {
+        tracing::info!(what = %said.join(", "), "title cheats: a bench hold was made so again");
+    }
+    if ms.saturating_sub(h.logged.0) >= 30_000 {
+        let frames = h.ticks - h.logged.1;
+        h.logged = (ms, h.ticks);
+        tracing::info!(
+            frames,
+            clock = h.clock.is_some(),
+            weather = h.weather.is_some(),
+            traffic = h.traffic,
+            invincible = h.invincible.is_some(),
+            "title cheats: bench holds kept (frames since the last such line)"
+        );
+    }
+}
+
+/// Every hold let go (the tab was turned off), on the game's update: the
+/// game minute and the proofs set back.
+fn release_holds(base: usize) {
+    let (clock, invincible) = {
+        let mut h = holds();
+        let taken = (h.clock.take(), h.invincible.take());
+        h.weather = None;
+        h.traffic = false;
+        holds_changed(&h);
+        taken
+    };
+    if base == 0 {
+        return;
+    }
+    if let Some((_, before)) = clock {
+        let _ = set_game_minute(base, if before == 0 || before == FROZEN_MINUTE { DEFAULT_MINUTE } else { before });
+    }
+    if invincible.is_some() && peek(base + PLAYER_PED, 8).unwrap_or(0) != 0 {
+        let _ = set_proofs(base, false);
+    }
+    tracing::info!("title cheats: the bench holds let go (the Cheats tab was turned off)");
+    for c in [Cheat::FreezeClock(false), Cheat::WeatherClear(false), Cheat::NoTraffic(false), Cheat::Invincible(false)] {
+        feed::cheat_outcome(c, Outcome::Applied, "Off: the Cheats tab was turned off.".to_owned());
+    }
 }
 
 /// God mode's refill, on the game's update: the heal's refill when the
@@ -1339,6 +1853,132 @@ mod tests {
         assert!(verify(fake.base).iter().all(|(_, a)| a.as_ref().is_err_and(|w| w.contains("task queue"))));
         fake.write(RUN_IN_PHASE, &[0x90]);
         assert!(verify(fake.base).iter().all(|(_, a)| a.as_ref().is_err_and(|w| w.contains("task queue"))));
+    }
+
+    /// The bench scene on a fake image, with fake natives taking the game's
+    /// call context: a spot moved to and turned to; the clock held (its
+    /// game minute and, when it moves, its time set back) and let go; the
+    /// densities called each held frame; the clear weather found by its
+    /// hash and set back when the game moves it on.
+    #[test]
+    fn the_bench_scene_moves_turns_and_holds() {
+        let fake = Fake::new();
+        let b = fake.base;
+        let fake_native = |at: usize, name: &'static str, code: &[u8]| {
+            fake.write(at, code);
+            natives::set_verified(b, name, b + at);
+        };
+        let imm = |v: u64| v.to_le_bytes();
+        // The player (0x11, 0x22), its position and heading: blocks of ours.
+        let mut position = Box::new([10.0f32, 20.0, 30.0, 0.0]);
+        let pos = position.as_mut_ptr() as u64;
+        let mut heading = Box::new(0.5f32);
+        let hp = &mut *heading as *mut f32 as u64;
+        fake_native(
+            0x5000,
+            natives::PLAYER_PED_ID,
+            &[0x48, 0x8b, 0x41, 0x08, 0x48, 0xc7, 0x00, 0x11, 0, 0, 0, 0x48, 0xc7, 0x40, 0x08, 0x22, 0, 0, 0, 0xc3],
+        );
+        let mut get_pos = vec![0x48, 0xb8];
+        get_pos.extend(imm(pos));
+        get_pos.extend([0xc5, 0xf8, 0x10, 0x00, 0x48, 0x8b, 0x41, 0x08, 0xc5, 0xf8, 0x11, 0x00, 0xc3]);
+        fake_native(0x5100, natives::GET_ENTITY_COORDS, &get_pos);
+        let mut set_pos = vec![0x48, 0x8b, 0x01, 0xc5, 0xf8, 0x10, 0x40, 0x10, 0x48, 0xb8];
+        set_pos.extend(imm(pos));
+        set_pos.extend([0xc5, 0xf8, 0x11, 0x00, 0xc3]);
+        fake_native(0x5200, natives::SET_ENTITY_COORDS, &set_pos);
+        // mov rax, heading ; mov eax, [rax] ; mov rdx, [rcx+8] ; mov [rdx], rax
+        let mut get_heading = vec![0x48, 0xb8];
+        get_heading.extend(imm(hp));
+        get_heading.extend([0x8b, 0x00, 0x48, 0x8b, 0x51, 0x08, 0x48, 0x89, 0x02, 0xc3]);
+        fake_native(0x5300, natives::GET_ENTITY_HEADING, &get_heading);
+        // mov rax, [rcx] ; mov eax, [rax+0x10] ; mov rdx, heading ; mov [rdx], eax
+        let mut set_heading = vec![0x48, 0x8b, 0x01, 0x8b, 0x40, 0x10, 0x48, 0xba];
+        set_heading.extend(imm(hp));
+        set_heading.extend([0x89, 0x02, 0xc3]);
+        fake_native(0x5400, natives::SET_ENTITY_HEADING, &set_heading);
+
+        fake.write(PLAYER_VEHICLE, &0u64.to_le_bytes());
+        let spot = feed::BenchSpot { name: "spot1".to_owned(), at: [1.0, 2.0, 3.0], heading: 2.5 };
+        let text = go_to_bench_spot(b, &spot).unwrap();
+        assert!(text.starts_with("At spot1: moved to x 1.0, y 2.0, z 3.0 (0.0 m from the spot), heading 2.500 rad"), "{text}");
+        // SAFETY: our boxes, which the fake natives wrote.
+        unsafe {
+            assert_eq!(std::ptr::read_volatile(pos as *const [f32; 3]), [1.0, 2.0, 3.0]);
+            assert_eq!(std::ptr::read_volatile(hp as *const f32), 2.5);
+        }
+        assert!(go_to_bench_spot(b, &feed::BenchSpot { heading: f32::NAN, ..spot.clone() }).is_err());
+        assert!((heading_gap(0.1, std::f32::consts::TAU - 0.1) - 0.2).abs() < 1e-5);
+        assert!(heading_gap(3.0, 3.0) < 1e-6);
+        assert_eq!(string_hash("CLEAR"), 0x36a8_3d84);
+        assert_eq!(string_hash("extrasunny"), 0x97aa_0a79);
+
+        // The clock: the game minute's set writes its global, the clock's
+        // set the hours and minutes.
+        let mut set_minute = vec![0x48, 0x8b, 0x01, 0x8b, 0x00, 0x48, 0xba];
+        set_minute.extend(imm((b + natives::GAME_MINUTE) as u64));
+        set_minute.extend([0x89, 0x02, 0xc3]);
+        fake_native(0x5500, natives::SET_MILLISECONDS_PER_GAME_MINUTE, &set_minute);
+        let mut set_clock = vec![0x48, 0x8b, 0x01, 0x8b, 0x10, 0x8b, 0x48, 0x08, 0x48, 0xb8];
+        set_clock.extend(imm((b + CLOCK_TIME) as u64));
+        set_clock.extend([0x89, 0x10, 0x89, 0x48, 0x04, 0xc3]);
+        fake_native(0x5600, natives::SET_CLOCK_TIME, &set_clock);
+        fake.write(natives::GAME_MINUTE, &5000u32.to_le_bytes());
+        fake.write(CLOCK_TIME, &[8, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(freeze_clock(b, true).unwrap().starts_with("On: the clock is held at 08:30:00"));
+        assert_eq!(game_minute(b), Some(FROZEN_MINUTE));
+        assert!(HOLDING.load(Relaxed) && feed::held(Cheat::FreezeClock(false)));
+        fake.write(CLOCK_TIME, &[9, 0, 0, 0, 1, 0, 0, 0]);
+        fake.write(natives::GAME_MINUTE, &2000u32.to_le_bytes());
+        hold_tick(b);
+        assert_eq!((clock_now(b).map(|t| [t[0], t[1]]), game_minute(b)), (Some([8, 30]), Some(FROZEN_MINUTE)));
+        assert_eq!(freeze_clock(b, false).unwrap(), "Off: the clock runs again (a game minute lasts 5000 ms).");
+        assert!(!HOLDING.load(Relaxed) && !feed::held(Cheat::FreezeClock(false)));
+
+        // The densities: each fake counts its calls.
+        let mut calls = Box::new([0u64; 6]);
+        for (i, name) in natives::DENSITY_FRAME.into_iter().enumerate() {
+            let mut count = vec![0x48, 0xb8];
+            count.extend(imm(&mut calls[i] as *mut u64 as u64));
+            count.extend([0x48, 0xff, 0x00, 0xc3]);
+            fake_native(0x5700 + i * 0x40, name, &count);
+        }
+        no_traffic(b, true).unwrap();
+        hold_tick(b);
+        hold_tick(b);
+        assert_eq!(no_traffic(b, false).unwrap(), "Off: the game's own densities from the next frame.");
+        hold_tick(b);
+        // SAFETY: our box, which the fakes wrote.
+        assert_eq!(unsafe { std::ptr::read_volatile(&*calls) }, [3; 6]);
+
+        // The weather: three types, the third clear; the fake state's set
+        // writes type 2 from and to.
+        let mut types = vec![0u8; 3 * natives::WEATHER_TYPE_SIZE];
+        for (i, hash) in [0x1111u32, 0x2222, string_hash("clear")].into_iter().enumerate() {
+            types[i * natives::WEATHER_TYPE_SIZE..][..4].copy_from_slice(&hash.to_le_bytes());
+        }
+        fake.write(natives::WEATHER_TYPES, &imm(types.as_ptr() as u64));
+        fake.write(natives::WEATHER_TYPE_COUNT, &3u32.to_le_bytes());
+        assert_eq!(weather_types(b), vec![0x1111, 0x2222, 0x36a8_3d84]);
+        let mut set_weather = vec![0x48, 0xb8];
+        set_weather.extend(imm((b + WEATHER_FROM) as u64));
+        set_weather.push(0x48);
+        set_weather.push(0xba);
+        set_weather.extend(imm(0x2_0000_0002));
+        set_weather.extend([0x48, 0x89, 0x10, 0xc3]);
+        fake_native(0x5a00, natives::SET_CURR_WEATHER_STATE, &set_weather);
+        fake.write(WEATHER_FROM, &[0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(weather_clear(b, true).unwrap(), "On: weather types 0/1 -> 2/2 (clear, 0x36a83d84), held there.");
+        fake.write(WEATHER_FROM, &[1, 0, 0, 0, 1, 0, 0, 0]);
+        hold_tick(b);
+        assert_eq!(weather_now(b), Some((2, 2)));
+        weather_clear(b, false).unwrap();
+        assert!(!HOLDING.load(Relaxed));
+        // No clear type: refused, nothing held.
+        types[2 * natives::WEATHER_TYPE_SIZE..][..4].copy_from_slice(&0x3333u32.to_le_bytes());
+        assert!(weather_clear(b, true).is_err());
+        assert!(!HOLDING.load(Relaxed));
+        drop((position, heading, calls, types));
     }
 
     /// The title's thread-local block is `tls[index]` (the loader's index,

@@ -52,6 +52,27 @@
 //! | `SET_ENTITY_COORDS` (our label) | `+0x3c13760` | (handle, vector, 4 bools, float) -> `+0x5c30260` -> `+0x5c302b0` -> `+0x5c30320`: refuses x or y beyond ±32768, finds the ground when z <= -200, keeps the heading (FLT_MAX), and moves a ped with `+0x59bf440` (by type +0x30 = 3; other types other ways) |
 //! | `SET_CLOCK_TIME` | `+0x3cd69a0` | (hours, minutes, seconds, bool) -> `+0x3cde5e0` -> the set clock thunk `+0x3013920` (`title_cheats`'s Time of day sets the clock there too) |
 //! | `GET_CLOCK_HOURS` | `+0x3cd0e10` | -> `+0x3ce3130`: the clock's hours `[+0xab5cdd0]` |
+//!
+//! The bench scene's natives (Cheats tab, "BENCH SCENE"). Names marked
+//! "ours" are our labels, not the dumper's: each was found by its code, how
+//! is said. None reaches the script thread's context (TLS +0x1478) within
+//! four calls (the scratch `bfs.py` walk over their direct calls).
+//!
+//! | native | handler | what it does (read from the code), how found |
+//! |---|---|---|
+//! | `GET_ENTITY_HEADING` (ours) | `+0x3c09ed0` | (handle) -> float: the entity (`+0x350170`; a ped in a vehicle: the vehicle's, `+0x350210` with false) and `atan2f(m+0x44, m+0x54)` of its matrix, made 0..2π (radians). Found as the one handler whose callee calls `atan2f` on the matrix rows, next to `GET_ENTITY_COORDS` |
+//! | `SET_ENTITY_HEADING` (ours) | `+0x3c13b80` | (handle, float) -> `+0x3c27550`: the heading (radians) wrapped to ±π; a ped (+0x30 = 3) turned by `+0x1a3a160`, other entities by their vtable +0x180. Found as the (handle, float) handler whose command wraps by ±π / 2π and turns peds like `SET_ENTITY_COORDS` moves them |
+//! | `SET_MILLISECONDS_PER_GAME_MINUTE` | `+0x3cd7780` | (int) -> `+0x30138d0`: the game minute's length `[+0x7f028e4]` (0 ignored), which `+0x10344a0` divides by the time scale `[+0xab49e78]`; its reset native passes 5000 |
+//! | `SET_CURR_WEATHER_STATE` | `+0x3e92010` | (hash, hash, float, bool) -> `+0x3e95200`: both hashes looked up in the weather types (`+0x1cd5210`: `[+0xab45eb8]`, 0x38 each, `[+0xab45e80]` of them), then `+0x2370db0` writes them as the weather blended from/to (`+0xab46190`/`+0xab46194`, what Next weather writes) and the blend |
+//! | `VEHICLE_DENSITY_FRAME_1..3` (ours) | `+0x4a90fd0`, `+0x4a92940`, `+0x4a908c0` | (float) -> min of `[+0xa4a7d14]`, `[+0xa4a7d18]`, `[+0xa4a7d20]` and the value; `+0x95c700` puts all three back to 1 (per frame); `+0x513f300` multiplies `+0xa4a7d14` into the vehicle density. Found as the float natives that only clamp a global the per-frame reset restores |
+//! | `PED_DENSITY_FRAME_1..3` (ours) | `+0x4bd8960`, `+0x4bdbd40`, `+0x4bdb5e0` | (float) -> `[+0x6dd5880]` = value, min of `[+0x6dd5888]`, of `[+0x6dd588c]`; `+0x62f310` puts +0x6dd5880..+0x6dd589c back to 1; `+0x4ed4f00` reads +0x6dd5880 as a ped density. Found as above, among the ped natives |
+//! | `SET_ENTITY_PROOFS_ALL` | `+0x4bd82b0` | (handle, bool, level 1-6) -> `+0x4be1c20`: the ped's (`+0x526e340`) proofs, all (0x9249) or none, on layer 1 at that priority (`+0x62fb00`, kept unless a higher one is there); a ped not ready gets it later (a deferred command). The address was known (swavehub); its handler is its one caller |
+//! | `CLEAR_PED_PROOFS` | `+0x4bd4dc0` | (handle) -> `+0x4be4460`: layer 1 back to the ped's own proofs, its priority to -1 (`+0x392ef0`). Known address, as above |
+//!
+//! Not found safely, left out: a gameplay camera heading/pitch native (no
+//! label, and no handler could be told apart from the other camera ones by
+//! its code alone), and a clock pause (the clock is held by a game minute
+//! of 2^28 ms and, should it move anyway, `SET_CLOCK_TIME`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -156,12 +177,18 @@ pub(crate) fn scan(base: usize) -> Result<Table, String> {
     let more = |at: usize, n: usize| read(base + at, n);
     let mut found: Vec<(u64, usize)> = Vec::new();
     let mut chunk: (usize, Vec<u8>) = (usize::MAX, Vec::new());
-    for &(begin, _) in &all {
+    for &(begin, end) in &all {
         let need = TEST_WITHIN + 0x100;
         if begin < chunk.0 || begin + need > chunk.0 + chunk.1.len() {
             // A function too near the end of what can be read comes back
-            // short: read it alone.
-            chunk = (begin, read(base + begin, CHUNK).or_else(|| read(base + begin, need)).unwrap_or_default());
+            // short: read it alone (as far as it goes, if that is less).
+            chunk = (
+                begin,
+                read(base + begin, CHUNK)
+                    .or_else(|| read(base + begin, need))
+                    .or_else(|| read(base + begin, (end - begin).min(need)))
+                    .unwrap_or_default(),
+            );
         }
         let Some(code) = chunk.1.get(begin - chunk.0..) else { continue };
         let code = &code[..code.len().min(need)];
@@ -211,9 +238,41 @@ pub(crate) const GET_ENTITY_COORDS: &str = "GET_ENTITY_COORDS";
 pub(crate) const SET_ENTITY_COORDS: &str = "SET_ENTITY_COORDS";
 pub(crate) const SET_CLOCK_TIME: &str = "SET_CLOCK_TIME";
 pub(crate) const GET_CLOCK_HOURS: &str = "GET_CLOCK_HOURS";
+pub(crate) const GET_ENTITY_HEADING: &str = "GET_ENTITY_HEADING";
+pub(crate) const SET_ENTITY_HEADING: &str = "SET_ENTITY_HEADING";
+pub(crate) const SET_MILLISECONDS_PER_GAME_MINUTE: &str = "SET_MILLISECONDS_PER_GAME_MINUTE";
+pub(crate) const SET_CURR_WEATHER_STATE: &str = "SET_CURR_WEATHER_STATE";
+pub(crate) const VEHICLE_DENSITY_FRAME_1: &str = "VEHICLE_DENSITY_FRAME_1";
+pub(crate) const VEHICLE_DENSITY_FRAME_2: &str = "VEHICLE_DENSITY_FRAME_2";
+pub(crate) const VEHICLE_DENSITY_FRAME_3: &str = "VEHICLE_DENSITY_FRAME_3";
+pub(crate) const PED_DENSITY_FRAME_1: &str = "PED_DENSITY_FRAME_1";
+pub(crate) const PED_DENSITY_FRAME_2: &str = "PED_DENSITY_FRAME_2";
+pub(crate) const PED_DENSITY_FRAME_3: &str = "PED_DENSITY_FRAME_3";
+pub(crate) const SET_ENTITY_PROOFS_ALL: &str = "SET_ENTITY_PROOFS_ALL";
+pub(crate) const CLEAR_PED_PROOFS: &str = "CLEAR_PED_PROOFS";
+
+/// `[+0x7f028e4]`: how many ms a game minute lasts (what
+/// `SET_MILLISECONDS_PER_GAME_MINUTE` sets).
+pub(crate) const GAME_MINUTE: usize = 0x7f0_28e4;
+/// `[+0xab45eb8]`: the weather types (0x38 bytes each, the type's hash at
+/// +0), `[+0xab45e80]` of them, as `SET_CURR_WEATHER_STATE` looks them up.
+pub(crate) const WEATHER_TYPES: usize = 0xab4_5eb8;
+pub(crate) const WEATHER_TYPE_COUNT: usize = 0xab4_5e80;
+/// A weather type's size in the list.
+pub(crate) const WEATHER_TYPE_SIZE: usize = 0x38;
+
+/// The per-frame density natives the bench's No traffic calls each frame.
+pub(crate) const DENSITY_FRAME: [&str; 6] = [
+    VEHICLE_DENSITY_FRAME_1,
+    VEHICLE_DENSITY_FRAME_2,
+    VEHICLE_DENSITY_FRAME_3,
+    PED_DENSITY_FRAME_1,
+    PED_DENSITY_FRAME_2,
+    PED_DENSITY_FRAME_3,
+];
 
 /// The natives the Cheats tab calls (the table in the module's notes).
-pub(crate) const USED: [Native; 5] = [
+pub(crate) const USED: [Native; 17] = [
     Native {
         name: PLAYER_PED_ID,
         hash: 0x6471_f11f_f69d_8a77,
@@ -288,6 +347,153 @@ pub(crate) const USED: [Native; 5] = [
         at: 0x3cd_0e10,
         hex: "56574883ec28837910004889ce782b488d3dba36e0064889f9e8123d33fce8fd220100488b4e0848984889014889f94883c4285f5ee966cc0c01488b0648b9f70dd337666e4e3d488908ebc3",
         helpers: &[Helper { what: "clock hours", at: 0x3ce_3130, hex: "8b059a9ce706c3" }],
+    },
+    Native {
+        name: GET_ENTITY_HEADING,
+        hash: 0x91d0_aaf8_3dcf_226a,
+        at: 0x3c0_9ed0,
+        hex: "564883ec30837910004889ce785f488d0dfba5ec06e856ac3ffc488b06488b08488b400848894c242048894424284885c9740f488d4c2420e8636274fc4889c1eb0231c9e887b047fe488b4608488d0dbca5ec0648c70000000000488b4608c5fa11004883c4305ee9733b1901488b0648b96a22cf3df8aad091488908eb8f",
+        // The heading from the matrix: atan2f(+0x44, +0x54), made 0..2 pi.
+        helpers: &[
+            Helper { what: "entity heading", at: 0x208_4fa0, hex: "4883ec284885c9743d31d2e850b22cfec5fa104044c5fa104854ff1560f67004c5fa100dbc1ff403c5e057dbc5fac2db01c5fa58d1c4e3794ac230c5f82ec1770b4883c428c3c5f857c0ebf5c5fa58052c590d04ebeb" },
+            Helper { what: "entity or its vehicle", at: 0x35_0200, hex: "e90b000000" },
+            Helper { what: "entity or its vehicle (body)", at: 0x35_0210, hex: "564883ec20807930034889ce751684d275128b8e9c000000e8e372a8044885c0480f45f04889f04883c4205ec3" },
+        ],
+    },
+    Native {
+        name: SET_ENTITY_HEADING,
+        hash: 0xba3b_9ae4_30d4_63f9,
+        at: 0x3c1_3b80,
+        hex: "56574883ec38837910004889ce7837488d3d4a09ec064889f9e8a20f3ffc488b06488d4c2420c5fa104810c5f81000c5f82901e8983901004889f94883c4385f5ee9ea9e1801488b0648b9f963d430e49a3bba488908ebb7",
+        // All of the command: the heading wrapped to +-pi, a ped (+0x30 = 3) turned
+        // by +0x1a3a160, other entities by their vtable +0x180.
+        helpers: &[
+            Helper { what: "set heading", at: 0x3c2_7550, hex: "5657534881ecb0000000c578299424a0000000c578298c2490000000c57829842480000000c5f8297c2470c5f829742460488b01488b4908488944242048894c24284885c00f84e2010000488d4c2420c5f828f1e88730b9fc4885c00f84cb010000c5f828c64889c6e862cef4fd84c00f84b70100004889f1e8e260e7fc807830034889c60f85e2000000c4e279180dfc255302c57a100d94f93902c4413857c0c5bac2c602c443714ad100c5fa100d80f93902c5aa58c6e8139231028bbe9c000000c5f828f889f9e8a2ab4c014885c07415488b4808488b5028e8b05e280184c00f8545010000c4c1425cc2c5fac20d9a2553020289f9c4c14ac2d102c4c3794ac110c5b258cec5bac2c902c4e3794ace10c4e3794af120e8528117014885c07439488d5c24204889c7c5f857c048b8000000000000003fc5f828ce4889d9c5f8290348894310c6431802e84f5a20014889f94889dae8545020014889f1c5f828cee8a82ae1fde994000000c5fc104640c5fc104e504889f1c5fc114c2430c5fc11442420c5f96f4670c5f969c8c5f172e110c5f85bc9c5f1c6c903c4e279980d9a255302c5f8294c2450c5f828ce488b06c5f877ff90800100000fb6463083f804743c83f80275638b8e9c000000e83b5856014885c0740d488d5424204889c1e8c9cc46feb8000038002386e80000003d0000180074084889f1e83ffee2fd8b8e9c000000e8e40f2b014885c0741c8b4854e8d7723d0184c074104889f1b20141b0014531c9e8c336e7fcc5f828742460c5f8287c2470c57828842480000000c578288c2490000000c578289424a00000004881c4b00000005b5f5ec3" },
+        ],
+    },
+    Native {
+        name: SET_MILLISECONDS_PER_GAME_MINUTE,
+        hash: 0xb725_3097_fb11_24c7,
+        at: 0x3cd_7780,
+        hex: "56574883ec28837910004889ce7827488d3d4acddf064889f9e8a2d332fc488b068b08e8586000004889f94883c4285f5ee9fa620c01488b0648b9c72411fb973025b7488908ebc7",
+        // Its thunk and the set of [+0x7f028e4] (0 ignored); the reader that
+        // divides it by the time scale.
+        helpers: &[
+            Helper { what: "game minute thunk", at: 0x3cd_d800, hex: "e9cb6033ff" },
+            Helper { what: "game minute length", at: 0x301_38d0, hex: "564883ec2085c9742689ce390d03f0ee04741c8d0436390504f0ee04760be8fdf55dfd8905f3efee048935e5efee044883c4205ec3" },
+            Helper { what: "game minute reader", at: 0x103_44a0, hex: "803d41e4ec06008b0537e4ec067529c5fa1005c159b109c5f057c931c9c5fa59051be4ec06c5ea2ad0c5f82ec1c5ea5ec0c5fa2cc00f46c1c3" },
+        ],
+    },
+    Native {
+        name: SET_CURR_WEATHER_STATE,
+        hash: 0x5e21_92a2_05c1_c357,
+        at: 0x3e9_2010,
+        hex: "56574883ec28837910004889ce7837488d3dba24c4064889f9e8122b17fc488b06c5fa105010837818008b088b5008410f95c1e8b83100004889f94883c4285f5ee95abaf000488b0648b957c3c105a292215e488908ebb7",
+        // The two hashes looked up in the types (+0xab45eb8, 0x38 each), then
+        // written as the weather blended from/to (+0xab46190/+0xab46194).
+        helpers: &[
+            Helper { what: "weather state", at: 0x3e9_5200, hex: "5657534883ec30c5f8297424204489cbc5f828f289d6e8f5ffe3fd89f189c7e8ecffe3fdc5f828d6c5f82874242089f989c24189d94883c4305b5f5ee96fbb4dfe" },
+            Helper { what: "weather type of a hash", at: 0x1cd_5210, hex: "8b05be0ce7084885c0741d488b15b60ce7084531c042390cc27505428b4cc20449ffc04c39c075ed8b15420ce708b8ffffffff4885d2741b4c8b0d690ce7084531c0413909740d49ffc04983c1384c39c275efc34489c0c3" },
+            Helper { what: "weather from/to", at: 0x237_0db0, hex: "890d32547d08891530547d08c5fa11152c547d0848c70525547d080000704244880dfa537d088b05a4507d0839c87606890daa537d0839d076068915a4537d08c5fa1115a0537d088b054e537d08c4e1fa2ac0c5fa59c2c5fa2cc089053f537d08c3" },
+        ],
+    },
+    Native {
+        name: VEHICLE_DENSITY_FRAME_1,
+        hash: 0x6f1e_15f3_e06e_2bbb,
+        at: 0x4a9_0fd0,
+        hex: "56574883ec28837910004889ce7829488d3dfa3404064889f9e8523b57fb488b06c5fa1000e826f500004889f94883c4285f5ee9a8ca3000488b0648b9bb2b6ee0f3151e6f488908ebc5",
+        // min(+0xa4a7d14, value); the per-frame reset (+0x95c700) puts it back to 1.
+        helpers: &[
+            Helper { what: "vehicle density thunk 1", at: 0x4aa_0520, hex: "e9fbc1ebfb" },
+            Helper { what: "vehicle density 1", at: 0x95_c720, hex: "c5fa100decb5b409c4e279181ddfa76605c5f258150fa86605c5f25dc8c5e857dbc5e25fd2c5eac215b2a7660502c4e3714ac020c5fa1105b8b5b409c3" },
+            Helper { what: "vehicle densities reset", at: 0x95_c700, hex: "c4e2791805cfa76605c7050db6b4090000803fc5f81305f9b5b409c3" },
+        ],
+    },
+    Native {
+        name: VEHICLE_DENSITY_FRAME_2,
+        hash: 0x48e2_4b32_73b0_167d,
+        at: 0x4a9_2940,
+        hex: "56574883ec28837910004889ce7829488d3d8a1b04064889f9e8e22157fb488b06c5fa1000e826ba00004889f94883c4285f5ee938b13000488b0648b97d16b073324be248488908ebc5",
+        // min(+0xa4a7d18, value), reset each frame as above.
+        helpers: &[
+            Helper { what: "vehicle density thunk 2", at: 0x4a9_e390, hex: "e92bae66fe" },
+            Helper { what: "vehicle density 2", at: 0x310_91c0, hex: "c5fa100d50eb3907c4e279181d3fddeb02c5f258156fddeb02c5f25dc8c5e857dbc5e25fd2c5eac21512ddeb0202c4e3714ac020c5fa11051ceb3907c3" },
+            Helper { what: "vehicle densities reset", at: 0x95_c700, hex: "c4e2791805cfa76605c7050db6b4090000803fc5f81305f9b5b409c3" },
+        ],
+    },
+    Native {
+        name: VEHICLE_DENSITY_FRAME_3,
+        hash: 0xc729_e2b5_0120_5689,
+        at: 0x4a9_08c0,
+        hex: "56574883ec28837910004889ce7829488d3d0a3c04064889f9e8624257fb488b06c5fa1000e8960501004889f94883c4285f5ee9b8d13000488b0648b989562001b5e229c7488908ebc5",
+        // min(+0xa4a7d20, value), reset each frame as above.
+        helpers: &[
+            Helper { what: "vehicle density thunk 3", at: 0x4aa_0e80, hex: "e9dbb8ebfb" },
+            Helper { what: "vehicle density 3", at: 0x95_c760, hex: "c5fa100db8b5b409c4e279181d9fa76605c5f25815cfa76605c5f25dc8c5e857dbc5e25fd2c5eac21572a7660502c4e3714ac020c5fa110584b5b409c3" },
+            Helper { what: "vehicle densities reset", at: 0x95_c700, hex: "c4e2791805cfa76605c7050db6b4090000803fc5f81305f9b5b409c3" },
+        ],
+    },
+    Native {
+        name: PED_DENSITY_FRAME_1,
+        hash: 0x20e1_0293_d13a_dd21,
+        at: 0x4bd_8960,
+        hex: "56574883ec28837910004889ce7829488d3d6abbef054889f9e8c2c142fb488b06c5fa1000e8168c00004889f94883c4285f5ee918511c00488b0648b921dd3ad19302e120488908ebc5",
+        // +0x6dd5880 = value; +0x62f310 puts +0x6dd5880..+0x6dd589c back to 1.
+        helpers: &[
+            Helper { what: "ped density thunk 1", at: 0x4be_15a0, hex: "e94bbff8fe" },
+            Helper { what: "ped density 1", at: 0x3b6_d4f0, hex: "c5fa110588832603c3" },
+            Helper { what: "ped densities reset", at: 0x62_f310, hex: "c4e27d1805bf7b9905c5fc11055f657a06c5f877c3" },
+        ],
+    },
+    Native {
+        name: PED_DENSITY_FRAME_2,
+        hash: 0x1df5_91da_54f2_aac0,
+        at: 0x4bd_bd40,
+        hex: "56574883ec28837910004889ce7829488d3d8a87ef054889f9e8e28d42fb488b06c5fa1000e8163300004889f94883c4285f5ee9381d1c00488b0648b9c0aaf254da91f51d488908ebc5",
+        // min(+0x6dd5888, value), reset as above.
+        helpers: &[
+            Helper { what: "ped density thunk 2", at: 0x4bd_f080, hex: "e97be4f8fe" },
+            Helper { what: "ped density 2", at: 0x3b6_d500, hex: "c5fa100d80832603c5f25dc0c5fa110574832603c3" },
+            Helper { what: "ped densities reset", at: 0x62_f310, hex: "c4e27d1805bf7b9905c5fc11055f657a06c5f877c3" },
+        ],
+    },
+    Native {
+        name: PED_DENSITY_FRAME_3,
+        hash: 0x5e3f_c767_85aa_9ebc,
+        at: 0x4bd_b5e0,
+        hex: "56574883ec28837910004889ce7829488d3dea8eef054889f9e8429542fb488b06c5fa1000e8a63f00004889f94883c4285f5ee998241c00488b0648b9bc9eaa8567c73f5e488908ebc5",
+        // min(+0x6dd588c, value), reset as above.
+        helpers: &[
+            Helper { what: "ped density thunk 3", at: 0x4bd_f5b0, hex: "e96bdff8fe" },
+            Helper { what: "ped density 3", at: 0x3b6_d520, hex: "c5fa100d64832603c5f25dc0c5fa110558832603c3" },
+            Helper { what: "ped densities reset", at: 0x62_f310, hex: "c4e27d1805bf7b9905c5fc11055f657a06c5f877c3" },
+        ],
+    },
+    Native {
+        name: SET_ENTITY_PROOFS_ALL,
+        hash: 0xcdfa_7fdb_450d_f3ab,
+        at: 0x4bd_82b0,
+        hex: "56574883ec38837910004889ce785b488d0d1ac2ef05e875c842fb488b068b70188b7810488b08488b400848894c242848894424304885c9740f488d4c2428e84c6069004889c1eb0231c985ff4189f00f95c2e818990000488d0dd1c1ef054883c4385f5ee996571c00488b0648b9abf30d45db7ffacd488908eb93",
+        // All of the command: the ped, its proofs (all or none) set on layer 1
+        // at a priority 1-6 (`+0x62fb00`: kept when not below the layer's).
+        helpers: &[
+            Helper { what: "entity proofs", at: 0x4be_1c20, hex: "41574156565755534883ec684885c90f84ff0000004489c68d46ff83f8050f87f00000008ba99c0000004889cf89d389e9e80a9e430084c0745d89e9e86f483800804810014c8d7424304889c7ba49920000c5fc10806c020000c5fc10888002000031c084db4c89f10f44d04531c0c4c17c114e14c4c17c1106c5f877e8aedfa4fb4889f9ba010000004189f04d89f1e84bdea4fbeb7d488b0d7251f7054889fa41b8210002004531c9c744242805000000c644242001e8a4f7a6fb4885c074534989c6488b40704d89f74983c71f4983e7f04885c074054c89f9ffd04d85ff74110fb6c348c1e6204809f049890749897f08488d0536000000488d159fe7cefb488d0d582642fb498946604989566849894e704883c4685b5d5f5e415e415fc3" },
+            Helper { what: "ped of a handle", at: 0x526_e340, hex: "564883ec20e8868f1cfb4885c0741e4889c6488b00ba591682944889f1ff500884c074094889f04883c4205ec331f6ebf3" },
+            Helper { what: "proofs layer", at: 0x62_fb00, hex: "41565657534883ec284189d6463984b1d40200007f394c89cf4489c34889cee8acf9bf0442899cb6d4020000496bce34" },
+            Helper { what: "proofs all", at: 0x62_fc50, hex: "81e2ffff03004180f001891144084104c3" },
+        ],
+    },
+    Native {
+        name: CLEAR_PED_PROOFS,
+        hash: 0xa87e_5886_7cc7_a463,
+        at: 0x4bd_4dc0,
+        hex: "564883ec30837910004889ce784c488d0d0bf7ef05e866fd42fb488b06488b08488b400848894c242048894424284885c9740f488d4c2420e8439569004889c1eb0231c9e857f60000488d0dd0f6ef054883c4305ee9968c1c00488b0648b963a4c77c86587ea8488908eba2",
+        // Layer 1 back to the ped's own proofs, its priority to -1.
+        helpers: &[
+            Helper { what: "ped proofs clear", at: 0x4be_4460, hex: "564883ec204885c974248b899c000000e85b2038004885c074144889c1ba010000004889c6e866ea7afb806610fe4883c4205ec3" },
+            Helper { what: "ped of a handle", at: 0x526_e340, hex: "564883ec20e8868f1cfb4885c0741e4889c6488b00ba591682944889f1ff500884c074094889f04883c4205ec331f6ebf3" },
+            Helper { what: "proofs layer clear", at: 0x39_2ef0, hex: "56574883ec2841b8ffffffff89d64889cfe8cac5e90489f2c78497d4020000ffffffff486bd234c5fc104724c5fc104f" },
+        ],
     },
 ];
 
@@ -769,6 +975,57 @@ mod tests {
         assert!(targets(0x3cd_e5e0, helper(0x3cd_e5e0).hex).contains(&0x301_3920));
         assert!(targets(0x3cd_0e10, native(GET_CLOCK_HOURS).hex).contains(&0x3ce_3130));
         assert_eq!(global(0x3ce_3130, helper(0x3ce_3130).hex, 2, 6), 0xab5_cdd0);
+        // The heading: handler -> its getter, which takes the entity (or
+        // its vehicle) and calls atan2f through the import (`ff 15`).
+        assert!(targets(0x3c0_9ed0, native(GET_ENTITY_HEADING).hex).contains(&0x35_0170));
+        assert!(targets(0x3c0_9ed0, native(GET_ENTITY_HEADING).hex).contains(&0x208_4fa0));
+        assert!(targets(0x208_4fa0, helper(0x208_4fa0).hex).contains(&0x35_0200));
+        assert!(bytes(helper(0x208_4fa0).hex).windows(2).any(|w| w == [0xff, 0x15]));
+        assert!(targets(0x3c1_3b80, native(SET_ENTITY_HEADING).hex).contains(&0x3c2_7550));
+        // The game minute: handler -> thunk -> the set of its global, which
+        // the reader reads too.
+        assert!(targets(0x3cd_7780, native(SET_MILLISECONDS_PER_GAME_MINUTE).hex).contains(&0x3cd_d800));
+        assert!(targets(0x3cd_d800, helper(0x3cd_d800).hex).contains(&0x301_38d0));
+        assert_eq!(global(0x301_38d0, helper(0x301_38d0).hex, 0x0d, 0x11), GAME_MINUTE);
+        assert_eq!(global(0x103_44a0, helper(0x103_44a0).hex, 0x9, 0xd), GAME_MINUTE);
+        // The weather: handler -> state -> lookup and from/to.
+        assert!(targets(0x3e9_2010, native(SET_CURR_WEATHER_STATE).hex).contains(&0x3e9_5200));
+        let state = targets(0x3e9_5200, helper(0x3e9_5200).hex);
+        assert!(state.contains(&0x1cd_5210) && state.contains(&0x237_0db0));
+        assert_eq!(global(0x1cd_5210, helper(0x1cd_5210).hex, 0x3b, 0x3f), WEATHER_TYPES);
+        assert_eq!(global(0x1cd_5210, helper(0x1cd_5210).hex, 0x2a, 0x2e), WEATHER_TYPE_COUNT);
+        // The densities: handler -> thunk -> the clamp of its global, which
+        // the per-frame reset writes back to 1.
+        for (name, thunk, clamp, at, reset) in [
+            (VEHICLE_DENSITY_FRAME_1, 0x4aa_0520, 0x95_c720, 0xa4a_7d14, 0x95_c700),
+            (VEHICLE_DENSITY_FRAME_2, 0x4a9_e390, 0x310_91c0, 0xa4a_7d18, 0x95_c700),
+            (VEHICLE_DENSITY_FRAME_3, 0x4aa_0e80, 0x95_c760, 0xa4a_7d20, 0x95_c700),
+            (PED_DENSITY_FRAME_1, 0x4be_15a0, 0x3b6_d4f0, 0x6dd_5880, 0x62_f310),
+            (PED_DENSITY_FRAME_2, 0x4bd_f080, 0x3b6_d500, 0x6dd_5888, 0x62_f310),
+            (PED_DENSITY_FRAME_3, 0x4bd_f5b0, 0x3b6_d520, 0x6dd_588c, 0x62_f310),
+        ] {
+            let n = native(name);
+            assert!(targets(n.at, n.hex).contains(&thunk), "{name}");
+            assert!(targets(thunk, helper(thunk).hex).contains(&clamp), "{name}");
+            let c = bytes(helper(clamp).hex);
+            // The last instruction before `ret`: a store to the global.
+            assert_eq!(global(clamp, helper(clamp).hex, c.len() - 5, c.len() - 1), at, "{name}");
+            assert!(n.helpers.iter().any(|h| h.at == reset), "{name}");
+        }
+        // The resets: `mov dword [+0xa4a7d20], 1.0` and `vmovlps
+        // [+0xa4a7d14]` (+0xa4a7d14 and +0xa4a7d18); a 32-byte store of 1.0
+        // at +0x6dd5880.
+        assert_eq!(global(0x95_c700, helper(0x95_c700).hex, 0xb, 0x13), 0xa4a_7d20);
+        assert_eq!(global(0x95_c700, helper(0x95_c700).hex, 0x17, 0x1b), 0xa4a_7d14);
+        assert_eq!(global(0x62_f310, helper(0x62_f310).hex, 0xd, 0x11), 0x6dd_5880);
+        // The proofs: handler -> the ped -> the command; clear likewise.
+        let proofs = targets(0x4bd_82b0, native(SET_ENTITY_PROOFS_ALL).hex);
+        assert!(proofs.contains(&0x526_e340) && proofs.contains(&0x4be_1c20));
+        let set = targets(0x4be_1c20, helper(0x4be_1c20).hex);
+        assert!(set.contains(&0x62_fc50) && set.contains(&0x62_fb00));
+        let clear = targets(0x4bd_4dc0, native(CLEAR_PED_PROOFS).hex);
+        assert!(clear.contains(&0x526_e340) && clear.contains(&0x4be_4460));
+        assert!(targets(0x4be_4460, helper(0x4be_4460).hex).contains(&0x39_2ef0));
         // The names' hashes are distinct.
         let mut hashes: Vec<u64> = NAMES.iter().map(|n| n.0).collect();
         hashes.sort_unstable();
@@ -918,9 +1175,21 @@ mod tests {
         println!("{} handlers resolve ({} functions, {} hashes ambiguous) in {:?}", table.len(), table.functions, table.ambiguous, started.elapsed());
         let named = NAMES.iter().filter(|(h, _)| table.get(*h).is_some()).count();
         println!("{named} of {} names resolve", NAMES.len());
-        for (name, allowed) in verify(base) {
+        let verified = verify(base);
+        for (name, allowed) in &verified {
             println!("{name}: {allowed:?}");
-            assert!(allowed.is_ok());
+            assert!(allowed.is_ok(), "{name}");
+        }
+        // The bench scene's natives among them, each its hash's handler.
+        for name in [GET_ENTITY_HEADING, SET_ENTITY_HEADING, SET_MILLISECONDS_PER_GAME_MINUTE, SET_CURR_WEATHER_STATE, SET_ENTITY_PROOFS_ALL, CLEAR_PED_PROOFS]
+            .into_iter()
+            .chain(DENSITY_FRAME)
+        {
+            let n = native(name);
+            assert!(verified.iter().any(|(v, a)| *v == name && a.is_ok()), "{name}");
+            assert_eq!(table.get(n.hash), Some(n.at), "{name}");
+            assert_eq!(handler(base, name), Ok(base + n.at), "{name}");
+            println!("{name}: {:#018x} at +{:#x}", n.hash, n.at);
         }
         // SAFETY: our mapping.
         unsafe { FreeLibrary(module) };
