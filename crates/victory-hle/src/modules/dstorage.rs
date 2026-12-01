@@ -2060,6 +2060,127 @@ pub(crate) mod decoded {
         gone_order: VecDeque<u64>,
         totals: Totals,
         since: Option<std::time::Instant>,
+        /// What caches of [`GHOST_MB`] would have caught.
+        ghost: Ghost,
+    }
+
+    /// The cache sizes [`Ghost`] counts for, in MB.
+    pub(crate) const GHOST_MB: [u64; 6] = [256, 512, 1024, 2048, 4096, 8192];
+
+    /// Positions [`Ghost`]'s tree has; when they run out, the keys still in
+    /// reach of the largest size are numbered again from 1.
+    const GHOST_SLOTS: usize = 1 << 21;
+
+    /// What least-recently-used caches of each of [`GHOST_MB`] would have
+    /// caught of the requests decoded (2026-12-01, run play-20261201-042317:
+    /// 54% of the bytes decoded had been decoded before; how big a cache
+    /// catches them is what this says). Keys and sizes only, no bytes: a
+    /// request's distance is the bytes of the other keys used since its last
+    /// use (a sum over a Fenwick tree of positions, each key at the position of
+    /// its last use), and a cache of `B` bytes would have held it if that and
+    /// its own size fit in `B` (and it was not over an eighth of `B`, which the
+    /// cache never keeps). Its tree is 16 MB, made at the first request.
+    #[derive(Default)]
+    pub(crate) struct Ghost {
+        tree: Vec<u64>,
+        /// A key's hash: its position (from 1) and size.
+        at: HashMap<u64, (u32, u32)>,
+        next: u32,
+        /// Since the last line, and since the start: bytes asked for, and
+        /// those each size would have caught.
+        last: ([u64; 2], [u64; GHOST_MB.len()]),
+        all: ([u64; 2], [u64; GHOST_MB.len()]),
+    }
+
+    impl Ghost {
+        fn add(&mut self, mut i: usize, delta: i64) {
+            while i < self.tree.len() {
+                self.tree[i] = self.tree[i].wrapping_add_signed(delta);
+                i += i & i.wrapping_neg();
+            }
+        }
+
+        fn sum(&self, mut i: usize) -> u64 {
+            let mut s = 0u64;
+            while i > 0 {
+                s = s.wrapping_add(self.tree[i]);
+                i -= i & i.wrapping_neg();
+            }
+            s
+        }
+
+        /// A use of the key hashed `h`, `len` bytes decoded or copied.
+        pub(crate) fn access(&mut self, h: u64, len: u64) {
+            if self.tree.is_empty() {
+                self.tree = vec![0; GHOST_SLOTS + 1];
+                self.next = 1;
+            }
+            if self.next as usize >= GHOST_SLOTS {
+                self.compact();
+            }
+            let len = len.min(u64::from(u32::MAX));
+            for t in [&mut self.last, &mut self.all] {
+                t.0[0] += 1;
+                t.0[1] += len;
+            }
+            if let Some(&(p, old)) = self.at.get(&h) {
+                let since = self.sum(self.next as usize - 1) - self.sum(p as usize);
+                self.add(p as usize, -i64::from(old));
+                for (i, mb) in GHOST_MB.iter().enumerate() {
+                    let b = mb << 20;
+                    if len <= b / 8 && since + len <= b {
+                        self.last.1[i] += len;
+                        self.all.1[i] += len;
+                    }
+                }
+            }
+            self.add(self.next as usize, len as i64);
+            self.at.insert(h, (self.next, len as u32));
+            self.next += 1;
+        }
+
+        /// Numbers the keys again from 1, in the order of their last use,
+        /// leaving out those further back than the largest size reaches.
+        fn compact(&mut self) {
+            let reach = GHOST_MB[GHOST_MB.len() - 1] << 20;
+            let mut keys: Vec<(u32, u64, u32)> = self.at.iter().map(|(&h, &(p, len))| (p, h, len)).collect();
+            keys.sort_unstable();
+            let mut newer = 0u64;
+            let mut first = keys.len();
+            for (i, &(_, _, len)) in keys.iter().enumerate().rev() {
+                if newer > reach || keys.len() - i > GHOST_SLOTS / 2 {
+                    break;
+                }
+                newer += u64::from(len);
+                first = i;
+            }
+            self.at.clear();
+            self.tree.iter_mut().for_each(|v| *v = 0);
+            self.next = 1;
+            for &(_, h, len) in &keys[first..] {
+                self.add(self.next as usize, i64::from(len));
+                self.at.insert(h, (self.next, len));
+                self.next += 1;
+            }
+        }
+
+        /// "caches of 256, 512, ... MB would have caught a/b/...% of the
+        /// bytes decoded (since the start: ...)", and the last counts started
+        /// again.
+        fn line(&mut self) -> String {
+            let pct = |t: &([u64; 2], [u64; GHOST_MB.len()])| {
+                t.1.iter().map(|&c| format!("{:.0}", 100.0 * c as f64 / t.0[1].max(1) as f64)).collect::<Vec<_>>().join("/")
+            };
+            let sizes = GHOST_MB.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            let last = std::mem::take(&mut self.last);
+            format!(
+                "caches of {sizes} MB would have caught {}% of the bytes asked for (since the start: {}% of {:.1} GB; {} keys followed)",
+                pct(&last),
+                pct(&self.all),
+                self.all.0[1] as f64 / 1e9,
+                self.at.len(),
+            )
+        }
     }
 
     impl Cache {
@@ -2074,6 +2195,7 @@ pub(crate) mod decoded {
                 gone_order: VecDeque::new(),
                 totals: Totals::default(),
                 since: None,
+                ghost: Ghost::default(),
             }
         }
 
@@ -2084,7 +2206,9 @@ pub(crate) mod decoded {
             *used = self.next_use;
             self.by_use.insert(self.next_use, key);
             self.next_use += 1;
-            Some(Arc::clone(bytes))
+            let bytes = Arc::clone(bytes);
+            self.ghost.access(hash(&key), bytes.len() as u64);
+            Some(bytes)
         }
 
         fn hit(&mut self, bytes: usize, took: std::time::Duration) {
@@ -2102,6 +2226,7 @@ pub(crate) mod decoded {
             self.totals.misses += 1;
             self.totals.miss_bytes += len;
             self.totals.miss_ns += took.as_nanos() as u64;
+            self.ghost.access(hash(&key), len);
             if self.gone.remove(&hash(&key)) {
                 self.totals.again += 1;
                 self.totals.again_bytes += len;
@@ -2159,7 +2284,7 @@ pub(crate) mod decoded {
                 "last {secs:.1} s: {} hits, {:.1} MB copied in {:.0} ms (about {saved:.0} ms of worker time saved); \
                  {} misses, {:.1} MB read and decoded in {:.0} ms; {} of the misses decoded before \
                  but dropped for room or too large ({:.1} MB), {} too large to keep; {:.1} MB dropped; \
-                 holds {:.0} of {:.0} MB in {} requests",
+                 holds {:.0} of {:.0} MB in {} requests; {}",
                 t.hits,
                 mb(t.hit_bytes),
                 ms(t.hit_ns),
@@ -2173,6 +2298,7 @@ pub(crate) mod decoded {
                 mb(self.held),
                 mb(self.budget),
                 self.entries.len(),
+                self.ghost.line(),
             )
         }
     }
@@ -2309,6 +2435,33 @@ pub(crate) mod decoded {
             assert_eq!((cache.totals.too_big, cache.totals.again), (2, 2));
             assert!(cache.line().contains("12 misses"));
             assert_eq!(cache.totals.misses, 0);
+        }
+
+        /// A key used again is caught by the sizes that hold the bytes of the
+        /// other keys used in between, and the count survives numbering the
+        /// keys again.
+        #[test]
+        fn the_ghost_counts_what_each_size_would_have_caught() {
+            const MB: u64 = 1 << 20;
+            let mut g = Ghost::default();
+            g.access(1, 10 * MB);
+            g.access(2, 10 * MB);
+            g.access(1, 10 * MB); // 10 MB in between: every size
+            assert_eq!(g.all.1, [10 * MB; 6]);
+            for k in 100..130 {
+                g.access(k, 10 * MB); // 300 MB of others
+            }
+            g.compact();
+            assert_eq!(g.next, 33);
+            g.access(1, 10 * MB); // over 256 MB in between: 512 and up
+            assert_eq!(g.all.1, [10 * MB, 20 * MB, 20 * MB, 20 * MB, 20 * MB, 20 * MB]);
+            // Over an eighth of 256 MB: never caught by that size.
+            g.access(7, 40 * MB);
+            g.access(7, 40 * MB);
+            assert_eq!(g.all.1[0], 10 * MB);
+            assert_eq!(g.all.1[1], 60 * MB);
+            assert!(g.line().contains("caches of 256, 512, 1024, 2048, 4096, 8192 MB would have caught"));
+            assert_eq!(g.last.0, [0, 0]);
         }
     }
 }
