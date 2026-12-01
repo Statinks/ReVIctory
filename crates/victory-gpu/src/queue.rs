@@ -454,6 +454,14 @@ pub(crate) fn line_moved() {
     behind::wake();
 }
 
+/// A fence was set or a value written for the title, which an entry of the
+/// line may stand at (`crate::host::told_wake`): the line looks again now.
+/// Whether it had anything in it to look at.
+#[cfg(windows)]
+pub(crate) fn told_moved() -> bool {
+    behind::wake()
+}
+
 /// This thread does work the line waits for: it does not wait for the line.
 #[cfg(windows)]
 pub(crate) fn no_drain_here() {

@@ -283,14 +283,16 @@ impl<W: Work> Lane<W> {
     }
 
     /// Has the line looked at: something an entry stands at may have moved.
-    pub(super) fn wake(&self) {
+    /// Whether there was anything in it to look at.
+    pub(super) fn wake(&self) -> bool {
         let mut state = self.lock();
         if state.items.is_empty() {
-            return;
+            return false;
         }
         state.asked += 1;
         drop(state);
         self.work.notify_one();
+        true
     }
 
     /// Waits until everything in the line that is free to run has been done
@@ -1225,9 +1227,10 @@ pub(super) fn queued() -> u64 {
     QUEUED.load(Relaxed)
 }
 
-/// Something a queue may stand at moved.
-pub(super) fn wake() {
-    LANE.wake();
+/// Something a queue may stand at moved: whether the line had anything in
+/// it to look at.
+pub(super) fn wake() -> bool {
+    LANE.wake()
 }
 
 /// This thread does work the line waits for.
