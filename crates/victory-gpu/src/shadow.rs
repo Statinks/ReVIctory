@@ -7221,11 +7221,13 @@ pub(crate) fn tail_shared() -> ([u64; 2], bool) {
 /// Of `windows` (their own keys, start and bytes), the one an ask without a
 /// length at `address` takes when its window would end at `need`
 /// ([`tail_share`]): one that begins at or below the ask and ends at or past
-/// `need`; of several, the one that begins nearest the ask, then the shortest.
+/// `need`; of several, the lowest start, then the shortest, as
+/// [`longest_tail`] chose: the asks of a cell then all take the same window and
+/// the others go idle and are let go. (Taking the nearest start kept several
+/// overlapping tails of a cell in use: play-20261201-005640, 12.5 GB of
+/// windows over 5.2 GB of title memory, against 9.9 over 5.1.)
 fn tail_holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, need: u64) -> Option<(u64, u64)> {
-    windows
-        .filter(|&(s, l)| s <= address && s.saturating_add(l) >= need)
-        .max_by_key(|&(s, l)| (s, std::cmp::Reverse(l)))
+    windows.filter(|&(s, l)| s <= address && s.saturating_add(l) >= need).min()
 }
 
 /// The span (start, bytes) a new tail `(start, len)` grows to by taking in
@@ -7348,7 +7350,7 @@ mod reuse_tests {
     }
 
     /// A tail ask takes a window from any start at or below it that reaches
-    /// as far as its own tail would; of several, the nearest start.
+    /// as far as its own tail would; of several, the lowest start.
     #[test]
     fn a_tail_ask_takes_a_window_that_reaches_far_enough() {
         use super::tail_holder;
@@ -7359,8 +7361,8 @@ mod reuse_tests {
         assert_eq!(tail_holder([(c - 4 * m, 11 * m)].into_iter(), c + m, need), Some((c - 4 * m, 11 * m)));
         // Too short, or above the ask.
         assert_eq!(tail_holder([(c, 5 * m), (c + 2 * m, 8 * m)].into_iter(), c + m, need), None);
-        // The nearest start of two.
-        assert_eq!(tail_holder([(c - 4 * m, 11 * m), (c, 6 * m)].into_iter(), c + m, need), Some((c, 6 * m)));
+        // The lowest start of two.
+        assert_eq!(tail_holder([(c - 4 * m, 11 * m), (c, 6 * m)].into_iter(), c + m, need), Some((c - 4 * m, 11 * m)));
     }
 
     /// A new tail grows over the windows it overlaps while the whole stays
