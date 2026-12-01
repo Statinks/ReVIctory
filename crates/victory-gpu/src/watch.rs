@@ -2805,8 +2805,55 @@ pub(crate) fn port_guard_plan() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_GUARD_PLAN").is_none_or(|v| v != "0"))
 }
 
+/// With renderer port #6: whether who holds [`GUARDS`] shared for long lets it
+/// go when a thread waits to hold it alone, and takes it again after
+/// (`VICTORY_GUARD_YIELD=1`; off by default; A/B-able in one run with
+/// `VICTORY_AB=<s>,VICTORY_GUARD_YIELD`).
+///
+/// Why: the lock lets nobody new in shared while a thread waits to hold it
+/// alone (`std`'s lock on Windows prefers who writes). So a write fault of the
+/// title's, which takes it shared for one block, waits behind such a thread
+/// (a mapping changed or unmapped, memory freed, a page of the runtime's
+/// table mapped: a few dozen a frame while the city streams), which waits in
+/// turn for every shared holder to be done; a refresh guarding view memory
+/// holds it across its whole range, every `VirtualProtect` of it, and an
+/// asking that publishes its blocks across all of them. In the city (main
+/// build, run play-20261201-020110-fast-softpages, light stretch 01:10:4x
+/// against dense 01:11:4x UTC) the faults opened shared went from 239 to 665
+/// a frame and their waiting for the lock from 2.6 to 20.8 ms; all waits for
+/// the guards' lock were 102-138 a frame, 29-40 ms (01:11:38-48).
+///
+/// With the switch a refresh's guarding ([`guard_shared`]) and an asking's
+/// publishing ([`publish`]) look between blocks, where they hold no claim,
+/// for such a waiting thread ([`GUARDS_WANTED`]); if there is one they guard
+/// the run they have so far, let the lock go, take it again, and look at the
+/// blocks from there as they are then (as `guard` does without port #6
+/// between its runs). The faults behind it wait for one block of the others'
+/// work, not a range of it. What it costs: the refresh waits for the lock
+/// again; a block whose memory changed hands meanwhile is looked at anew,
+/// never guarded as it was. The port 6 line counts the waits to hold the lock
+/// alone and the holds let go for them.
+pub(crate) fn guard_yield() -> bool {
+    if !port_guard() {
+        return false;
+    }
+    #[cfg(test)]
+    if GUARD_YIELD_IN_TEST.get() {
+        return true;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_GUARD_YIELD") {
+        return on;
+    }
+    // Read here: shared holders of the guards let a waiting writer in.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_GUARD_YIELD").is_ok_and(|v| v.trim() == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
+    /// [`guard_yield`], for what this thread does (with [`port_guard`]).
+    pub(crate) static GUARD_YIELD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`hot_rest`] in milliseconds, for what this thread does (0: as set).
     pub(crate) static HOT_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`port_guard`], for what this thread does.
@@ -2884,8 +2931,9 @@ impl Drop for Claims {
 /// shared lock; nanoseconds they waited for the lock; refreshes' guards
 /// done shared; blocks a refresh could not claim (left written); spins for
 /// claims; blocks rested longer for being hot; kernel askings left out for
-/// view memory; blocks found hot.
-static PORT6: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// view memory; blocks found hot; waits to hold the lock alone, and their
+/// nanoseconds; shared holds let go for such a wait ([`guard_yield`]).
+static PORT6: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 const P6_FAULTS: usize = 0;
 const P6_FAULT_WAIT_NS: usize = 1;
 const P6_GUARDS: usize = 2;
@@ -2894,6 +2942,9 @@ const P6_CLAIM_SPINS: usize = 4;
 const P6_RESTED_HOT: usize = 5;
 const P6_NOT_ASKED: usize = 6;
 const P6_HOT: usize = 7;
+const P6_WRITER_WAITS: usize = 8;
+const P6_WRITER_WAIT_NS: usize = 9;
+const P6_YIELDS: usize = 10;
 
 fn port6_count(what: usize, n: u64) {
     PORT6[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -2926,13 +2977,15 @@ pub(crate) fn port_guard_line(frames: f64) {
         );
     }
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
-    if !port_guard() && n.iter().all(|&v| v == 0.0) {
+    // (The waits to hold the lock alone are counted with the port off too:
+    // no line for them alone.)
+    if !port_guard() && n[..P6_WRITER_WAITS].iter().all(|&v| v == 0.0) {
         return;
     }
     tracing::info!(
         "renderer port 6 (VICTORY_PORT_GUARD=1) per frame: faults opened under the shared lock {:.1} ({:.2} ms waiting for it), \
          refreshes' guards done shared {:.1}, blocks left written for want of their claim {:.1}, spins for claims {:.0}; \
-         blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1}",
+         blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1};          waits to hold the lock alone {:.1} ({:.2} ms), shared holds let go for them first {:.1} (VICTORY_GUARD_YIELD={})",
         n[P6_FAULTS],
         n[P6_FAULT_WAIT_NS] / 1e6,
         n[P6_GUARDS],
@@ -2941,6 +2994,10 @@ pub(crate) fn port_guard_line(frames: f64) {
         n[P6_HOT],
         n[P6_RESTED_HOT],
         n[P6_NOT_ASKED],
+        n[P6_WRITER_WAITS],
+        n[P6_WRITER_WAIT_NS] / 1e6,
+        n[P6_YIELDS],
+        u8::from(guard_yield()),
     );
 }
 
@@ -3478,8 +3535,14 @@ fn publish(pages: &[usize]) {
     if port_guard() {
         // A block's claim while its bit is set: a fault opening it meanwhile
         // clears the bit after this sets it, never before.
-        let g = guards_shared();
+        let yielding = guard_yield();
+        let mut g = guards_shared();
         for &page in pages {
+            // (Between blocks no claim is held: a wait to hold the lock alone
+            // comes first, and each block is looked at as it is then.)
+            if writer_waits(yielding) {
+                g = let_writer_in(g, false);
+            }
             let _claim = Claims::wait_for(&[page]);
             if g.clean.contains(page) || g.held.contains(page) {
                 PUBLISHED.set(page);
@@ -4043,12 +4106,59 @@ impl std::ops::DerefMut for GuardsAlone {
     }
 }
 
-/// The guards, alone.
+/// The guards, alone. A wait for them is counted (renderer port #6's line),
+/// and seen by who holds them shared meanwhile ([`GUARDS_WANTED`]).
 fn guards() -> GuardsAlone {
     if let Ok(g) = GUARDS.try_write() {
         return GuardsAlone::new(g);
     }
-    GuardsAlone::new(waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner())))
+    let began = std::time::Instant::now();
+    GUARDS_WANTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let g = waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()));
+    GUARDS_WANTED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    port6_count(P6_WRITER_WAITS, 1);
+    port6_count(P6_WRITER_WAIT_NS, began.elapsed().as_nanos() as u64);
+    GuardsAlone::new(g)
+}
+
+/// Threads waiting to hold [`GUARDS`] alone ([`guards`]): who holds it shared
+/// for long lets it go for them first ([`guard_yield`]).
+static GUARDS_WANTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// With [`guard_yield`]: whether who holds [`GUARDS`] shared, and no claim,
+/// is to let it go now, a thread waiting to hold it alone.
+#[inline]
+fn writer_waits(yielding: bool) -> bool {
+    yielding && GUARDS_WANTED.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// [`guard_yield`]: lets the shared hold `g` go, waits until a thread has held
+/// [`GUARDS`] alone since (or none waits for it any more, or 2 ms have
+/// passed), and takes it shared again (`timed`: the wait counted as the
+/// refreshes' wait for the guards).
+///
+/// Taken again at once, it was had again before the waiting thread woke: the
+/// lock's last reader leaving hands it to nobody, and a refresh's next run
+/// went on with the writer still waiting (`a_guard_lets_a_waiting_writer_in_between_its_runs`).
+fn let_writer_in(g: std::sync::RwLockReadGuard<'static, Guards>, timed: bool) -> std::sync::RwLockReadGuard<'static, Guards> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let alone = GUARDS_ALONE.load(SeqCst);
+    drop(g);
+    port6_count(P6_YIELDS, 1);
+    let began = std::time::Instant::now();
+    let mut tries = 0u32;
+    while GUARDS_ALONE.load(SeqCst) == alone
+        && GUARDS_WANTED.load(SeqCst) != 0
+        && began.elapsed() < std::time::Duration::from_millis(2)
+    {
+        tries += 1;
+        if tries < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    if timed { guards_timed_shared() } else { guards_shared() }
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -4432,7 +4542,8 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         }
     }
     port6_count(P6_GUARDS, 1);
-    let g = guards_timed_shared();
+    let yielding = guard_yield();
+    let mut g = guards_timed_shared();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     let mut written = Vec::new();
@@ -4442,6 +4553,18 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
     }
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
+        // `VICTORY_GUARD_YIELD=1`: a thread waits to hold the lock alone (a
+        // mapping changed, memory freed), and the title's faults wait behind
+        // it. The run so far is guarded (its blocks were looked at under this
+        // hold), the lock let go and taken again, and the blocks from here on
+        // looked at as they are then, as without renderer port #6 (`guard`).
+        // No claim is held here.
+        if writer_waits(yielding) {
+            if let Some((from, to)) = run.take() {
+                protect_claimed(&g, from, to);
+            }
+            g = let_writer_in(g, true);
+        }
         if let Some((from, to)) = run
             && to != block
         {
@@ -6268,6 +6391,7 @@ impl OneTest {
         REST_IN_TEST.set(std::time::Duration::ZERO);
         HOT_IN_TEST.set(0);
         PORT_GUARD_IN_TEST.set(false);
+        GUARD_YIELD_IN_TEST.set(false);
         SOFT_QUICK_OFF_IN_TEST.set(false);
         SOFT_FREE_OFF_IN_TEST.set(false);
         SOFT_QUIET_OFF_IN_TEST.set(false);
@@ -8839,6 +8963,79 @@ mod kernel_write_tests {
             drop(writing);
             said
         })
+    }
+
+    /// [`guard_yield`]: a refresh guarding a range lets a thread waiting to
+    /// hold the guards alone in between its runs, and the range is guarded
+    /// and told as written all the same. Without the switch that thread gets
+    /// in only once the range is done.
+    #[test]
+    fn a_guard_lets_a_waiting_writer_in_between_its_runs() {
+        use std::sync::Arc;
+        let _one = crate::watch::one_test_at_a_time();
+        for yielding in [false, true] {
+            PORT_GUARD_IN_TEST.set(true);
+            GUARD_YIELD_IN_TEST.set(yielding);
+            if guard_yield() != yielding {
+                // (Switched on for the whole run: no control.)
+                continue;
+            }
+            let (_, [at]) = views::<1>(6);
+            // All guarded, then blocks 0, 2 and 4 written (opened by their
+            // faults): three runs to guard again.
+            assert!(writes(at, at + 6 * PAGE, true).is_some(), "a view");
+            for block in [0, 2, 4] {
+                // SAFETY: a view of ours.
+                unsafe { ((at + block * PAGE) as *mut u8).write_volatile(1) };
+            }
+            let yields = PORT6[P6_YIELDS].load(SeqCst);
+            let got = Arc::new(AtomicUsize::new(0));
+            let (start, started) = mpsc::channel::<()>();
+            let in_before_the_last = Arc::new(AtomicUsize::new(usize::MAX));
+            let (now, written) = std::thread::scope(|s| {
+                let writer_got = got.clone();
+                s.spawn(move || {
+                    started.recv().unwrap();
+                    let _alone = guards();
+                    writer_got.store(1, SeqCst);
+                });
+                let (got, seen) = (got.clone(), in_before_the_last.clone());
+                let mut runs = 0;
+                IN_FLIGHT_IN_TEST.set(Some(Box::new(move |step| {
+                    if step != Step::Found {
+                        return;
+                    }
+                    runs += 1;
+                    if runs == 1 {
+                        // The first run guarded, the lock held shared: the
+                        // writer comes and waits.
+                        start.send(()).unwrap();
+                        let began = std::time::Instant::now();
+                        while GUARDS_WANTED.load(SeqCst) == 0 && began.elapsed() < Duration::from_secs(10) {
+                            std::thread::yield_now();
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    } else if runs == 3 {
+                        seen.store(got.load(SeqCst), SeqCst);
+                    }
+                })));
+                let answer = writes(at, at + 6 * PAGE, true).expect("a view");
+                IN_FLIGHT_IN_TEST.set(None);
+                answer
+            });
+            assert_eq!(got.load(SeqCst), 1, "the writer got in");
+            let before_last = in_before_the_last.load(SeqCst);
+            if yielding {
+                assert_eq!(before_last, 1, "let in before the last run");
+                assert!(PORT6[P6_YIELDS].load(SeqCst) > yields, "counted");
+            } else {
+                assert_eq!(before_last, 0, "kept out until the range was done");
+            }
+            for block in [0, 2, 4] {
+                assert!(written.contains(&(at / PAGE + block, now)), "block {block} told as written");
+            }
+            assert!(guarded(at, at + 6 * PAGE) && PROTECTED.all(at / BLOCK, at / BLOCK + 6), "all guarded again");
+        }
     }
 
     /// Wherever a guard in flight is when the kernel's write is told of, the
