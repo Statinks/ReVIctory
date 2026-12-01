@@ -181,27 +181,32 @@ pub type CheatSink = fn(&str) -> Result<(), String>;
 
 static CHEAT_SINK: Mutex<Option<CheatSink>> = Mutex::new(None);
 
-/// Registers what `cheat <text>` goes through. Until the overlay's feed has
-/// `cheat_from_name` and `request_cheat` (another branch), nothing does; the
-/// adapter to register then, for the merge:
-///
-/// ```ignore
-/// fn feed_cheat(text: &str) -> Result<(), String> {
-///     let cheat = crate::overlay::feed::cheat_from_name(text).ok_or_else(|| format!("no cheat {text:?}"))?;
-///     crate::overlay::feed::request_cheat(cheat);
-///     Ok(())
-/// }
-/// crate::bench::set_cheat_sink(feed_cheat);
-/// ```
+/// Registers another sink for `cheat <text>`; without one, [`feed_cheat`]
+/// (the overlay's cheats, by `overlay::feed::cheat_from_name`) takes it.
 pub fn set_cheat_sink(sink: CheatSink) {
     *lock(&CHEAT_SINK) = Some(sink);
 }
 
 fn cheat(text: &str) -> Result<(), String> {
     let sink = *lock(&CHEAT_SINK);
-    match sink {
-        Some(sink) => sink(text),
-        None => Err("no cheat sink registered (bench::set_cheat_sink)".to_string()),
+    sink.unwrap_or(feed_cheat)(text)
+}
+
+/// The default sink: the overlay's cheats (`overlay::feed`), as the menu
+/// asks for them. The game takes a request on its own update thread; what
+/// came of it is in the Cheats tab and the log.
+fn feed_cheat(text: &str) -> Result<(), String> {
+    use crate::overlay::feed;
+    let cheat = feed::cheat_from_name(text).ok_or_else(|| format!("no cheat {text:?}"))?;
+    if !feed::cheats_enabled() {
+        return Err("cheats are off (Switches, Overlay, Cheats tab)".to_string());
+    }
+    // Waiting first, so that a refusal read back below is this request's.
+    feed::cheat_outcome(cheat, feed::Outcome::Waiting, "asked through the bench pipe".to_string());
+    feed::request_cheat(cheat);
+    match feed::last_cheat_outcome(cheat) {
+        Some((feed::Outcome::Refused, why)) => Err(why),
+        _ => Ok(()),
     }
 }
 
