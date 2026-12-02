@@ -9735,6 +9735,7 @@ fn split_line(frames: f64) {
         crate::descriptor::with_view_heap(|h| h.handed.lock().unwrap_or_else(|e| e.into_inner()).len()).unwrap_or(0),
         per_frame(&crate::descriptor::host::FLIPS_MADE),
     );
+    crate::heap_told::line(frames);
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,

@@ -349,6 +349,17 @@ pub fn run(
             0
         };
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
+        // A seventh place, which copies a table's four records at once
+        // (`descriptor_sites::FOUR`): only when asked, VICTORY_PORT_FOUR=1,
+        // until a run has shown it. Apart from the six: left alone, the
+        // port's fallback finds its records as it does today.
+        if patched > 0 && std::env::var("VICTORY_PORT_FOUR").is_ok_and(|v| v.trim() == "1") {
+            use victory_loader::descriptor_sites::FOUR;
+            // SAFETY: as above.
+            let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &[FOUR]) };
+            println!("renderer port 2: the store of four records at once (VICTORY_PORT_FOUR=1): {:?}", done[0]);
+            tracing::info!(done = ?done[0], "renderer port 2: the title's store of four records at once (title+0x4d9f25f, VICTORY_PORT_FOUR=1)");
+        }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given

@@ -55,6 +55,73 @@ pub const SITES: [Site; 6] = [
     Site { window: 0x4eeca82, store: 11, len: 6, bytes: &[0x41, 0x81, 0xe2, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc4, 0x81, 0x7c, 0x11, 0x04, 0x02, 0x0f, 0xb6, 0x42, 0x0f, 0x41, 0x39, 0xc6] },
 ];
 
+/// A seventh place, apart from [`SITES`] and patched only when asked
+/// (`VICTORY_PORT_FOUR=1`, read by the launcher): the function at +0x4d9f200
+/// takes a table from the frame allocator and, when the table is 128 bytes,
+/// copies its four records at once, `vmovups ymm0..3, [r12 + 0, 20h, 40h,
+/// 60h]` then `vmovups [rbx + 60h, 40h, 20h, 0], ymm3..0`. Not of the shape
+/// the six have (no `and`, a displacement and no index), so the search that
+/// found those passed it by; the fallback of renderer port #2 names the
+/// place, title+0x4d9f25f, among the writers of view records no mark told of
+/// (39,053 of 455,355 in run avatarmanz-20261129-041807). The window: the
+/// last load, the four stores (the span replaced), and the three `mov`s and
+/// the start of the `xor` that follow, which read no flag before the `xor`
+/// sets them.
+pub const FOUR: Site = Site {
+    window: 0x4d9f258,
+    store: 7,
+    len: 19,
+    bytes: &[
+        0xc4, 0xc1, 0x7c, 0x10, 0x5c, 0x24, 0x60, // vmovups ymm3, [r12+60h]
+        0xc5, 0xfc, 0x11, 0x5b, 0x60, // vmovups [rbx+60h], ymm3
+        0xc5, 0xfc, 0x11, 0x53, 0x40, // vmovups [rbx+40h], ymm2
+        0xc5, 0xfc, 0x11, 0x4b, 0x20, // vmovups [rbx+20h], ymm1
+        0xc5, 0xfc, 0x11, 0x03, // vmovups [rbx], ymm0
+        0x4c, 0x89, 0xf9, 0x48, 0x89, 0xf2, 0x49, 0x89, 0xd8, 0x45, 0x31,
+    ],
+};
+
+/// The code at `to` for the four stores of [`FOUR`] at `at`: the stores, the
+/// marks of the slots the 128 bytes at `rbx` lie in (four, or five where the
+/// table does not begin on a slot) and of their chunks, back to the `mov`
+/// after them. Nothing is marked unless all 128 bytes lie in the heap.
+/// `None` if `store` is not those four stores.
+fn stub_four(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
+    if store != &FOUR.bytes[FOUR.store..FOUR.store + FOUR.len] {
+        return None;
+    }
+    // What is done when the table is in the heap; rax its offset there, rdx
+    // the cells.
+    let mut mark: Vec<u8> = Vec::new();
+    mark.extend([0x4c, 0x8d, 0x40, 0x7f]); // lea r8, [rax+7Fh]: its last byte
+    mark.extend([0x48, 0xc1, 0xe8, 0x05]); // shr rax, 5: the first slot
+    mark.extend([0x49, 0xc1, 0xe8, 0x05]); // shr r8, 5: the last
+    mark.extend([0x48, 0x8b, 0x4a, 0x10]); // mov rcx, [rdx+16]
+    mark.extend([0xc7, 0x04, 0x01, 0x01, 0x01, 0x01, 0x01]); // mov dword [rcx+rax], 01010101h
+    mark.extend([0x42, 0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+r8], 1
+    mark.extend([0x48, 0x8b, 0x4a, 0x18]); // mov rcx, [rdx+24]
+    mark.extend([0x48, 0xc1, 0xe8, 0x07]); // shr rax, 7: the first slot's chunk
+    mark.extend([0x49, 0xc1, 0xe8, 0x07]); // shr r8, 7: the last's
+    mark.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
+    mark.extend([0x42, 0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+r8], 1
+    let mut out = store.to_vec();
+    out.extend([0x50, 0x52, 0x51, 0x41, 0x50]); // push rax ; push rdx ; push rcx ; push r8
+    out.extend([0x48, 0xba]); // mov rdx, marks
+    out.extend((marks as u64).to_le_bytes());
+    out.extend([0x48, 0x89, 0xd8]); // mov rax, rbx
+    out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
+    out.extend([0x48, 0x8b, 0x4a, 0x08]); // mov rcx, [rdx+8]
+    out.extend([0x48, 0x29, 0xc1]); // sub rcx, rax: the heap's bytes from the table on
+    out.extend([0x76, mark.len() as u8 + 9]); // jbe past the marks: not in the heap
+    out.extend([0x48, 0x81, 0xf9, 0x80, 0x00, 0x00, 0x00]); // cmp rcx, 80h
+    out.extend([0x72, mark.len() as u8]); // jb past the marks: not whole in it
+    out.extend(mark);
+    out.extend([0x41, 0x58, 0x59, 0x5a, 0x58]); // pop r8 ; pop rcx ; pop rdx ; pop rax
+    let back = crate::console_insn::jump(to + out.len(), at + store.len())?;
+    out.extend(back);
+    Some(out)
+}
+
 /// `lea rax, [base+index]` for a `vmovups [base+index], ymm0` (VEX, ModRM
 /// 04h with a SIB byte, no displacement, the stack pointer not its base):
 /// `None` for another form.
@@ -84,6 +151,9 @@ fn lea_of(store: &[u8]) -> Option<[u8; 4]> {
 /// The code at `to` for the store `store` at `at`: the store, the marks, back
 /// to `at + store.len()`.
 fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
+    if let Some(four) = stub_four(store, at, to, marks) {
+        return Some(four);
+    }
     let lea = lea_of(store)?;
     let mut out = store.to_vec();
     out.push(0x50); // push rax
@@ -296,6 +366,103 @@ mod tests {
                 assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
                 drop(marks);
             }
+        }
+    }
+
+    /// [`FOUR`]'s window in code of a test's, twice, one copy hooked, both
+    /// run: the four records are stored as before, and their slots and
+    /// chunks are marked when the whole table is in the heap, not otherwise.
+    #[test]
+    fn the_four_stores_at_once_store_and_mark_their_slots() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        // fn(table: rcx, records: rdx) -> rax: the table, as the window leaves rbx.
+        let mut code: Vec<u8> = vec![0x53, 0x41, 0x54]; // push rbx ; push r12
+        code.extend([0x48, 0x89, 0xcb, 0x49, 0x89, 0xd4]); // mov rbx, rcx ; mov r12, rdx
+        code.extend([0xc4, 0xc1, 0x7c, 0x10, 0x04, 0x24]); // vmovups ymm0, [r12]
+        code.extend([0xc4, 0xc1, 0x7c, 0x10, 0x4c, 0x24, 0x20]); // ymm1, [r12+20h]
+        code.extend([0xc4, 0xc1, 0x7c, 0x10, 0x54, 0x24, 0x40]); // ymm2, [r12+40h]
+        let at = code.len();
+        code.extend(FOUR.bytes);
+        code.push(0xc9); // (xor r9d, r9d, whole)
+        code.extend([0x48, 0x89, 0xd8]); // mov rax, rbx
+        code.extend([0x41, 0x5c, 0x5b]); // pop r12 ; pop rbx
+        code.extend([0xc5, 0xf8, 0x77, 0xc3]); // vzeroupper ; ret
+        type F = unsafe extern "system" fn(*mut u8, *const u8) -> *mut u8;
+        // SAFETY: fresh memory for code and data, one copy changed before it runs.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(place, 0);
+            let (plain, hooked) = (place + 0x100 - at, place + 0x1100 - at);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), plain as *mut u8, code.len());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), hooked as *mut u8, code.len());
+            let heap = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            let (mut slots, mut chunks) = (vec![0u8; 0x8000 / 32], vec![0u8; 0x8000 / 32 / 128]);
+            let marks = Box::new(Marks { start: heap as u64 + 0x2000, len: 0x8000, slots: slots.as_mut_ptr(), chunks: chunks.as_mut_ptr() });
+            let mine = [Site { window: 0x1100, ..FOUR }];
+            assert_eq!(apply(place, 0x10000, &raw const *marks as usize, &mine), [Hooked::Done]);
+            let patched = std::slice::from_raw_parts((place + 0x1100 + FOUR.store) as *const u8, FOUR.len);
+            assert_eq!(patched[0], 0xe9);
+            assert!(patched[5..].iter().all(|&b| b == 0x90));
+            // (The load before the span and the movs after it: as they were.)
+            assert_eq!(std::slice::from_raw_parts((place + 0x1100) as *const u8, FOUR.store), &FOUR.bytes[..FOUR.store]);
+            let (plain, hooked): (F, F) = (std::mem::transmute::<usize, F>(plain), std::mem::transmute::<usize, F>(hooked));
+            let records: [u8; 128] = std::array::from_fn(|k| k as u8 ^ 0x5a);
+            let marked = |slots: &[u8]| slots.iter().enumerate().filter(|(_, b)| **b != 0).map(|(n, _)| n).collect::<Vec<_>>();
+            // In the heap, on a slot, across two chunks: slots 126 to 129.
+            let table = heap.add(0x2000 + 126 * 32);
+            assert_eq!(plain(table.add(0x4000), records.as_ptr()), table.add(0x4000));
+            assert_eq!(hooked(table, records.as_ptr()), table, "the register the window leaves");
+            assert_eq!(std::slice::from_raw_parts(table, 128), &records);
+            assert_eq!(std::slice::from_raw_parts(table.add(0x4000), 128), &records);
+            assert_eq!(marked(&slots), [126, 127, 128, 129]);
+            assert_eq!(marked(&chunks), [0, 1]);
+            // Not on a slot: the five it lies in.
+            slots.fill(0);
+            chunks.fill(0);
+            hooked(heap.add(0x2000 + 8 * 32 + 16), records.as_ptr());
+            assert_eq!(marked(&slots), [8, 9, 10, 11, 12]);
+            assert_eq!(marked(&chunks), [0]);
+            // The heap's last four slots: marked; a table that ends past it, one
+            // before it, one after it: stored, not marked.
+            slots.fill(0);
+            chunks.fill(0);
+            hooked(heap.add(0x2000 + 0x8000 - 128), records.as_ptr());
+            assert_eq!(marked(&slots), [1020, 1021, 1022, 1023]);
+            assert_eq!(marked(&chunks), [7]);
+            slots.fill(0);
+            chunks.fill(0);
+            for outside in [0x2000 + 0x8000 - 96, 0x2000 - 32, 0x1000, 0x2000 + 0x8000, 0xc000] {
+                let table = heap.add(outside);
+                std::ptr::write_bytes(table, 0, 128);
+                hooked(table, records.as_ptr());
+                assert_eq!(std::slice::from_raw_parts(table, 128), &records, "{outside:#x}");
+                assert!(slots.iter().chain(&chunks).all(|&b| b == 0), "{outside:#x}");
+            }
+            drop(marks);
+        }
+    }
+
+    /// The game's own file (`VICTORY_TITLE_EXE`, its path) has the windows of
+    /// [`SITES`] and of [`FOUR`] where the tables say. Run by hand:
+    /// `cargo test -p victory-loader --lib the_game_file_has -- --ignored`.
+    #[test]
+    #[ignore]
+    fn the_game_file_has_the_sites_windows() {
+        let path = std::env::var("VICTORY_TITLE_EXE").expect("VICTORY_TITLE_EXE: the path of game_scarlett_master.exe");
+        let file = std::fs::read(path).unwrap();
+        let word = |at: usize, n: usize| file[at..at + n].iter().rev().fold(0usize, |v, &b| v << 8 | usize::from(b));
+        let pe = word(0x3c, 4);
+        let (sections, optional) = (word(pe + 6, 2), word(pe + 20, 2));
+        // A place of the image in the file, by the section it lies in.
+        let at = |rva: usize| {
+            (0..sections).map(|n| pe + 24 + optional + 40 * n).find_map(|s| {
+                let (size, start, raw_size, raw) = (word(s + 8, 4), word(s + 12, 4), word(s + 16, 4), word(s + 20, 4));
+                (start <= rva && rva < start + size.min(raw_size)).then(|| raw + rva - start)
+            })
+        };
+        for site in SITES.iter().chain([&FOUR]) {
+            let there = at(site.window).unwrap();
+            assert_eq!(&file[there..there + site.bytes.len()], site.bytes, "title+{:#x}", site.window);
         }
     }
 

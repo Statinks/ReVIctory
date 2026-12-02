@@ -793,6 +793,13 @@ impl<T> HeapRanges<T> {
         self.pos.get(slot as usize).is_some_and(|&p| p != Self::ABSENT)
     }
 
+    /// What is kept of `slot`.
+    fn get(&self, slot: u32) -> Option<(&T, u64, u64)> {
+        let p = *self.pos.get(slot as usize)?;
+        let (_, value, from, to) = self.dense.get(p as usize)?;
+        Some((value, *from, *to))
+    }
+
     fn clear(&mut self) {
         for &(slot, _, _, _) in &self.dense {
             self.pos[slot as usize] = Self::ABSENT;
@@ -892,6 +899,11 @@ mod heap_range_tests {
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
         }
         assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
+        // What is kept of a slot, by its number (`crate::heap_told`'s check
+        // compares it with what a look finds): slot 6 was looked at in pass 6.
+        assert_eq!(ranges.get(6), Some((&(), 6, 6)));
+        assert_eq!(ranges.get(7), None);
+        assert_eq!(ranges.get(SLOTS * 2), None);
         ranges.set(3, None);
         assert!(!ranges.has(3));
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
@@ -1515,9 +1527,53 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     HEAP_BUFFER_LOOKED[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    /// The title's heap, for the threads that look.
+    struct Shared<'a>(&'a crate::descriptor::Heap);
+    // SAFETY: a heap is free-threaded (its methods are called by any thread of
+    // the title's), and it lives until all of them have looked.
+    unsafe impl Sync for Shared<'_> {}
+    impl Shared<'_> {
+        fn handle(&self, index: u32) -> Option<u64> {
+            self.0.handle(index)
+        }
+    }
+    let heap = Shared(heap);
+    // (`crate::heap_told`: only the slots told of, and those of this pass's
+    // part that have no range, lie in a table or are not made from their
+    // live record any more; every so many passes all of another part too,
+    // to compare.)
+    let told = !all && heap_spread() && crate::heap_told::on();
+    let check = if told { crate::heap_told::check_part(*passes, crate::heap_told::check_every(), HEAP_ROUND) } else { None };
+    let checked = |index: u32| check.is_some_and(|part| u64::from(index) % HEAP_ROUND == part);
+    // Whether a slot is one a pass told only leaves alone.
+    let vouched = |ranges: &HeapRanges<_>, index: u32| {
+        ranges.has(index)
+            && !host.copied_tabled(index, frame)
+            && heap.handle(index).is_some_and(|handle| {
+                // SAFETY: the handle is a descriptor slot in title memory
+                // (as `HostHeap::mirror` reads it).
+                host.made_from(index, unsafe { (handle as *const [u32; 3]).read_unaligned() })
+            })
+    };
+    // (In order: `Slots::take`.)
+    let told_of = if check.is_some() { changed.clone() } else { Vec::new() };
     let slots = if all {
         ranges.clear();
         host.buffer_slots()
+    } else if told {
+        let part = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>((*passes % HEAP_ROUND) as u32);
+        let (mut slots, left) = crate::heap_told::pick(part, |index| vouched(ranges, index));
+        crate::heap_told::passed(left, slots.len() as u64);
+        slots.extend(changed);
+        if let Some(part) = check {
+            // All of the part checked, and what was kept stays to compare with.
+            let part = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part as u32);
+            crate::heap_told::checking(part.len() as u64);
+            slots.extend(part);
+            slots.sort_unstable();
+            slots.dedup();
+        }
+        slots
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
@@ -1535,17 +1591,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
     let mut unordered = Vec::new();
-    /// The title's heap, for the threads that look.
-    struct Shared<'a>(&'a crate::descriptor::Heap);
-    // SAFETY: a heap is free-threaded (its methods are called by any thread of
-    // the title's), and it lives until all of them have looked.
-    unsafe impl Sync for Shared<'_> {}
-    impl Shared<'_> {
-        fn handle(&self, index: u32) -> Option<u64> {
-            self.0.handle(index)
-        }
-    }
-    let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
     let look = |index: u32| {
@@ -1582,9 +1627,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             let mut looked = Vec::new();
             crate::shadow::with_held_scope(|| {
                 for &index in parts[n] {
+                    // (Asked before the look, which may make the slot.)
+                    let quiet = checked(index) && vouched(ranges_ref, index);
                     let res = look(index);
                     if res.is_some() || ranges_ref.has(index) {
-                        looked.push((index, res));
+                        looked.push((index, res, quiet));
                     }
                 }
             });
@@ -1607,7 +1654,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
         crate::host::log_removal_context();
     }
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+    for (index, shows, quiet) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+        if checked(index) && told_of.binary_search(&index).is_err() {
+            let id = |shadow: &std::sync::Arc<crate::shadow::Shadow>| std::sync::Arc::as_ptr(shadow) as usize;
+            let kept = ranges.get(index).map(|(shadow, from, to)| (id(shadow), from, to));
+            let now = shows.as_ref().map(|((shadow, from, to), _)| (id(shadow), *from, *to));
+            crate::heap_told::found(index, crate::heap_told::verdict(kept, now, quiet), || {
+                let view = heap.handle(index).and_then(crate::descriptor::view).map(|v| format!("{v:?}"));
+                format!(
+                    "kept {:x?}, found {:x?} (copy, from, to), in a table {}, its view {}",
+                    kept,
+                    now,
+                    host.copied_tabled(index, frame),
+                    view.map_or_else(|| "none".into(), |v| v.chars().take(200).collect::<String>())
+                )
+            });
+        }
         let range = shows.map(|(range, written)| {
             if written {
                 unordered.push(range.clone());
