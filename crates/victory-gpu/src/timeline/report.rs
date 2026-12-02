@@ -84,6 +84,21 @@ impl Threads {
     }
 }
 
+impl Threads {
+    /// The `n` threads without a name that ran most between `self` and
+    /// `after` (the title's own and the driver's have none; ours have).
+    pub(super) fn busiest_unnamed(&self, after: &Threads, n: usize) -> Vec<u32> {
+        let mut ran: Vec<(u64, u32)> = after
+            .all
+            .iter()
+            .filter(|(_, t)| t.1.is_empty())
+            .filter_map(|(&id, t)| Some((t.0.checked_sub(self.all.get(&id)?.0).filter(|&c| c > 0)?, id)))
+            .collect();
+        ran.sort_unstable_by_key(|r| std::cmp::Reverse(*r));
+        ran.into_iter().take(n).map(|r| r.1).collect()
+    }
+}
+
 /// Names of addresses.
 pub(super) struct Names {
     known: HashMap<usize, String>,
@@ -657,6 +672,67 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     for (site, (sum, n)) in calls.into_iter().take(25) {
         let _ = writeln!(text, "  {:7.2} ms in {:7.1}  {site}", ms(sum) / frames, n as f64 / frames);
     }
+
+    // Samples: where each sampled thread was while in no wait seen here.
+    let mut sampled: BTreeMap<u32, Vec<&Event>> = BTreeMap::new();
+    for e in trace.events.iter().filter(|e| matches!(e.kind, Kind::Sample) && e.t0 >= start && e.t0 < stop) {
+        sampled.entry(e.thread).or_default().push(e);
+    }
+    let mut sampled: Vec<(u32, Vec<&Event>, Vec<&Event>)> = sampled
+        .into_iter()
+        .map(|(thread, all)| {
+            let waits = trace.waits.get(&thread).map_or(&[][..], |w| w);
+            // By their ends: the first that ends after the sample holds it, or none does.
+            let awake =
+                all.iter().copied().filter(|e| waits.get(waits.partition_point(|w| w.t1 <= e.t0)).is_none_or(|w| w.t0 > e.t0)).collect();
+            (thread, all, awake)
+        })
+        .collect();
+    sampled.sort_by_key(|s| std::cmp::Reverse(s.2.len()));
+    let _ = writeln!(
+        text,
+        "
+samples: where each sampled thread was when in no wait seen here (running, or ready to), in shares of those samples"
+    );
+    let top = |counts: HashMap<String, usize>, of: usize, n: usize| -> String {
+        let mut counts: Vec<(String, usize)> = counts.into_iter().collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let parts: Vec<String> =
+            counts.into_iter().take(n).map(|(what, c)| format!("{:.1}% {what}", c as f64 * 100.0 / of.max(1) as f64)).collect();
+        parts.join(", ")
+    };
+    for (thread, all, awake) in sampled {
+        let _ = writeln!(
+            text,
+            "  {}: {} samples, {} in no wait ({:.0}%)",
+            label(thread),
+            all.len(),
+            awake.len(),
+            awake.len() as f64 * 100.0 / all.len().max(1) as f64
+        );
+        let (mut modules, mut pages, mut places, mut callers): (HashMap<String, usize>, HashMap<String, usize>, HashMap<String, usize>, HashMap<String, usize>) =
+            Default::default();
+        for e in &awake {
+            let (file, at, ours) = Names::module(e.a as usize);
+            let file = file.strip_suffix(".dll").unwrap_or(&file).to_string();
+            *modules.entry(file.clone()).or_default() += 1;
+            *places.entry(names.of(e.a as usize)).or_default() += 1;
+            if !ours {
+                *pages.entry(format!("{file}+{:#x}", at & !0xfff)).or_default() += 1;
+            }
+            // Under code that is not the title's own: who called it.
+            if let Some(stack) = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s))
+                && (ours || file.starts_with("ntdll") || file.to_ascii_lowercase().starts_with("kernel"))
+            {
+                *callers.entry(format!("{} < {}", names.of(e.a as usize), names.site(stack))).or_default() += 1;
+            }
+        }
+        let n = awake.len();
+        let _ = writeln!(text, "    by module: {}", top(modules, n, 6));
+        let _ = writeln!(text, "    by 4 KiB of code: {}", top(pages, n, 10));
+        let _ = writeln!(text, "    by instruction: {}", top(places, n, 10));
+        let _ = writeln!(text, "    in the system's or our code, called from: {}", top(callers, n, 8));
+    }
     text
 }
 
@@ -816,6 +892,19 @@ mod tests {
     /// The present's thread waited for the title's, which waited for the
     /// relay, which waited for the card, whose submission a third thread
     /// sent: the chain goes back through all of them, end to end.
+    #[test]
+    fn the_busiest_threads_without_a_name_are_picked() {
+        let at = |cycles: &[(u32, u64, &str)]| Threads {
+            all: cycles.iter().map(|&(id, c, name)| (id, (c, name.to_string(), 0))).collect(),
+            ..Default::default()
+        };
+        let before = at(&[(1, 100, ""), (2, 100, ""), (3, 100, "victory-submit"), (4, 100, "")]);
+        // 5 began since (nothing to compare with), 4 did not run, 3 has a name of ours.
+        let after = at(&[(1, 150, ""), (2, 900, ""), (3, 5000, "victory-submit"), (4, 100, ""), (5, 700, "")]);
+        assert_eq!(before.busiest_unnamed(&after, 10), vec![2, 1]);
+        assert_eq!(before.busiest_unnamed(&after, 1), vec![2]);
+    }
+
     #[test]
     fn a_chain_goes_back_through_who_woke_whom_and_the_card() {
         let events = vec![

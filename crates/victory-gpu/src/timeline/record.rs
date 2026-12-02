@@ -60,7 +60,7 @@ struct Slot {
 
 /// Events kept, and stacks.
 const EVENTS: usize = 1 << 20;
-const STACKS: usize = 1 << 16;
+const STACKS: usize = 1 << 17;
 /// Return addresses of a stack.
 pub(super) const DEPTH: usize = 14;
 
@@ -350,9 +350,16 @@ pub(crate) fn title_thread() {
     }
 }
 
+/// Threads besides the title's submitting ones that are sampled: those
+/// without a name of ours (the title's own, the driver's) that ran most in
+/// the recording's first 60 ms.
+const MORE: usize = 10;
+
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
-/// on a value in memory has no event of its own).
+/// on a value in memory has no event of its own). And every half of one, once
+/// they are picked, where the busiest threads without a name of ours are
+/// ([`MORE`]): what the title's own threads spend their time in.
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
@@ -363,9 +370,24 @@ fn sample() {
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
+    // No thread is held while these are taken (they allocate and lock).
+    let first = super::report::Threads::now();
+    let pick_at = ticks() + frequency() * 60 / 1000;
+    let mut more: Option<Vec<u32>> = None;
     while on() {
-        for place in &TITLES {
-            let id = place.load(Ordering::Relaxed);
+        if more.is_none() && ticks() >= pick_at {
+            more = Some(first.busiest_unnamed(&super::report::Threads::now(), MORE));
+        }
+        let mut ids = [0u32; 4 + MORE];
+        for (id, place) in ids.iter_mut().zip(&TITLES) {
+            *id = place.load(Ordering::Relaxed);
+        }
+        for (i, &id) in more.iter().flatten().enumerate().take(MORE) {
+            if !ids[..4].contains(&id) {
+                ids[4 + i] = id;
+            }
+        }
+        for id in ids {
             if id == 0 {
                 continue;
             }
@@ -413,7 +435,7 @@ fn sample() {
             }
             put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
         }
-        let until = ticks() + frequency() / 4000;
+        let until = ticks() + frequency() / if more.as_ref().is_some_and(|m| !m.is_empty()) { 2000 } else { 4000 };
         while ticks() < until {
             std::hint::spin_loop();
         }
