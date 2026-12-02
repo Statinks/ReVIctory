@@ -2232,6 +2232,7 @@ pub(crate) fn in_place_written(spans: &[(usize, usize)]) {
 pub(crate) fn kinds_line(frames: f64) {
     let k: Vec<f64> = KINDS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let (quick, walked) = crate::watch::quick_counts();
+    let (blocks, blocks_on) = crate::watch::note_blocks_counts();
     let soft = crate::watch::soft_known_counts().map(|n| n as f64 / frames);
     let mb = |v: f64| v / (1 << 20) as f64;
     let ms = |v: f64| v / 1000.0;
@@ -2239,7 +2240,8 @@ pub(crate) fn kinds_line(frames: f64) {
         "copies by kind per frame (threads' sum): in the card's memory {:.1} MB {:.2} ms, title buffers in the PC's memory {:.1} MB \
          {:.2} ms, windows outside buffers {:.1} MB {:.2} ms; of the last two {:.1} MB {:.2} ms could be in place (never written by \
          shaders, not view memory: VICTORY_INPLACE={}); title memory in place written by shaders, noted at landing: {:.1} MB in {:.1} \
-         ranges; refreshes found to copy nothing: {:.0} said at once, {:.0} walked page by page (VICTORY_QUICK_CLEAN); of ranges the runtime's          table shows in part, {:.0} known by their bits (VICTORY_SOFT_KNOWN) and {:.0} asked about: {:.0} too long, {:.0} with a table \
+         ranges; refreshes found to copy nothing: {:.0} said at once, {:.0} walked page by page (VICTORY_QUICK_CLEAN; of those walks {:.0} answered \
+         by the buckets alone, {:.0} buckets passed over, {:.0} runs walked, VICTORY_NOTE_BLOCKS is {}); of ranges the runtime's          table shows in part, {:.0} known by their bits (VICTORY_SOFT_KNOWN) and {:.0} asked about: {:.0} too long, {:.0} with a table \
          page not settled, {:.0} with another block not known by its bit, {:.0} noted after, {:.0} stamped after",
         mb(k[0]),
         ms(k[1]),
@@ -2254,6 +2256,10 @@ pub(crate) fn kinds_line(frames: f64) {
         k[9],
         quick as f64 / frames,
         walked as f64 / frames,
+        blocks[0] as f64 / frames,
+        blocks[1] as f64 / frames,
+        blocks[2] as f64 / frames,
+        if blocks_on { "on" } else { "off" },
         soft[0],
         soft[1..].iter().sum::<f64>(),
         soft[1],
