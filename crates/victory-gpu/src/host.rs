@@ -12409,6 +12409,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if presented {
                 crate::hitch::presented();
+                crate::bench::shown();
             }
             if !presented { return None; }
             #[cfg(feature = "diagnostics")]

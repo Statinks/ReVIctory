@@ -390,6 +390,9 @@ struct Raw {
     label: String,
     /// Present intervals, ms, in order.
     frames: Vec<f32>,
+    /// The host's Present intervals over the same time, ms, in order (what the
+    /// screen got: the host plays the title's frames on its own thread).
+    shown: Vec<f32>,
     draws: u64,
     landing_us: u64,
     asking_ns: u64,
@@ -411,6 +414,12 @@ struct Summary {
     draws: f64,
     landing: f64,
     asking: f64,
+    /// Of the host's Present intervals: p90, p99, ms; percent over 50 ms;
+    /// mean change from one to the next, ms.
+    shown_p90: f64,
+    shown_p99: f64,
+    shown_over50: f64,
+    shown_change: f64,
     ab_bits: u32,
     live: String,
 }
@@ -427,6 +436,16 @@ fn summarize(raw: &Raw) -> Summary {
     let mut sorted = raw.frames.clone();
     sorted.sort_by(f32::total_cmp);
     let at = |i: usize| sorted.get(i.min(n.saturating_sub(1))).map_or(0.0, |&f| f64::from(f));
+    let m = raw.shown.len();
+    let mut shown = raw.shown.clone();
+    shown.sort_by(f32::total_cmp);
+    let shown_at = |i: usize| shown.get(i.min(m.saturating_sub(1))).map_or(0.0, |&f| f64::from(f));
+    let shown_change = if m > 1 {
+        raw.shown.windows(2).map(|w| f64::from((w[1] - w[0]).abs())).sum::<f64>() / (m - 1) as f64
+    } else {
+        0.0
+    };
+    let shown_over50 = if m == 0 { 0.0 } else { 100.0 * raw.shown.iter().filter(|&&f| f > 50.0).count() as f64 / m as f64 };
     Summary {
         label: raw.label.clone(),
         frames: n,
@@ -440,19 +459,23 @@ fn summarize(raw: &Raw) -> Summary {
         draws: per(raw.draws as f64),
         landing: per(raw.landing_us as f64 / 1000.0),
         asking: per(raw.asking_ns as f64 / 1e6),
+        shown_p90: shown_at(m * 9 / 10),
+        shown_p99: shown_at(m * 99 / 100),
+        shown_over50,
+        shown_change,
         ab_bits: raw.ab_bits,
         live: raw.live.clone(),
     }
 }
 
 const CSV_HEADER: &str =
-    "run,label,frames,seconds,mean_ms,median_ms,p90_ms,p99_ms,over50_pct,change_ms,draws,landing_ms,asking_ms,ab_bits,live";
+    "run,label,frames,seconds,mean_ms,median_ms,p90_ms,p99_ms,over50_pct,change_ms,draws,landing_ms,asking_ms,shown_p90_ms,shown_p99_ms,shown_over50_pct,shown_change_ms,ab_bits,live";
 
 impl Summary {
     /// One line of `key=value`.
     fn line(&self) -> String {
         format!(
-            "label={} frames={} seconds={:.1} mean={:.2} median={:.2} p90={:.2} p99={:.2} over50={:.2} change={:.2} draws={:.0} landing={:.2} asking={:.2} ab={} live={}",
+            "label={} frames={} seconds={:.1} mean={:.2} median={:.2} p90={:.2} p99={:.2} over50={:.2} change={:.2} draws={:.0} landing={:.2} asking={:.2} shown_p90={:.2} shown_p99={:.2} shown_over50={:.2} shown_change={:.2} ab={} live={}",
             self.label,
             self.frames,
             self.seconds,
@@ -465,6 +488,10 @@ impl Summary {
             self.draws,
             self.landing,
             self.asking,
+            self.shown_p90,
+            self.shown_p99,
+            self.shown_over50,
+            self.shown_change,
             self.ab_bits,
             if self.live.is_empty() { "-" } else { &self.live },
         )
@@ -472,7 +499,7 @@ impl Summary {
 
     fn csv(&self, run: &str) -> String {
         format!(
-            "{run},{},{},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.1},{:.3},{:.3},{},{}",
+            "{run},{},{},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.1},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{}",
             self.label,
             self.frames,
             self.seconds,
@@ -485,6 +512,10 @@ impl Summary {
             self.draws,
             self.landing,
             self.asking,
+            self.shown_p90,
+            self.shown_p99,
+            self.shown_over50,
+            self.shown_change,
             self.ab_bits,
             self.live,
         )
@@ -620,6 +651,10 @@ impl Bench {
                 && !*paused
                 && now - open.began > self.skip
             {
+                if open.raw.frames.is_empty() {
+                    // The host's intervals from here on are this segment's.
+                    lock(&SHOWN).1.clear();
+                }
                 open.raw.frames.push((now - then).as_secs_f32() * 1000.0);
                 open.raw.draws += counters[0].saturating_sub(was[0]);
                 open.raw.landing_us += counters[1].saturating_sub(was[1]);
@@ -663,7 +698,8 @@ impl Bench {
 
     /// Ends `open`, which the writing thread then writes.
     fn finish(&self, open: Option<Open>) {
-        let Some(open) = open else { return };
+        let Some(mut open) = open else { return };
+        open.raw.shown = std::mem::take(&mut lock(&SHOWN).1);
         self.send(Job::Segment(open.raw));
     }
 
@@ -1016,6 +1052,27 @@ fn bench() -> Option<&'static Bench> {
     })
 }
 
+/// The host's last Present, and the intervals since the open segment's first
+/// frame (kept short when none is open).
+static SHOWN: Mutex<(Option<Instant>, Vec<f32>)> = Mutex::new((None, Vec::new()));
+
+/// The host presented a frame (`crate::host`, its own thread): the interval
+/// the screen got, which is not the title's (the host plays the title's
+/// frames behind it, and may show two close together and then none).
+pub(crate) fn shown() {
+    if bench().is_none() {
+        return;
+    }
+    let now = Instant::now();
+    let mut s = lock(&SHOWN);
+    if let Some(then) = s.0.replace(now) {
+        if s.1.len() >= 1 << 20 {
+            s.1.clear();
+        }
+        s.1.push((now - then).as_secs_f32() * 1000.0);
+    }
+}
+
 /// The title's present is over (`crate::queue`'s frame end).
 pub(crate) fn presented() {
     if let Some(bench) = bench() {
@@ -1128,6 +1185,7 @@ mod tests {
         let raw = Raw {
             label: "x".into(),
             frames: vec![10.0, 20.0, 60.0, 10.0, 100.0, 20.0, 30.0, 40.0, 50.0, 10.0],
+            shown: vec![10.0, 60.0, 10.0, 60.0],
             draws: 1000,
             landing_us: 20_000,
             asking_ns: 5_000_000,
@@ -1147,6 +1205,8 @@ mod tests {
         assert!((s.draws - 100.0).abs() < 1e-9);
         assert!((s.landing - 2.0).abs() < 1e-9);
         assert!((s.asking - 0.5).abs() < 1e-9);
+        // The host's: sorted 10 10 60 60; half over 50 ms; each 50 from the last.
+        assert_eq!((s.shown_p90, s.shown_p99, s.shown_over50, s.shown_change), (60.0, 60.0, 50.0, 50.0));
         assert!(s.line().starts_with("label=x frames=10 seconds=0.3"), "{}", s.line());
         assert!(s.line().ends_with("ab=1 live=VICTORY_A:1"), "{}", s.line());
         assert_eq!(s.csv("r").split(',').count(), CSV_HEADER.split(',').count());
