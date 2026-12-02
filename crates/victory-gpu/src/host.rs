@@ -11755,6 +11755,7 @@ impl Meter {
             spans::line(frames);
             crate::shadow::back_line(frames);
             crate::shadow::kinds_line(frames);
+            crate::wincopy::line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {

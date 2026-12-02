@@ -99,6 +99,9 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// A window made over title memory a window was let go of lately
+    /// (`crate::wincopy::returning`).
+    returned: std::sync::atomic::AtomicBool,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -3738,9 +3741,48 @@ pub(crate) fn let_go_idle() {
     let idle = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: &(u64, u64), s: &Arc<Shadow>| {
         crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES) && held_by_map_alone(map, key, s)
     };
+    // Windows made again over memory let go lately stay longer, up to a
+    // bound (`VICTORY_WINDOW_KEEP_RETURNED`; not under a window budget's band
+    // or with commit short).
+    let sparing = keep == u64::MAX && crate::wincopy::keep_returned() && !crate::commit::pressed();
+    if !sparing {
+        crate::wincopy::kept(0, 0);
+    }
+    let young = |s: &Arc<Shadow>| {
+        s.returned.load(Ordering::Relaxed)
+            && !crate::host::long_ago(s.used.load(Ordering::Relaxed), crate::wincopy::RETURNED_KEEP_MS, IDLE_FRAMES)
+    };
+    // Of `eligible` (used, key, copy, bytes; oldest first), which stay.
+    let spare = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, eligible: &[(u64, (u64, u64), usize, u64)]| -> Vec<bool> {
+        let flags: Vec<(u64, bool, u64, usize)> = eligible
+            .iter()
+            .map(|&(used, key, id, len)| (used, map.get(&key).is_some_and(young), len, id))
+            .collect();
+        crate::wincopy::spared(&flags, crate::wincopy::RETURNED_MOST)
+    };
+    let eligible_of = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| -> Vec<(u64, (u64, u64), usize, u64)> {
+        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
+            .iter()
+            .filter(|(key, s)| idle(map, key, s))
+            .map(|(&key, s)| (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len))
+            .collect();
+        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+        eligible
+    };
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if !map.iter().any(|(key, s)| idle(&map, key, s)) {
+        let any = if sparing {
+            let eligible = eligible_of(&map);
+            let spared = spare(&map, &eligible);
+            if spared.iter().all(|&s| s) {
+                let bytes = eligible.iter().zip(&spared).filter(|(_, s)| **s).map(|(e, _)| e.3).sum();
+                crate::wincopy::kept(eligible.len() as u64, bytes);
+            }
+            spared.iter().any(|&s| !s)
+        } else {
+            map.iter().any(|(key, s)| idle(&map, key, s))
+        };
+        if !any {
             return;
         }
     }
@@ -3751,14 +3793,21 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
-            .iter()
-            .filter(|(key, s)| idle(&map, key, s))
-            .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
-            })
-            .collect();
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+        let mut eligible = eligible_of(&map);
+        if sparing {
+            let spared = spare(&map, &eligible);
+            let (count, bytes) = eligible
+                .iter()
+                .zip(&spared)
+                .filter(|(_, s)| **s)
+                .fold((0u64, 0u64), |(n, b), (e, _)| (n + 1, b + e.3));
+            crate::wincopy::kept(count, bytes);
+            let mut at = 0;
+            eligible.retain(|_| {
+                at += 1;
+                !spared[at - 1]
+            });
+        }
         if ruled {
             eligible.truncate(WINDOWS_A_TURN);
         }
@@ -3804,9 +3853,13 @@ pub(crate) fn let_go_idle() {
         RULED_COUNTS[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
         RULED.lock().unwrap_or_else(|e| e.into_inner()).gone.extend(gone.iter().map(|s| ((s.start, s.len), now)));
     }
+    let now = crate::host::now_ms();
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        if shadow.place.is_none() {
+            crate::wincopy::let_go(shadow.start, shadow.len, now);
+        }
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
@@ -3997,6 +4050,7 @@ impl Shadow {
             },
             card: None,
             window: false,
+            returned: Default::default(),
             changes_only: Default::default(),
             mapped: false,
             place: None,
@@ -5002,6 +5056,9 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+        if self.window && crate::wincopy::on() {
+            crate::wincopy::note_whole(self.id, from, to);
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.copy(from, to);
@@ -5166,6 +5223,18 @@ impl Shadow {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        if self.window && crate::wincopy::on() {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            for &(a, b, known) in &runs {
+                if known && crate::wincopy::sample_now() {
+                    // SAFETY: inside the mapping of the copy's CPU side,
+                    // only read; no shader's range holds it (`update_in`).
+                    let held = unsafe { std::slice::from_raw_parts(self.data.add(a - start).cast_const(), b - a) };
+                    crate::wincopy::sample(a, held);
+                }
+            }
+            crate::wincopy::note_runs(self.id, self.returned.load(Ordering::Relaxed), &runs, from, to, start, end);
+        }
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -7806,6 +7875,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let superseded = if reuse || merged { let_go_superseded(&mut map, start, len) } else { Vec::new() };
         (made, superseded)
     };
+    // Over memory a window was let go of lately: noted for the window
+    // copies' line and `VICTORY_WINDOW_KEEP_RETURNED` (`crate::wincopy`).
+    if winner.place.is_none() {
+        let longest = LONGEST_WINDOW.load(Ordering::Relaxed).max(WINDOW);
+        let back = crate::wincopy::returning(start, len, crate::host::now_ms(), longest);
+        winner.returned.store(back, Ordering::Relaxed);
+    }
     for shadow in superseded {
         WINDOW_REUSED[2].fetch_add(1, Ordering::Relaxed);
         WINDOW_REUSED[3].fetch_add(shadow.len, Ordering::Relaxed);
