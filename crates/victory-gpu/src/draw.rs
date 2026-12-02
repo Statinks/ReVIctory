@@ -499,11 +499,140 @@ pub(crate) struct State {
     /// The slots of the table being made afresh, for its template
     /// ([`State::tables`]; kept for its room).
     template_places: Vec<crate::descriptor::host::Place>,
+    /// The most runs of dynamic slots it held at once (for the next
+    /// recording's room, `VICTORY_KEEP_ROOM`).
+    dynamic_most: usize,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
         self.let_go_held();
+        if keep_room() {
+            self.give_room();
+        }
+    }
+}
+
+/// `VICTORY_KEEP_ROOM=1` (off by default; with `VICTORY_AB` or
+/// `VICTORY_LIVE` naming it, on and off while the title runs): the tables a
+/// recording fills ([`State`]'s tables made afresh and its root views'
+/// slots) do not begin empty in every recording. A state that goes leaves
+/// them, emptied, for the next recording begun ([`STATE_ROOMS`]); and its
+/// runs of dynamic slots, as room asked for once. A title list's state goes
+/// with its submission (`crate::list::detach_parts`) and the list begins
+/// its next recording with a new one, so the room goes round, not with the
+/// list. After MTrv0's fork (d72a1ed: the allocator was 13.5 % of the
+/// translating threads' time there, a fifth of it the table of tables made
+/// afresh; about 1.1 ms a frame with the host lists' part). That part, a
+/// host list's steps and tables, is here already with `VICTORY_CPU_CUTS`
+/// (`Deferred::clear_for_reuse`, kept by the list itself), and the memo of
+/// table entries with `VICTORY_MEMO_ROOMS`.
+///
+/// Nothing is done differently with it: every table is emptied before it is
+/// handed on, so nothing one recording kept is found by another; only
+/// memory moves. Switched off, the rooms kept are let go at the next reset.
+fn keep_room() -> bool {
+    crate::asked_on!("VICTORY_KEEP_ROOM")
+}
+
+/// What a recording's state leaves for the next one begun ([`keep_room`]):
+/// its tables, empty, and the runs of dynamic slots it held at most.
+#[derive(Default)]
+struct StateRoom {
+    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    dynamic: usize,
+}
+
+impl StateRoom {
+    fn is_none(&self) -> bool {
+        self.fresh_tables.capacity() == 0 && self.root_srv_slots.capacity() == 0 && self.root_uav_slots.capacity() == 0
+    }
+}
+
+/// The rooms waiting for a recording ([`keep_room`]). Lists are recorded a
+/// few dozen at a time: the rooms go round among those being recorded.
+static STATE_ROOMS: std::sync::Mutex<Vec<StateRoom>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether [`STATE_ROOMS`] may hold any (looked at with the switch off, to
+/// let them go without taking the lock at every reset).
+static STATE_ROOMS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The most rooms kept, and the most entries a kept table has room for (a
+/// recording that needed more leaves this much).
+const STATE_ROOMS_KEPT: usize = 64;
+const STATE_ROOM_MOST: usize = 4096;
+
+/// Since the start: rooms taken up by a recording, rooms left by a state,
+/// of those let go because [`STATE_ROOMS`] was full.
+static STATE_ROOM_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the translating threads' frame line ([`memo_line`]): whether the
+/// switch is on and how the rooms went round since the start.
+fn state_rooms_text() -> String {
+    let [taken, left, gone] = [0, 1, 2].map(|i| STATE_ROOM_COUNTS[i].load(Ordering::Relaxed));
+    let kept = if taken + left > 0 { STATE_ROOMS.lock().unwrap_or_else(|e| e.into_inner()).len() } else { 0 };
+    format!(
+        "recordings' tables handed on, VICTORY_KEEP_ROOM: {} (since the start {taken} rooms taken up, {left} left by a state, {gone} of them let go,          {kept} waiting)",
+        if keep_room() { "on" } else { "off" }
+    )
+}
+
+impl State {
+    /// The state goes: its tables, emptied, are left for the next recording
+    /// ([`STATE_ROOMS`]).
+    fn give_room(&mut self) {
+        let mut room = StateRoom {
+            fresh_tables: std::mem::take(&mut self.fresh_tables),
+            root_srv_slots: std::mem::take(&mut self.root_srv_slots),
+            root_uav_slots: std::mem::take(&mut self.root_uav_slots),
+            dynamic: self.dynamic_most.min(STATE_ROOM_MOST),
+        };
+        room.fresh_tables.clear();
+        room.root_srv_slots.clear();
+        room.root_uav_slots.clear();
+        room.fresh_tables.shrink_to(STATE_ROOM_MOST);
+        room.root_srv_slots.shrink_to(STATE_ROOM_MOST);
+        room.root_uav_slots.shrink_to(STATE_ROOM_MOST);
+        if room.is_none() {
+            return;
+        }
+        STATE_ROOM_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        let mut rooms = STATE_ROOMS.lock().unwrap_or_else(|e| e.into_inner());
+        if rooms.len() < STATE_ROOMS_KEPT {
+            rooms.push(room);
+            STATE_ROOMS_HELD.store(true, Ordering::Relaxed);
+        } else {
+            drop(rooms);
+            STATE_ROOM_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A recording begins with this state, new: a room left by another is
+    /// its own from here on. Only into tables that are empty and have none.
+    fn take_room(&mut self) {
+        if self.fresh_tables.capacity() != 0 || self.root_srv_slots.capacity() != 0 || self.root_uav_slots.capacity() != 0 {
+            return;
+        }
+        let Some(room) = STATE_ROOMS.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+            return;
+        };
+        STATE_ROOM_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        debug_assert!(room.fresh_tables.is_empty() && room.root_srv_slots.is_empty() && room.root_uav_slots.is_empty());
+        self.fresh_tables = room.fresh_tables;
+        self.root_srv_slots = room.root_srv_slots;
+        self.root_uav_slots = room.root_uav_slots;
+        self.dynamic.reserve(room.dynamic);
+        self.nulled.reserve(room.dynamic);
+    }
+}
+
+/// The switch is off: the rooms kept are let go.
+fn let_go_rooms() {
+    if STATE_ROOMS_HELD.load(Ordering::Relaxed) && STATE_ROOMS_HELD.swap(false, Ordering::Relaxed) {
+        let rooms = std::mem::take(&mut *STATE_ROOMS.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(rooms);
     }
 }
 
@@ -522,6 +651,7 @@ impl State {
         crate::descriptor::host::list_views_done(self.recording);
         let started = std::time::Instant::now();
         let had = !self.nulled.is_empty() || !self.held.is_empty();
+        self.dynamic_most = self.dynamic_most.max(self.dynamic.len());
         let nulled = std::mem::take(&mut self.nulled);
         let dynamic = std::mem::take(&mut self.dynamic);
         let held = std::mem::take(&mut self.held);
@@ -1779,6 +1909,12 @@ impl State {
             self.entries_ready = entries;
         }
         self.pipeline = pipeline as usize;
+        // (`VICTORY_KEEP_ROOM`: tables a state that went left, emptied.)
+        if keep_room() {
+            self.take_room();
+        } else {
+            let_go_rooms();
+        }
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -5220,6 +5356,7 @@ impl State {
         stores: bool,
         tested_depth: usize,
         now: &mut MemoStamp,
+        read: &mut u64,
     ) {
         // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -5232,7 +5369,7 @@ impl State {
         if !(kept && kind == ResourceType::Cbv)
             && entry_quick
             && host.made_from(index, words)
-            && let Some(texture) = self.entry_done(*now, kind, words, stores, tested_depth)
+            && let Some(texture) = self.entry_done(now.for_kind(kind, *read), kind, words, stores, tested_depth)
         {
             host.tabled_in(index, texture, frame);
             return;
@@ -5250,6 +5387,7 @@ impl State {
             }
             self.entry_readable(list, kind, handle, words, &view);
             now.epoch = list.epoch();
+            *read = list.read_epoch();
             now.copies = crate::shadow::copies_changed();
             // Up to date by this draw: not the texture pass's to make.
             host.tabled_in(index, crate::descriptor::host::is_texture_view(&view), frame);
@@ -5396,10 +5534,26 @@ impl State {
         Some(texture)
     }
 
+    /// [`readable`] for the shader-resource view at `handle` in a table this
+    /// list made already, unless the list went through that record for the
+    /// same reader with nothing changed since, wherever the record lay then
+    /// ([`State::entry_done`]; `VICTORY_DRAW_CACHES`).
+    fn srv_ready(&mut self, list: &HostList, handle: u64) {
+        // SAFETY: a descriptor slot in title memory.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let now = MemoStamp::now(list).for_kind(ResourceType::Srv, list.read_epoch());
+        if self.entry_done(now, ResourceType::Srv, words, STORES.get(), TESTED_DEPTH.get().0).is_some() {
+            return;
+        }
+        if let Some(view) = crate::descriptor::view(handle) {
+            self.entry_readable(list, ResourceType::Srv, handle, words, &view);
+        }
+    }
+
     fn entry_readable(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3], view: &View) {
         let tested = TESTED_DEPTH.get();
         let key = (words, kind, STORES.get(), tested.0);
-        let now = MemoStamp::now(list);
+        let now = MemoStamp::now(list).for_kind(kind, list.read_epoch());
         if memo_on()
             && let Some(&(stamp, depth, _)) = self.entries_ready.get(&key)
             && stamp == now
@@ -5420,7 +5574,7 @@ impl State {
         // came from: not kept.
         if after == words {
             let texture = crate::descriptor::host::is_texture_view(view);
-            self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }, depth, texture));
+            self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }.for_kind(kind, list.read_epoch()), depth, texture));
         }
         memo_count(Memo::Entry, false);
     }
@@ -5547,6 +5701,7 @@ impl State {
             // before.
             let cuts = crate::switch::cpu_cuts();
             let mut now = MemoStamp::now(list);
+            let mut read = list.read_epoch();
             let mut frame = now.moment >> 32;
             let mut entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
             let mut stores = STORES.get();
@@ -5561,6 +5716,7 @@ impl State {
                 if !cuts {
                     let u = &group.entries[e];
                     now = MemoStamp::now(list);
+                    read = list.read_epoch();
                     frame = now.moment >> 32;
                     entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
                     stores = STORES.get();
@@ -5576,7 +5732,7 @@ impl State {
                         continue;
                     };
                     let kept = selected_slot(&kept_mask, group.slot);
-                    self.table_entry(list, host, index, handle, u.kind, kept, frame, entry_quick, stores, tested_depth, &mut now);
+                    self.table_entry(list, host, index, handle, u.kind, kept, frame, entry_quick, stores, tested_depth, &mut now, &mut read);
                     continue;
                 }
                 if last.0 != g {
@@ -5613,6 +5769,7 @@ impl State {
                     stores,
                     tested_depth,
                     &mut now,
+                    &mut read,
                 );
             }
         }
@@ -5683,7 +5840,7 @@ impl State {
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
-                    && known.epoch == list.epoch()
+                    && known.epoch == list.read_epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -5694,8 +5851,15 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                // (A shader resource this list brought up to date already,
+                // wherever its record lies: `VICTORY_DRAW_CACHES`.)
+                let caches = crate::host::draw_caches() && memo_on();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    if caches && u.kind == ResourceType::Srv {
+                        self.srv_ready(list, handle);
+                        continue;
+                    }
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
                     }
@@ -5716,7 +5880,7 @@ impl State {
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
-                    let epoch = list.epoch();
+                    let epoch = list.read_epoch();
                     if known.epoch != epoch {
                         known.epoch = epoch;
                         known.ready.clear();
@@ -6727,7 +6891,7 @@ struct FreshTable {
     first: u32,
     /// The part of the list it was made in ([`State::part`]).
     part: u32,
-    /// The list's epoch ([`HostList::epoch`]) at which all its entries that
+    /// The list's read epoch ([`HostList::read_epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
@@ -6805,6 +6969,14 @@ struct MemoStamp {
 impl MemoStamp {
     fn now(list: &HostList) -> Self {
         MemoStamp { epoch: list.epoch(), copies: crate::shadow::copies_changed(), moment: crate::host::moment() }
+    }
+
+    /// The stamp a memo of a table entry read as `kind` goes by: for a
+    /// shader resource, with the list's read epoch `read` in place of its
+    /// epoch ([`HostList::read_epoch`], the same number unless
+    /// `VICTORY_DRAW_CACHES`).
+    fn for_kind(self, kind: ResourceType, read: u64) -> Self {
+        if kind == ResourceType::Srv { MemoStamp { epoch: read, ..self } } else { self }
     }
 }
 
@@ -7053,7 +7225,7 @@ pub(crate) fn memo_line(frames: f64) -> String {
         .collect();
     let tables = TABLE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     format!(
-        "{}{}; tables made afresh {:.0}, found made in their list {:.0}, from a template {:.0}, title slots copied from the mirror cache {:.0} (VICTORY_MIRROR_CACHE), with constant buffers kept direct at the title's slots {:.0} ({}) (none: no shape/none yet/not fitting/slot not keepable/records changed/refused {}; list views full {}) (VICTORY_TABLE_TEMPLATES: {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
+        "{}{}; tables made afresh {:.0}, found made in their list {:.0}, from a template {:.0}, title slots copied from the mirror cache {:.0} (VICTORY_MIRROR_CACHE), with constant buffers kept direct at the title's slots {:.0} ({}) (none: no shape/none yet/not fitting/slot not keepable/records changed/refused {}; list views full {}) (VICTORY_TABLE_TEMPLATES: {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms); shader resources' readiness kept over first reads, VICTORY_DRAW_CACHES: {}; {}",
         parts.join(", "),
         if memo_on() { "" } else { " (off: all done again)" },
         tables[0] as f64 / frames,
@@ -7072,7 +7244,9 @@ pub(crate) fn memo_line(frames: f64) -> String {
         crate::descriptor::host::views_full(),
         if crate::descriptor::host::table_templates() { "on" } else { "off" },
         if crate::descriptor::host::list_holds() { "on" } else { "off" },
-        LET_GO_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+        LET_GO_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames,
+        if crate::host::draw_caches() { "on" } else { "off" },
+        state_rooms_text()
     )
 }
 
@@ -7183,7 +7357,7 @@ fn listed_ready(
     let was = (listed.ready, listed.tabled);
     if let Some(kind) = kind {
         let tested = TESTED_DEPTH.get();
-        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+        if kind == ResourceType::Srv && listed.ready.0 == list.read_epoch() && listed.ready.1 == tested.0 {
             if listed.ready.2 {
                 TESTED_DEPTH.set((tested.0, true));
             }
@@ -7193,7 +7367,7 @@ fn listed_ready(
             let depth = TESTED_DEPTH.get().1;
             TESTED_DEPTH.set((tested.0, tested.1 || depth));
             if kind == ResourceType::Srv {
-                listed.ready = (list.epoch(), tested.0, depth);
+                listed.ready = (list.read_epoch(), tested.0, depth);
             }
         }
     }
@@ -7913,4 +8087,54 @@ mod memo_tests {
 /// `VICTORY_CBV_DIRECT`).
 fn cbv_direct() -> bool {
     crate::toggled!("VICTORY_CBV_DIRECT")
+}
+
+#[cfg(test)]
+mod keep_room_tests {
+    use super::{FreshTable, STATE_ROOM_MOST, STATE_ROOMS, State, StateRoom};
+
+    /// What a state that goes leaves is empty and has its memory; a state
+    /// that takes it up has room without asking and finds nothing in it; one
+    /// with room of its own takes none; a huge recording leaves no more than
+    /// the most kept; a state that had nothing leaves nothing; switched off,
+    /// the rooms kept are let go. (One test: the rooms are the process's.)
+    #[test]
+    fn a_states_room_is_empty_and_goes_to_the_next_recording() {
+        // (The switch is off in tests: nothing else gives or takes rooms.)
+        STATE_ROOMS.lock().unwrap().clear();
+        let mut first = State::default();
+        for i in 0..3 * STATE_ROOM_MOST as u64 {
+            first.fresh_tables.insert((i, 4, i), FreshTable { first: 7, part: 0, epoch: 9, ready: vec![((1, 2, false, 0), true)] });
+        }
+        first.root_srv_slots.insert((1, 2), (3, None));
+        first.dynamic_most = 20;
+        first.give_room();
+        assert!(first.fresh_tables.is_empty() && first.fresh_tables.capacity() == 0);
+        assert_eq!(STATE_ROOMS.lock().unwrap().len(), 1);
+        let mut busy = State::default();
+        busy.fresh_tables.insert((1, 1, 1), FreshTable { first: 1, part: 0, epoch: 1, ready: Vec::new() });
+        busy.take_room();
+        assert_eq!(STATE_ROOMS.lock().unwrap().len(), 1, "a state with tables of its own takes none");
+        let mut next = State::default();
+        next.take_room();
+        assert!(next.fresh_tables.is_empty() && next.root_srv_slots.is_empty() && next.root_uav_slots.is_empty());
+        assert!(next.fresh_tables.capacity() >= STATE_ROOM_MOST && next.fresh_tables.capacity() < 3 * STATE_ROOM_MOST, "{}", next.fresh_tables.capacity());
+        assert!(next.root_srv_slots.capacity() >= 1 && next.dynamic.capacity() >= 20);
+        assert!(next.fresh_tables.get(&(5, 4, 5)).is_none(), "nothing one recording kept is found by another");
+        // A state that had nothing leaves nothing.
+        let mut none = State::default();
+        none.give_room();
+        assert!(StateRoom::default().is_none());
+        assert!(STATE_ROOMS.lock().unwrap().is_empty());
+        let mut after = State::default();
+        after.take_room();
+        assert_eq!(after.fresh_tables.capacity(), 0);
+        // Switched off, the rooms kept are let go (at the next reset).
+        let mut last = State::default();
+        last.root_uav_slots.insert((1, 2), (3, None));
+        last.give_room();
+        assert_eq!(STATE_ROOMS.lock().unwrap().len(), 1);
+        super::let_go_rooms();
+        assert!(STATE_ROOMS.lock().unwrap().is_empty());
+    }
 }

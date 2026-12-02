@@ -180,6 +180,93 @@ pub(crate) fn quick_counts() -> (u64, u64) {
     (quick, walked)
 }
 
+/// Whether [`nothing_new`]'s walk of a copy's pages passes over the buckets
+/// of [`NEWEST`] in which nothing was noted after the least of what the copy
+/// took there, and walks the notes of the others alone
+/// (`VICTORY_NOTE_BLOCKS=1`, off by default; with `VICTORY_AB` or
+/// `VICTORY_LIVE` naming it, on and off while the title runs). After
+/// MTrv0's fork (1 MiB blocks of a table of its own there: the looks at
+/// unchanged ranges 0.8-0.9 ms a frame on the submitting thread where they
+/// were 1.7, and 0.7 ms in turns with three others). Here the buckets are
+/// those of [`NEWEST`], 256 KiB, which every note raises already
+/// ([`Shard::note`]), so there is nothing to keep and nothing to make
+/// whole when it is switched on; [`nothing_new_quick`] asks them of a range
+/// taken whole, this of the walk page by page that comes after it.
+///
+/// The same answer as the walk: a bucket's number is at or above every
+/// note of its pages (raised before the note goes in, never lowered; a
+/// bucket other memory shares is only higher), so where it is no newer than
+/// the least the copy took at any page of the bucket (or than `ranged`),
+/// no note there is newer than what the copy took at its page. A look that
+/// reads a bucket while a note of it goes in is as a look made before that
+/// note; the buckets walked after it can only have had their notes then
+/// too (notes only go up), so the whole answer is that of a look then.
+fn note_blocks() -> bool {
+    crate::asked_on!("VICTORY_NOTE_BLOCKS")
+}
+
+/// Since the last frame line, with [`note_blocks`]: walks answered by the
+/// buckets alone, buckets passed over, runs of buckets walked note by note.
+static BLOCKS: Counts<3> = Counts::new();
+
+/// [`BLOCKS`], taken, and whether the switch is on.
+pub(crate) fn note_blocks_counts() -> ([u64; 3], bool) {
+    (BLOCKS.take(), note_blocks())
+}
+
+/// Whether no note of pages `[first, last)` is newer than what the copy took
+/// at each (`taken`, from `first` on) or `ranged` for all of them: every
+/// note walked, or with [`note_blocks`] those of the buckets that may have
+/// one ([`unwritten_by_buckets`]).
+fn unwritten(notes: &Notes, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+    if note_blocks() && first < last && ((last - 1) >> NEWEST_SHIFT) - (first >> NEWEST_SHIFT) < NEWEST_MOST {
+        let (same, skipped, walked) = unwritten_by_buckets(notes, first, last, taken, ranged);
+        if same && walked == 0 {
+            BLOCKS.add(0, 1);
+        }
+        BLOCKS.add(1, skipped);
+        BLOCKS.add(2, walked);
+        return same;
+    }
+    notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+}
+
+/// [`unwritten`] bucket by bucket ([`NEWEST`]): a bucket whose number is no
+/// newer than the least the copy took there is passed over; the notes of
+/// each run of the others are walked, in page order. The answer, the
+/// buckets passed over and the runs walked.
+fn unwritten_by_buckets(notes: &Notes, first: usize, last: usize, taken: &[u64], ranged: u64) -> (bool, u64, u64) {
+    let same = |page: usize, write: u64| write <= taken[page - first].max(ranged);
+    let (mut skipped, mut walked) = (0, 0);
+    // The first page of the buckets to walk, not walked yet.
+    let mut from: Option<usize> = None;
+    let mut page = first;
+    while page < last {
+        let end = (((page >> NEWEST_SHIFT) + 1) << NEWEST_SHIFT).min(last);
+        let newest = NEWEST[newest_bucket(page)].load(std::sync::atomic::Ordering::Acquire);
+        let least = taken[page - first..end - first].iter().copied().min().unwrap_or(0).max(ranged);
+        if newest <= least {
+            skipped += 1;
+            if let Some(at) = from.take() {
+                walked += 1;
+                if !notes.each(at, page, same) {
+                    return (false, skipped, walked);
+                }
+            }
+        } else if from.is_none() {
+            from = Some(page);
+        }
+        page = end;
+    }
+    if let Some(at) = from {
+        walked += 1;
+        if !notes.each(at, last, same) {
+            return (false, skipped, walked);
+        }
+    }
+    (true, skipped, walked)
+}
+
 /// The quick half of [`nothing_new`], before the copy's notes are looked
 /// at: `Some(true)` if nothing of `[start, end)` was written after asking
 /// `ranged` (a range holding it was taken whole then; 0: none), as far as
@@ -2660,8 +2747,8 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    // (`VICTORY_NOTE_BLOCKS=1`: bucket by bucket, the same answer.)
+    (ranged != 0 || taken.iter().all(|&at| at != 0)) && unwritten(&j.notes, first, last, taken, ranged)
 }
 
 impl Tracked {
@@ -9515,5 +9602,109 @@ mod kernel_write_tests {
         note_global_our_write();
         assert!(!our_direct_writes_clean(addr_b / PAGE, addr_b / PAGE + 1, gen2));
         assert!(!our_any_writes_clean(addr_b, addr_b + PAGE, gen2));
+    }
+}
+
+#[cfg(test)]
+mod note_blocks_tests {
+    use super::*;
+
+    /// The first page of a test's own pages, at a bucket's start: far from
+    /// any other test's (the buckets are the process's, and memory 64 GiB
+    /// apart shares one).
+    fn base(at: usize) -> usize {
+        (at / PAGE) & !((1 << NEWEST_SHIFT) - 1)
+    }
+
+    fn next(seed: &mut u64, n: u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) % n
+    }
+
+    /// Random notes, copies' takings and ranges: the walk bucket by bucket
+    /// answers as the walk of every note does, passes over buckets whose
+    /// notes are all old, and stays right when notes are taken out (the
+    /// buckets keep their number, which only walks them).
+    #[test]
+    fn the_buckets_answer_as_the_walk_of_every_note() {
+        let mut seed = 0x51ed_270b_u64;
+        let base = base(0x6f0b_ad00_0000);
+        let mut notes = Notes::new();
+        let span = 200usize;
+        let (mut skipped_any, mut walked_any, mut crossed, mut removed, mut answered) = (false, false, 0, 0, 0);
+        for round in 0..4000u64 {
+            for _ in 0..next(&mut seed, 4) {
+                let page = base + next(&mut seed, span as u64) as usize;
+                notes.note(page, WHOLE, 1 + round * 4 + next(&mut seed, 4));
+            }
+            // Now and then a note taken out of the journal.
+            if next(&mut seed, 16) == 0 {
+                let page = base + next(&mut seed, span as u64) as usize;
+                if notes.shard_mut(page).written.remove(&page).is_some() {
+                    removed += 1;
+                }
+            }
+            // Every third range across a bucket's edge.
+            let (first, last) = if round % 3 == 0 {
+                let edge = base + ((1 + next(&mut seed, (span >> NEWEST_SHIFT) as u64 - 1) as usize) << NEWEST_SHIFT);
+                (edge - 1 - next(&mut seed, 6) as usize, edge + 1 + next(&mut seed, 20) as usize)
+            } else {
+                let first = base + next(&mut seed, span as u64) as usize;
+                (first, (first + 1 + next(&mut seed, 48) as usize).min(base + span))
+            };
+            if first >> NEWEST_SHIFT != (last - 1) >> NEWEST_SHIFT {
+                crossed += 1;
+            }
+            let ranged = if next(&mut seed, 3) == 0 { 0 } else { round * 4 + next(&mut seed, 8) };
+            let taken: Vec<u64> = (first..last).map(|_| if next(&mut seed, 5) == 0 { 0 } else { round * 4 + next(&mut seed, 12) }).collect();
+            let off = notes.each(first, last, |p, w| w <= taken[p - first].max(ranged));
+            let (on, skipped, walked) = unwritten_by_buckets(&notes, first, last, &taken, ranged);
+            skipped_any |= skipped > 0;
+            walked_any |= walked > 0;
+            answered += u32::from(on && walked == 0);
+            assert_eq!(on, off, "round {round}: pages {first:#x}..{last:#x}, ranged {ranged}");
+        }
+        assert!(skipped_any && walked_any && answered > 0, "buckets passed over {skipped_any}, walked {walked_any}, {answered} answered by them alone");
+        assert!(crossed > 1000 && removed > 50, "{crossed} ranges across an edge, {removed} notes taken out");
+    }
+
+    /// A note newer than the copy took, in the last page of a bucket or the
+    /// first of the next, is found whichever bucket the range starts in; a
+    /// note taken out leaves its bucket walked, never passed over; runs of
+    /// buckets to walk are walked once each.
+    #[test]
+    fn a_note_at_a_buckets_edge_is_found_and_one_taken_out_is_walked() {
+        let base = base(0x6f1b_ae00_0000);
+        let edge = base + (1 << NEWEST_SHIFT);
+        let mut notes = Notes::new();
+        notes.note(base + 2, WHOLE, 5);
+        notes.note(edge - 1, WHOLE, 9);
+        let (first, last) = (base, edge + 4);
+        let taken = vec![6u64; last - first];
+        // The note at 9 is newer than 6: changed, either way.
+        assert!(!notes.each(first, last, |p, w| w <= taken[p - first]));
+        assert!(!unwritten_by_buckets(&notes, first, last, &taken, 0).0);
+        // From the next bucket on nothing was noted: passed over.
+        assert_eq!(unwritten_by_buckets(&notes, edge, last, &taken[edge - first..], 0), (true, 1, 0));
+        notes.note(edge, WHOLE, 9);
+        assert!(!unwritten_by_buckets(&notes, edge, last, &taken[edge - first..], 0).0);
+        // Taken out: unchanged, and its bucket walked (its number stays 9).
+        notes.shard_mut(edge).written.remove(&edge);
+        assert_eq!(unwritten_by_buckets(&notes, edge, last, &taken[edge - first..], 0), (true, 0, 1));
+        // A copy that took everything after 9 passes over both buckets.
+        assert_eq!(unwritten_by_buckets(&notes, first, last, &vec![9; last - first], 0), (true, 2, 0));
+        assert_eq!(unwritten_by_buckets(&notes, first, last, &taken, 9), (true, 2, 0));
+        // Two buckets to walk side by side are one run: each page's note no
+        // newer than what it took, though less was taken elsewhere.
+        let mut each = vec![0u64; last - first];
+        each[2] = 5;
+        each[edge - 1 - first] = 9;
+        assert_eq!(unwritten_by_buckets(&notes, first, last, &each, 0), (true, 0, 1));
+        assert_eq!(unwritten_by_buckets(&notes, first, last, &vec![8; last - first], 0), (false, 0, 1));
+        // A page that took nothing (0) in a bucket with notes: walked, and
+        // changed if it has one.
+        let mut none = vec![9u64; last - first];
+        none[2] = 0;
+        assert_eq!(unwritten_by_buckets(&notes, first, last, &none, 0).0, notes.each(first, last, |p, w| w <= none[p - first]));
     }
 }
