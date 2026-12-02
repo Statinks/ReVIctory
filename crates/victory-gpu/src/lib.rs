@@ -143,6 +143,8 @@ mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod watchdraw;
 #[cfg(windows)]
+mod wincopy;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
