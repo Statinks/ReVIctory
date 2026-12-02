@@ -47,6 +47,45 @@ macro_rules! toggled {
     }};
 }
 
+/// Whether an off-by-default switch's value turns it on: `1`, spaces around
+/// it allowed (as [`cpu_cuts`] reads its own).
+pub(crate) fn asked_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// A switch that is off unless its variable is `1`, read once; with
+/// `VICTORY_AB` naming it (diagnostics builds, `crate::ab`), on and off while
+/// the title runs; with `VICTORY_LIVE` naming it, a bench override
+/// (`crate::bench`) first. [`toggled!`] the other way round: what code it
+/// guards must be right whichever way it was the moment before.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! asked_on {
+    ($name:literal) => {{
+        #[cfg(feature = "diagnostics")]
+        {
+            static LIVE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match LIVE.get_or_init(|| $crate::bench::live_slot($name)).and_then($crate::bench::live_at) {
+                Some(on) => on,
+                None => match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                    Some(bit) => Err(bit),
+                    None => Ok($crate::switch::asked_value(std::env::var($name).ok().as_deref())),
+                }) {
+                    Ok(on) => *on,
+                    Err(bit) => $crate::ab::on(*bit),
+                },
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| $crate::switch::asked_value(std::env::var($name).ok().as_deref()))
+        }
+    }};
+}
+
 /// What [`cpu_cuts`] said last (for code that must not read the switch
 /// itself: the counting allocator, `crate::copystat`).
 static CPU_CUTS_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -131,6 +170,16 @@ mod tests {
     #[test]
     fn one_is_on() {
         assert!(value_is_on(Some(OsStr::new("1"))));
+    }
+
+    /// The off-by-default switches (`asked_on!`) are on with `1` alone.
+    #[test]
+    fn asked_switches_are_on_with_1_alone() {
+        use super::asked_value;
+        assert!(asked_value(Some("1")) && asked_value(Some(" 1 ")));
+        for value in [None, Some(""), Some("0"), Some("2"), Some("on"), Some("true"), Some("11")] {
+            assert!(!asked_value(value), "{value:?}");
+        }
     }
 
     #[test]

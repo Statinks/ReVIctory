@@ -1738,8 +1738,9 @@ pub(crate) struct HostList {
     picks: Mutex<Option<(usize, usize)>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
-    /// same.
-    epoch: std::sync::atomic::AtomicU64,
+    /// same. With it the one shader-resource readiness goes by
+    /// ([`HostList::read_epoch`], `VICTORY_DRAW_CACHES`).
+    epochs: ListEpochs,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -5267,7 +5268,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 picks: Mutex::default(),
-                epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                epochs: ListEpochs::new(),
                 _alive: alive,
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -8018,12 +8019,20 @@ impl HostList {
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
     pub(crate) fn changed_something(&self) {
-        self.epoch.store(next_epoch(), Ordering::Relaxed);
+        self.epochs.changed();
     }
 
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Relaxed)
+        self.epochs.epoch()
+    }
+
+    /// The epoch what a draw of this list brought up to date for reading
+    /// through a shader-resource view goes by: with `VICTORY_DRAW_CACHES` one
+    /// that a texture's first use in the list in a read state leaves alone
+    /// ([`ListEpochs::first_read`]); without, [`HostList::epoch`].
+    pub(crate) fn read_epoch(&self) -> u64 {
+        self.epochs.read(draw_caches())
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -8142,7 +8151,13 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
-                self.changed_something();
+                // (A first use only read leaves what draws made ready to read
+                // as it was: `VICTORY_DRAW_CACHES`.)
+                if first_use_only_reads(wanted) {
+                    self.epochs.first_read(draw_caches());
+                } else {
+                    self.changed_something();
+                }
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -9459,6 +9474,82 @@ impl HostList {
 fn next_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `VICTORY_DRAW_CACHES=1` (off by default; with `VICTORY_AB` or
+/// `VICTORY_LIVE` naming it, on and off while the title runs): what a list's
+/// draws brought up to date to read through shader-resource views stays so
+/// when another texture is first used in the list in a read state
+/// ([`ListEpochs`]), and a found table's shader resources are looked up one
+/// by one in the list's memo of table entries when the table as a whole was
+/// not ready (`crate::draw`, `State::tables`). After MTrv0's fork (d72a1ed,
+/// "a list keeps which shader-resource table entries its draws handled": a
+/// median 1.8 ms lower standing there); the rest of that, an entry handled
+/// at its slot left alone, is here already (`VICTORY_ENTRY_QUICK` with
+/// `VICTORY_DRAW_MEMO`).
+///
+/// Why it holds: such a memo says `readable` was done for one view, which
+/// put that view's own texture in the list then. A texture the list had not
+/// used, now put in it only to be read, changes nothing that view went by:
+/// not its texture's state, its upload, its twin or the copies it reads.
+/// Everything else that moves [`HostList::epoch`] moves this one too.
+pub(crate) fn draw_caches() -> bool {
+    crate::asked_on!("VICTORY_DRAW_CACHES")
+}
+
+/// Whether a texture first used in a list in host state `wanted` is only
+/// read there: the depth read and the two shader-resource states, and
+/// nothing else.
+fn first_use_only_reads(wanted: u32) -> bool {
+    const READ_ONLY: u32 = 0x20 | 0x40 | 0x80;
+    wanted != 0 && wanted & !READ_ONLY == 0
+}
+
+/// A list's two epochs ([`HostList::epoch`], [`HostList::read_epoch`]).
+/// Both take the same new number at every change but one: a texture's first
+/// use in the list in a read state, which with `VICTORY_DRAW_CACHES` moves
+/// only the first. So the second moves only where the first does, and a
+/// number either was is no other list's, nor any other moment's of this one.
+///
+/// Safe to switch while the title runs: off, every change moves both and
+/// the second is read as the first; a memo noted with one and asked with the
+/// other matches only if the list had no change at all between (each change
+/// a new number), or, with the switch on, only first reads.
+pub(crate) struct ListEpochs {
+    epoch: std::sync::atomic::AtomicU64,
+    read: std::sync::atomic::AtomicU64,
+}
+
+impl ListEpochs {
+    pub(crate) fn new() -> ListEpochs {
+        let e = next_epoch();
+        ListEpochs { epoch: std::sync::atomic::AtomicU64::new(e), read: std::sync::atomic::AtomicU64::new(e) }
+    }
+
+    /// Something changed that a draw's reading depends on.
+    pub(crate) fn changed(&self) {
+        let e = next_epoch();
+        self.read.store(e, Ordering::Relaxed);
+        self.epoch.store(e, Ordering::Relaxed);
+    }
+
+    /// A texture the list had not used is in it now, in a read state.
+    pub(crate) fn first_read(&self, caches: bool) {
+        if caches {
+            self.epoch.store(next_epoch(), Ordering::Relaxed);
+        } else {
+            self.changed();
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// The epoch shader-resource readiness goes by.
+    pub(crate) fn read(&self, caches: bool) -> u64 {
+        if caches { self.read.load(Ordering::Relaxed) } else { self.epoch() }
+    }
 }
 
 /// A table by a copy's address.
@@ -14194,4 +14285,97 @@ pub(crate) fn title_queue_kind(kind: u32) {
     spans::title_queue_kind(kind);
     #[cfg(not(feature = "diagnostics"))]
     let _ = kind;
+}
+
+#[cfg(test)]
+mod draw_caches_tests {
+    use super::{ListEpochs, first_use_only_reads};
+
+    /// Only the read states leave what a list's draws made ready alone.
+    #[test]
+    fn a_first_use_only_reads_in_the_read_states() {
+        for reads in [0x20, 0x40, 0x80, 0xc0, 0x20 | 0xc0] {
+            assert!(first_use_only_reads(reads), "{reads:#x}");
+        }
+        // Common (0), a target, unordered access, depth write, a copy's
+        // sides, and a read state with one of them.
+        for other in [0, 0x4, 0x8, 0x10, 0x400, 0x800, 0x40 | 0x8, 0x20 | 0x10, 0x80 | 0x400] {
+            assert!(!first_use_only_reads(other), "{other:#x}");
+        }
+    }
+
+    /// Off, the read epoch is the epoch. On, a first read moves the epoch
+    /// alone; any other change moves both.
+    #[test]
+    fn a_first_read_leaves_the_read_epoch_only_with_the_switch() {
+        let e = ListEpochs::new();
+        assert_eq!(e.read(false), e.epoch());
+        assert_eq!(e.read(true), e.epoch());
+        let before = e.read(true);
+        e.first_read(true);
+        assert_ne!(e.epoch(), before);
+        assert_eq!(e.read(true), before);
+        assert_eq!(e.read(false), e.epoch(), "off: read as the epoch");
+        e.first_read(false);
+        assert_ne!(e.read(true), before);
+        assert_eq!(e.read(true), e.epoch());
+        let before = e.read(true);
+        e.changed();
+        assert_ne!(e.read(true), before);
+        assert_eq!(e.read(true), e.epoch());
+        // No two lists begin with the same.
+        assert_ne!(ListEpochs::new().epoch(), ListEpochs::new().epoch());
+    }
+
+    /// The switch flipped at any point, in any order, between a memo noted
+    /// and asked: the memo is found again only if nothing but first reads
+    /// came between with the switch on, or nothing at all came between.
+    #[test]
+    fn a_memo_survives_a_flip_only_when_nothing_it_goes_by_changed() {
+        let mut seed = 0x0dd5_eed5_u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..20_000 {
+            let e = ListEpochs::new();
+            for _ in 0..next(3) {
+                if next(2) == 0 { e.changed() } else { e.first_read(next(2) == 0) }
+            }
+            let noted_on = next(2) == 0;
+            let noted = e.read(noted_on);
+            // What came between: 0 nothing, 1 only first reads with the
+            // switch on, 2 something else.
+            let mut between = 0;
+            for _ in 0..next(4) {
+                match next(3) {
+                    0 => {
+                        e.changed();
+                        between = 2;
+                    }
+                    1 => {
+                        e.first_read(true);
+                        between = between.max(1);
+                    }
+                    _ => {
+                        e.first_read(false);
+                        between = 2;
+                    }
+                }
+            }
+            let on = next(2) == 0;
+            let found = e.read(on) == noted;
+            // Never found across a change. (Noted one way and asked the
+            // other, a memo may be missed where it would hold: only safe.)
+            if between == 2 {
+                assert!(!found, "a change came between");
+            }
+            if noted_on && on && between <= 1 {
+                assert!(found, "only first reads came between, on throughout");
+            }
+            if !noted_on && !on && between == 0 {
+                assert!(found, "nothing came between, off throughout");
+            }
+        }
+    }
 }

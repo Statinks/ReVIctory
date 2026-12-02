@@ -5220,6 +5220,7 @@ impl State {
         stores: bool,
         tested_depth: usize,
         now: &mut MemoStamp,
+        read: &mut u64,
     ) {
         // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -5232,7 +5233,7 @@ impl State {
         if !(kept && kind == ResourceType::Cbv)
             && entry_quick
             && host.made_from(index, words)
-            && let Some(texture) = self.entry_done(*now, kind, words, stores, tested_depth)
+            && let Some(texture) = self.entry_done(now.for_kind(kind, *read), kind, words, stores, tested_depth)
         {
             host.tabled_in(index, texture, frame);
             return;
@@ -5250,6 +5251,7 @@ impl State {
             }
             self.entry_readable(list, kind, handle, words, &view);
             now.epoch = list.epoch();
+            *read = list.read_epoch();
             now.copies = crate::shadow::copies_changed();
             // Up to date by this draw: not the texture pass's to make.
             host.tabled_in(index, crate::descriptor::host::is_texture_view(&view), frame);
@@ -5396,10 +5398,26 @@ impl State {
         Some(texture)
     }
 
+    /// [`readable`] for the shader-resource view at `handle` in a table this
+    /// list made already, unless the list went through that record for the
+    /// same reader with nothing changed since, wherever the record lay then
+    /// ([`State::entry_done`]; `VICTORY_DRAW_CACHES`).
+    fn srv_ready(&mut self, list: &HostList, handle: u64) {
+        // SAFETY: a descriptor slot in title memory.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let now = MemoStamp::now(list).for_kind(ResourceType::Srv, list.read_epoch());
+        if self.entry_done(now, ResourceType::Srv, words, STORES.get(), TESTED_DEPTH.get().0).is_some() {
+            return;
+        }
+        if let Some(view) = crate::descriptor::view(handle) {
+            self.entry_readable(list, ResourceType::Srv, handle, words, &view);
+        }
+    }
+
     fn entry_readable(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3], view: &View) {
         let tested = TESTED_DEPTH.get();
         let key = (words, kind, STORES.get(), tested.0);
-        let now = MemoStamp::now(list);
+        let now = MemoStamp::now(list).for_kind(kind, list.read_epoch());
         if memo_on()
             && let Some(&(stamp, depth, _)) = self.entries_ready.get(&key)
             && stamp == now
@@ -5420,7 +5438,7 @@ impl State {
         // came from: not kept.
         if after == words {
             let texture = crate::descriptor::host::is_texture_view(view);
-            self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }, depth, texture));
+            self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }.for_kind(kind, list.read_epoch()), depth, texture));
         }
         memo_count(Memo::Entry, false);
     }
@@ -5547,6 +5565,7 @@ impl State {
             // before.
             let cuts = crate::switch::cpu_cuts();
             let mut now = MemoStamp::now(list);
+            let mut read = list.read_epoch();
             let mut frame = now.moment >> 32;
             let mut entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
             let mut stores = STORES.get();
@@ -5561,6 +5580,7 @@ impl State {
                 if !cuts {
                     let u = &group.entries[e];
                     now = MemoStamp::now(list);
+                    read = list.read_epoch();
                     frame = now.moment >> 32;
                     entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
                     stores = STORES.get();
@@ -5576,7 +5596,7 @@ impl State {
                         continue;
                     };
                     let kept = selected_slot(&kept_mask, group.slot);
-                    self.table_entry(list, host, index, handle, u.kind, kept, frame, entry_quick, stores, tested_depth, &mut now);
+                    self.table_entry(list, host, index, handle, u.kind, kept, frame, entry_quick, stores, tested_depth, &mut now, &mut read);
                     continue;
                 }
                 if last.0 != g {
@@ -5613,6 +5633,7 @@ impl State {
                     stores,
                     tested_depth,
                     &mut now,
+                    &mut read,
                 );
             }
         }
@@ -5683,7 +5704,7 @@ impl State {
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
-                    && known.epoch == list.epoch()
+                    && known.epoch == list.read_epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -5694,8 +5715,15 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                // (A shader resource this list brought up to date already,
+                // wherever its record lies: `VICTORY_DRAW_CACHES`.)
+                let caches = crate::host::draw_caches() && memo_on();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    if caches && u.kind == ResourceType::Srv {
+                        self.srv_ready(list, handle);
+                        continue;
+                    }
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
                     }
@@ -5716,7 +5744,7 @@ impl State {
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
-                    let epoch = list.epoch();
+                    let epoch = list.read_epoch();
                     if known.epoch != epoch {
                         known.epoch = epoch;
                         known.ready.clear();
@@ -6727,7 +6755,7 @@ struct FreshTable {
     first: u32,
     /// The part of the list it was made in ([`State::part`]).
     part: u32,
-    /// The list's epoch ([`HostList::epoch`]) at which all its entries that
+    /// The list's read epoch ([`HostList::read_epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
@@ -6805,6 +6833,14 @@ struct MemoStamp {
 impl MemoStamp {
     fn now(list: &HostList) -> Self {
         MemoStamp { epoch: list.epoch(), copies: crate::shadow::copies_changed(), moment: crate::host::moment() }
+    }
+
+    /// The stamp a memo of a table entry read as `kind` goes by: for a
+    /// shader resource, with the list's read epoch `read` in place of its
+    /// epoch ([`HostList::read_epoch`], the same number unless
+    /// `VICTORY_DRAW_CACHES`).
+    fn for_kind(self, kind: ResourceType, read: u64) -> Self {
+        if kind == ResourceType::Srv { MemoStamp { epoch: read, ..self } } else { self }
     }
 }
 
@@ -7183,7 +7219,7 @@ fn listed_ready(
     let was = (listed.ready, listed.tabled);
     if let Some(kind) = kind {
         let tested = TESTED_DEPTH.get();
-        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+        if kind == ResourceType::Srv && listed.ready.0 == list.read_epoch() && listed.ready.1 == tested.0 {
             if listed.ready.2 {
                 TESTED_DEPTH.set((tested.0, true));
             }
@@ -7193,7 +7229,7 @@ fn listed_ready(
             let depth = TESTED_DEPTH.get().1;
             TESTED_DEPTH.set((tested.0, tested.1 || depth));
             if kind == ResourceType::Srv {
-                listed.ready = (list.epoch(), tested.0, depth);
+                listed.ready = (list.read_epoch(), tested.0, depth);
             }
         }
     }
