@@ -780,7 +780,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().values().cloned());
     all.retain(|s| s.place.is_none() && !s.gpu_only && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     // (A window under several keys once, `window_reuse`.)
@@ -3612,7 +3612,7 @@ static LET_GO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 4] {
     let asked: u64 = {
-        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read();
         loose
             .iter()
             .filter(|(key, s)| own_key(key, s))
@@ -3637,7 +3637,7 @@ pub(crate) fn windows() -> [u64; 4] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read();
     // Each window once, under its own key; held when more than its keys
     // hold it (`window_reuse`).
     for (_, s) in loose.iter().filter(|(key, s)| own_key(key, s)) {
@@ -3668,7 +3668,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// 1 MiB steps around what was asked for in the others, on a 1 MiB grid
 /// ([`window`]). An estimate from the asks so far, with either on or not.
 pub(crate) fn window_trim() -> [u64; 4] {
-    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read();
     let mut out = [0u64; 4];
     for (&(start, len), s) in loose.iter().filter(|(key, s)| own_key(key, s)) {
         out[0] += 1;
@@ -3778,7 +3778,7 @@ fn window_idle_ms(by_ram: u64, bytes: u64, set: u64) -> u64 {
 /// Windows unused for `ms` and their bytes; of them those no list and no
 /// slot holds, and their bytes.
 pub(crate) fn windows_idle(ms: u64) -> [u64; 4] {
-    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read();
     let mut out = [0u64; 4];
     for (key, s) in loose.iter().filter(|(key, s)| own_key(key, s)) {
         if crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, 4) {
@@ -3891,7 +3891,7 @@ pub(crate) fn let_go_idle() {
     }
     let by_ram = idle_ms;
     let mut idle_ms = {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let map = LOOSE.read();
         let bytes = map.iter().filter(|(key, s)| own_key(key, s)).map(|(_, s)| s.len).sum();
         window_idle_ms(idle_ms, bytes, window_idle_s())
     };
@@ -3939,7 +3939,7 @@ pub(crate) fn let_go_idle() {
         eligible
     };
     {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let map = LOOSE.read();
         let any = if sparing {
             let eligible = eligible_of(&map);
             let spared = spare(&map, &eligible);
@@ -3958,7 +3958,7 @@ pub(crate) fn let_go_idle() {
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = LOOSE.write();
         if map.is_empty() {
             return;
         }
@@ -4041,7 +4041,7 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read();
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -6438,17 +6438,17 @@ struct Entry {
 ///
 /// Read by every view a draw names, on all recording threads at once, and
 /// written when a buffer comes, goes or gets its copy: readers share it.
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
+static BUFFERS: crate::readmostly::ReadMostly<BTreeMap<(u64, usize), Entry>> = crate::readmostly::ReadMostly::new(BTreeMap::new());
 
 /// The map to change. Whoever changes what an ask in `[start, end)` finds
 /// calls [`changed`] for that range under it, before the change.
-fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers() -> crate::readmostly::WriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     // (Timed only when taken by another, as the other waits of the line.)
-    if let Ok(map) = BUFFERS.try_write() {
+    if let Some(map) = BUFFERS.try_write() {
         return map;
     }
     let _wait = crate::list::thin::timed(crate::list::thin::Cost::Lock);
-    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
+    BUFFERS.write()
 }
 
 /// Counts of changes to [`BUFFERS`] by 16 MiB of title memory (a hash of
@@ -6844,14 +6844,14 @@ pub(crate) fn held_line(frames: f64) -> String {
     format!("copies found held (VICTORY_FOUND_HELD): {lent:.0} lent, {handed:.0} handed out, {looked:.0} looked up")
 }
 
-fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers_read() -> crate::readmostly::ReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
     if crate::list::thin::translating()
-        && let Ok(map) = BUFFERS.try_read()
+        && let Some(map) = BUFFERS.try_read()
     {
         return map;
     }
     let _wait = crate::list::thin::timed(crate::list::thin::Cost::Lock);
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+    BUFFERS.read()
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -6896,7 +6896,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = LOOSE.write();
         // Every window over the range, however long, by its own key; then
         // under all its keys (its aliases, `window_reuse`, lie at its start).
         let reach = LONGEST_WINDOW.load(Ordering::Relaxed).max(WINDOW);
@@ -6946,7 +6946,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read();
     spans.extend(loose.iter().filter(|(key, s)| own_key(key, s)).map(|(&(start, len), _)| (start, len, true)));
     spans
 }
@@ -7315,7 +7315,7 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read();
     cover(loose.iter().filter(|(key, s)| own_key(key, s)).map(|(key, _)| *key))
 }
 
@@ -7432,7 +7432,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length). A window
 /// stands under its own (start, length) and, with [`window_reuse`], under
 /// the keys of shorter asks from the same start that it holds (aliases).
-static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+static LOOSE: crate::readmostly::ReadMostly<BTreeMap<(u64, u64), Arc<Shadow>>> = crate::readmostly::ReadMostly::new(BTreeMap::new());
 
 /// Whether an ask whose window is not there takes a longer window from the
 /// same start that holds it, under its own key from then on, and a new
@@ -7618,7 +7618,7 @@ fn move_covered() {
     let mut buffers = std::collections::HashSet::new();
     let mut moved: Vec<Arc<Shadow>> = Vec::new();
     {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = LOOSE.write();
         let own: Vec<(u64, u64)> = map.iter().filter(|(k, s)| own_key(k, s) && s.place.is_none()).map(|(k, _)| *k).collect();
         for (inner, over) in covered(&own) {
             let (Some(b), Some(a)) = (map.get(&inner).cloned(), map.get(&over).cloned()) else {
@@ -7958,10 +7958,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // every mode (fixed grid, fine grid, and tails).
     let (start, len) = {
         let map = match LOOSE.try_read() {
-            Ok(map) => map,
-            Err(_) => {
+            Some(map) => map,
+            None => {
                 let _wait = crate::list::thin::timed(crate::list::thin::Cost::Windows);
-                LOOSE.read().unwrap_or_else(|e| e.into_inner())
+                LOOSE.read()
             }
         };
         let key = choose(&map);
@@ -7976,7 +7976,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let (start, len) = if merged {
         let most = tail_merge_most();
         let near: Vec<(u64, u64)> = {
-            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            let map = LOOSE.read();
             map.range((start.saturating_sub(most), 0)..(start.saturating_add(most), 0))
                 .filter(|(k, s)| own_key(k, s) && s.place.is_none())
                 .map(|(k, _)| *k)
@@ -7995,7 +7995,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // under the ask's key from now on ([`window_reuse`]).
     let reuse = window_reuse() && (start, len) == named;
     if reuse {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = LOOSE.write();
         if let Some(shadow) = map.get(&(start, len)) {
             note(shadow);
             return Some(shadow.clone());
@@ -8098,10 +8098,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     let (winner, superseded) = {
         let mut map = match LOOSE.try_write() {
-            Ok(map) => map,
-            Err(_) => {
+            Some(map) => map,
+            None => {
                 let _wait = crate::list::thin::timed(crate::list::thin::Cost::Windows);
-                LOOSE.write().unwrap_or_else(|e| e.into_inner())
+                LOOSE.write()
             }
         };
         let key = choose(&map);
@@ -8464,7 +8464,6 @@ pub(crate) fn near(va: u64) -> String {
     all.extend(
         LOOSE
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|s| (s.gpu, s.start, s.len)),
     );
