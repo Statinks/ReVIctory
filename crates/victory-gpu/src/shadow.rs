@@ -53,6 +53,11 @@ pub(crate) struct Shadow {
     /// writing any shared cache line.
     ranged_seq: AtomicU64,
     ranged_slots: [(AtomicUsize, AtomicUsize, AtomicU64); 2],
+    /// Of a window's pages taken before that spans held only in part, the
+    /// 4 KiB parts taken since and when (`crate::wincopy::PartTaken`; kept
+    /// with `VICTORY_WINDOW_PART_TAKEN` or `VICTORY_WINDOW_COPIES`). Locked
+    /// inside `copied`'s lock.
+    parts_taken: Mutex<Vec<crate::wincopy::PartTaken>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3341,6 +3346,91 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
     out
 }
 
+/// Of the pages `again` (page, the asking after which the copy took it
+/// whole) a refresh copies as written since, with `was` (each page's newest
+/// note, and what the copy's `copied` said of it before the refresh) and
+/// `parts` (the parts written since, as `crate::watch::parts_written` gave
+/// them): the parts still to copy given the copy's records of span-end
+/// parts `kept` ([`crate::wincopy::still_stale`]), or `None` if they leave
+/// out nothing.
+fn still_stale_parts(
+    kept: &[crate::wincopy::PartTaken],
+    again: &[(usize, u64)],
+    was: &[(u64, u64)],
+    parts: &[u16],
+) -> Option<Vec<u16>> {
+    still_stale_parts_by(kept, again, was, parts, crate::soft::stamp_of, |page, t| {
+        crate::watch::parts_written(&[(page, t)]).first().copied().unwrap_or(u16::MAX)
+    })
+}
+
+/// [`still_stale_parts`] with the table's stamps and the parts written
+/// after an asking given (`stamp`, `since`).
+fn still_stale_parts_by(
+    kept: &[crate::wincopy::PartTaken],
+    again: &[(usize, u64)],
+    was: &[(u64, u64)],
+    parts: &[u16],
+    stamp: impl Fn(usize) -> Option<u64>,
+    since: impl Fn(usize, u64) -> u16,
+) -> Option<Vec<u16>> {
+    let mut out: Option<Vec<u16>> = None;
+    for (i, (&(page, taken), &(write, before))) in again.iter().zip(was).enumerate() {
+        let Some(record) = kept.iter().find(|r| r.page == page && r.base == before) else {
+            continue;
+        };
+        let mut asked: Vec<(u64, u16)> = Vec::new();
+        let left = crate::wincopy::still_stale(parts[i], taken, write, stamp(page), &record.at, |t| {
+            if let Some(&(_, m)) = asked.iter().find(|a| a.0 == t) {
+                return m;
+            }
+            let m = since(page, t);
+            asked.push((t, m));
+            m
+        });
+        if left != parts[i] {
+            out.get_or_insert_with(|| parts.to_vec())[i] = left;
+        }
+    }
+    out
+}
+
+/// Notes in `kept` that of page `page`, which the range `span` holds in
+/// part, the parts the range holds all of are in the copy `copy` (title
+/// range) as of asking `now`. Once every part of the page in the copy is,
+/// the page's note `at` (the copy's `copied`) says so and its record goes.
+fn note_parts_taken(
+    kept: &mut Vec<crate::wincopy::PartTaken>,
+    at: &mut u64,
+    page: usize,
+    span: (usize, usize),
+    copy: (usize, usize),
+    now: u64,
+) {
+    use crate::wincopy::{PARTS, PartTaken, parts_held, took_parts};
+    let held = parts_held(page, span.0, span.1, copy.0, copy.1);
+    if held == 0 {
+        return;
+    }
+    let in_copy = parts_held(page, copy.0, copy.1, copy.0, copy.1);
+    let i = match kept.iter().position(|r| r.page == page) {
+        Some(i) => {
+            if kept[i].base != *at {
+                kept[i] = PartTaken { page, base: *at, at: [0; PARTS] };
+            }
+            i
+        }
+        None => {
+            kept.push(PartTaken { page, base: *at, at: [0; PARTS] });
+            kept.len() - 1
+        }
+    };
+    if let Some(all) = took_parts(&mut kept[i].at, held, in_copy, now) {
+        *at = (*at).max(all);
+        kept.swap_remove(i);
+    }
+}
+
 #[cfg(test)]
 mod landing_tests {
     use super::{KERNEL_PAGE, Shadow};
@@ -3410,6 +3500,85 @@ mod parts_tests {
                 (at(14, 9), at(14, 9) + 7, true),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod part_taken_tests {
+    use super::{PAGE, Shadow, still_stale_parts_by};
+    use crate::wincopy::PartTaken;
+
+    const P: usize = PAGE / 16;
+
+    /// A window over three pages of title memory (aligned to a page) whose
+    /// refreshes' spans hold page 1 in part, one after the other: what
+    /// each copies, with the parts' records used (`apply`) or only kept.
+    fn span_ends(apply: bool) -> Vec<usize> {
+        let room = vec![1u8; 4 * PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        let mut side = vec![0u8; 3 * PAGE];
+        let copy = Shadow::unbacked_window(title as u64, side.as_mut_ptr(), side.len() as u64);
+        let page = title / PAGE + 1;
+        let at = |part: usize| title + PAGE + part * P;
+        let write = |part: usize, v: u8| {
+            // SAFETY: in `room`.
+            unsafe { ((at(part) + 1) as *mut u8).write_volatile(v) }
+        };
+        let held = |side: &Vec<u8>, part: usize| side[PAGE + part * P + 1];
+        let mut out = Vec::new();
+        // Taken whole at asking 5.
+        out.push(copy.copy_stale_as(title, title + 3 * PAGE, 5, &[], true, apply));
+        // Parts 3 and 9 written (noted by asking 10); a span holds parts 2-5.
+        write(3, 7);
+        write(9, 7);
+        out.push(copy.copy_stale_as(at(2), at(6), 11, &[(page, 10)], true, apply));
+        assert_eq!(held(&side, 3), 7);
+        // A span over parts 4-11: 4 and 5 were taken after the write.
+        out.push(copy.copy_stale_as(at(4), at(12), 12, &[(page, 10)], true, apply));
+        assert_eq!(held(&side, 9), 7);
+        // Part 4 written again (noted by 13): copied again.
+        write(4, 9);
+        out.push(copy.copy_stale_as(at(4), at(6), 14, &[(page, 13)], true, apply));
+        assert_eq!(held(&side, 4), 9);
+        // The rest of the page, by two spans: then it is noted as taken
+        // after the oldest of its parts' askings, and needs no record.
+        out.push(copy.copy_stale_as(at(0), at(2), 15, &[(page, 13)], true, apply));
+        assert_eq!(copy.parts_taken.lock().unwrap().len(), 1);
+        out.push(copy.copy_stale_as(at(12), at(16), 16, &[(page, 13)], true, apply));
+        assert!(copy.parts_taken.lock().unwrap().is_empty());
+        assert_eq!(copy.copied.lock().unwrap()[1], 11);
+        // Title memory and the window alike.
+        assert_eq!(&room[title - room.as_ptr() as usize..][PAGE..2 * PAGE], &side[PAGE..2 * PAGE]);
+        drop(room);
+        out
+    }
+
+    #[test]
+    fn span_end_parts_taken_and_not_written_since_are_not_copied_again() {
+        assert_eq!(span_ends(true), [3 * PAGE, 4 * P, 6 * P, 2 * P, 2 * P, 4 * P]);
+        // Kept only: copied again as before.
+        assert_eq!(span_ends(false), [3 * PAGE, 4 * P, 8 * P, 2 * P, 2 * P, 4 * P]);
+    }
+
+    #[test]
+    fn a_record_is_used_only_while_the_page_note_is_what_it_was() {
+        let mut at = [0u64; 16];
+        at[2] = 20;
+        at[3] = 20;
+        let kept = [PartTaken { page: 7, base: 5, at }];
+        let whole = |_: usize, _: u64| u16::MAX;
+        // Written by 15 after the page was taken at 5; parts 2, 3 taken at 20.
+        let fewer = still_stale_parts_by(&kept, &[(7, 5)], &[(15, 5)], &[0b1111], |_| None, whole);
+        assert_eq!(fewer, Some(vec![0b0011]));
+        // The page's note moved on (taken whole since): the record is not used.
+        assert_eq!(still_stale_parts_by(&kept, &[(7, 5)], &[(15, 6)], &[0b1111], |_| None, whole), None);
+        // Written after the parts were taken: all stay.
+        assert_eq!(still_stale_parts_by(&kept, &[(7, 5)], &[(25, 5)], &[0b1111], |_| None, whole), None);
+        // ... unless the parts noted say those parts were not.
+        let by_parts = |_: usize, _: u64| 0b0001u16;
+        assert_eq!(still_stale_parts_by(&kept, &[(7, 5)], &[(25, 5)], &[0b1111], |_| None, by_parts), Some(vec![0b0011]));
+        // A table stamp newer than the parts' asking: they stay.
+        assert_eq!(still_stale_parts_by(&kept, &[(7, 5)], &[(15, 5)], &[0b1111], |_| Some(21), whole), None);
     }
 }
 
@@ -4033,6 +4202,7 @@ impl Shadow {
             ranged: Mutex::default(),
             ranged_seq: AtomicU64::new(0),
             ranged_slots: std::array::from_fn(|_| (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0))),
+            parts_taken: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_any: Default::default(),
@@ -5172,7 +5342,18 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let apply = self.window && crate::wincopy::part_taken();
+        let keep = apply || (self.window && crate::wincopy::on());
+        self.copy_stale_as(from, to, now, written, keep, apply)
+    }
+
+    /// [`Shadow::copy_stale`]. `keep`: the 4 KiB parts taken of pages taken
+    /// before that the range holds in part are noted
+    /// ([`crate::wincopy::PartTaken`]); `apply`: of those, the ones nothing
+    /// wrote since they were taken are not copied again (else only counted).
+    fn copy_stale_as(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], keep: bool, apply: bool) -> usize {
         let base = self.start as usize / PAGE;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
@@ -5182,8 +5363,12 @@ impl Shadow {
         // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
+        // Pages taken before and written since: in the order of their runs;
+        // with `keep`, beside them their last note and what `copied` said of
+        // them before this, and those of them the range holds in part.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let mut again_was: Vec<(u64, u64)> = Vec::new();
+        let mut again_in_part: Vec<usize> = Vec::new();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -5196,16 +5381,23 @@ impl Shadow {
             let at = &mut copied[page - base];
             let taken = (*at).max(ranged);
             if taken == 0 || write > taken {
+                let was = *at;
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                let whole = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
+                if whole {
                     *at = now;
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
                 if again {
                     again_at.push((page, taken));
+                    if keep {
+                        again_was.push((write, was));
+                        if !whole {
+                            again_in_part.push(page);
+                        }
+                    }
                 }
                 if let Some((first, known)) = run
                     && known != again
@@ -5222,11 +5414,50 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let parts = crate::watch::parts_written(&again_at);
+        let runs = if keep && !again_at.is_empty() {
+            let mut kept = self.parts_taken.lock().unwrap_or_else(|e| e.into_inner());
+            let fewer = (!kept.is_empty()).then(|| still_stale_parts(&kept, &again_at, &again_was, &parts)).flatten();
+            let runs = match fewer {
+                None => by_parts(runs, &again_at, &parts),
+                Some(fewer) => {
+                    let all = by_parts(runs.clone(), &again_at, &parts);
+                    let less = by_parts(runs, &again_at, &fewer);
+                    let bytes = |runs: &[(usize, usize, bool)]| runs.iter().map(|r| (r.1 - r.0) as u64).sum::<u64>();
+                    crate::wincopy::note_spared(bytes(&all).saturating_sub(bytes(&less)));
+                    if apply { less } else { all }
+                }
+            };
+            // What the range holds of pages it holds in part is in the copy
+            // as of this asking, copied now or as it was.
+            for &page in &again_in_part {
+                note_parts_taken(&mut kept, &mut copied[page - base], page, (from, to), (start, end), now);
+            }
+            // Pages whose note changed (taken whole) need no parts.
+            kept.retain(|r| copied.get(r.page - base) == Some(&r.base));
+            runs
+        } else {
+            by_parts(runs, &again_at, &parts)
+        };
         if self.window && crate::wincopy::on() {
-            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            // Of what is copied as written since taken: on pages noted
+            // written whole, and by parts.
+            let (mut whole, mut by) = (0u64, 0u64);
+            for &(a, b, _) in runs.iter().filter(|r| r.2) {
+                let mut x = a;
+                while x < b {
+                    let page = x / PAGE;
+                    let y = ((page + 1) * PAGE).min(b);
+                    let noted_whole = again_at.binary_search_by_key(&page, |p| p.0).map_or(true, |i| parts[i] == u16::MAX);
+                    *if noted_whole { &mut whole } else { &mut by } += (y - x) as u64;
+                    x = y;
+                }
+            }
+            crate::wincopy::note_written(whole, by);
             for &(a, b, known) in &runs {
-                if known && crate::wincopy::sample_now() {
+                // (Not a window in the card's memory the CPU maps: reading
+                // it goes through the bus.)
+                if known && !self.mapped && crate::wincopy::sample_now() {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // only read; no shader's range holds it (`update_in`).
                     let held = unsafe { std::slice::from_raw_parts(self.data.add(a - start).cast_const(), b - a) };
@@ -5866,6 +6097,17 @@ impl Shadow {
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// [`Shadow::unbacked`] of a window outside buffers, with no card side.
+    pub(crate) fn unbacked_window(start: u64, data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none, data, 0, start, len);
+        shadow.window = true;
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow

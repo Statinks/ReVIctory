@@ -20,6 +20,20 @@
 //! minute is kept for [`RETURNED_KEEP_MS`] unused (instead of the 2 s the
 //! RAM floor gives while the PC's memory is short), up to [`RETURNED_MOST`]
 //! bytes of such windows beyond the floor, unless commit is short.
+//!
+//! `VICTORY_WINDOW_PART_TAKEN=1` (off by default, live the same way): a
+//! window remembers, of a 64 KiB page a refresh's span holds only in part,
+//! the 4 KiB parts it took and after which asking ([`PartTaken`]), so a
+//! later refresh over them does not copy them again unless they were
+//! written since. Without it such a page is noted as taken only once a span
+//! holds all of it, and until then each refresh over any of it copies what
+//! is written since the page was last taken whole, again and again.
+//!
+//! Why written parts are mostly as the window held them: title memory the
+//! kernel cannot watch (views of physical pages, the runtime's table) is
+//! watched by guards of 64 KiB, and a write anywhere in a block notes all
+//! of it written (`crate::watch`'s `writes_of_views`, `Shard::parts_since`);
+//! the line says how much of what was copied was noted so.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -36,6 +50,14 @@ pub(crate) fn on() -> bool {
 /// (module docs).
 pub(crate) fn keep_returned() -> bool {
     crate::asked_on!("VICTORY_WINDOW_KEEP_RETURNED")
+}
+
+/// Whether windows skip the parts of span-end pages they took and nothing
+/// wrote since (module docs). What the copy decides is the same whichever
+/// way it was the moment before: the records are kept while this or [`on`]
+/// is, and a record only ever lowers what is copied when it is right.
+pub(crate) fn part_taken() -> bool {
+    crate::asked_on!("VICTORY_WINDOW_PART_TAKEN")
 }
 
 /// A window let go this long ago or less is "lately" for [`returning`].
@@ -72,6 +94,114 @@ static CAUSE: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
 /// and of them bytes in 4 KiB that were as the window held them already.
 static SAMPLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Of the sampled 4 KiB pieces that were not as the window held them, their
+/// bytes by how many of them differed: up to 16, 256, 2048, more.
+static DIFFER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the last line, of parts written since taken: bytes on pages noted
+/// written whole (64 KiB guards, the runtime's table, or all 16 parts),
+/// bytes on pages noted by 4 KiB parts; bytes on pages the window took
+/// before that the span holds in part; and bytes of span-end parts a window
+/// took before and nothing wrote since ([`PartTaken`]: left alone with
+/// [`part_taken`], copied again without).
+static WRITTEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The 4 KiB parts of a 64 KiB page.
+pub(crate) const PARTS: usize = 16;
+const PART: usize = PAGE / PARTS;
+
+/// Of a window's 64 KiB page that refreshes' spans held only in part
+/// (`Shadow::copy_stale`): the asking after which each 4 KiB part was taken
+/// by such a span (0: not), and what the window's page-wide note
+/// (`Shadow::copied`) was when they were. A record whose page note changed
+/// since is not used: the page was taken whole, or its note was set by
+/// other means, and the page note says it all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartTaken {
+    pub(crate) page: usize,
+    pub(crate) base: u64,
+    pub(crate) at: [u64; PARTS],
+}
+
+/// Of 64 KiB page `page`, the 4 KiB parts that `[from, to)` holds all of,
+/// each cut to the copy `[start, end)` (a part outside the copy is in
+/// neither).
+pub(crate) fn parts_held(page: usize, from: usize, to: usize, start: usize, end: usize) -> u16 {
+    (0..PARTS).fold(0, |m, k| {
+        let (a, b) = ((page * PAGE + k * PART).max(start), (page * PAGE + (k + 1) * PART).min(end));
+        if a < b && a >= from && b <= to { m | 1 << k } else { m }
+    })
+}
+
+/// Of the parts `stale` of a page (its newest note `write`, its table stamp
+/// `stamp`) that are to be copied as written after the window took the page
+/// whole (after asking `taken`), those still to be copied given the parts'
+/// record `at`: a part taken after an asking `t` newer than `taken` stays
+/// only if it was written after `t`. Nothing was if neither the page's note
+/// nor its stamp is newer than `t`; else as `since(t)` says (the parts
+/// written after `t`, as `crate::watch::parts_written` gives them: all 16
+/// for a page noted whole).
+pub(crate) fn still_stale(
+    stale: u16,
+    taken: u64,
+    write: u64,
+    stamp: Option<u64>,
+    at: &[u64; PARTS],
+    mut since: impl FnMut(u64) -> u16,
+) -> u16 {
+    let mut out = stale;
+    for (k, &t) in at.iter().enumerate() {
+        if out >> k & 1 == 0 || t <= taken {
+            continue;
+        }
+        let quiet = write <= t && stamp.is_none_or(|s| s <= t);
+        if quiet || since(t) >> k & 1 == 0 {
+            out &= !(1 << k);
+        }
+    }
+    out
+}
+
+/// Notes in a page's record `at` that the parts `held` were taken after
+/// asking `now`. When every part of the page that lies in the copy
+/// (`in_copy`) has been taken so, the asking after which all of it was:
+/// the page's own note may say it, and the record is done with.
+pub(crate) fn took_parts(at: &mut [u64; PARTS], held: u16, in_copy: u16, now: u64) -> Option<u64> {
+    for (k, t) in at.iter_mut().enumerate() {
+        if held >> k & 1 != 0 {
+            *t = (*t).max(now);
+        }
+    }
+    let mut least = u64::MAX;
+    for (k, &t) in at.iter().enumerate() {
+        if in_copy >> k & 1 != 0 {
+            if t == 0 {
+                return None;
+            }
+            least = least.min(t);
+        }
+    }
+    (least != u64::MAX).then_some(least)
+}
+
+/// Notes, of parts written since taken, `whole` bytes on pages noted
+/// written whole and `parts` bytes on pages noted by parts.
+pub(crate) fn note_written(whole: u64, parts: u64) {
+    for (i, n) in [(0, whole), (1, parts)] {
+        if n > 0 {
+            WRITTEN[i].fetch_add(n, Relaxed);
+        }
+    }
+}
+
+/// Notes `bytes` of span-end parts a window took before and nothing wrote
+/// since (left alone or copied again, [`part_taken`]).
+pub(crate) fn note_spared(bytes: u64) {
+    if bytes > 0 {
+        WRITTEN[3].fetch_add(bytes, Relaxed);
+    }
+}
+
 /// Windows made over memory let go lately, and their bytes, since the last
 /// line; windows kept past the floor ([`keep_returned`]) at the last sweep
 /// that spared any, and their bytes.
@@ -86,9 +216,22 @@ struct Rec {
     to: usize,
 }
 
-/// The ranges copied since the last line (at most [`RECS_MOST`]).
-static RECS: Mutex<Vec<Rec>> = Mutex::new(Vec::new());
-const RECS_MOST: usize = 1 << 20;
+/// The ranges copied since the last line, by the thread that noted them (a
+/// lock each: the refreshes of a submission run on many threads at once,
+/// and one lock was taken by all of them at every refresh); at most
+/// [`RECS_MOST`] in each.
+static RECS: [Mutex<Vec<Rec>>; RECS_SHARDS] = [const { Mutex::new(Vec::new()) }; RECS_SHARDS];
+const RECS_SHARDS: usize = 16;
+const RECS_MOST: usize = 1 << 18;
+
+/// The [`RECS`] of this thread.
+fn recs_shard() -> &'static Mutex<Vec<Rec>> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Relaxed) as usize % RECS_SHARDS;
+    }
+    &RECS[SHARD.with(|s| *s)]
+}
 /// Ranges not kept for want of room.
 static RECS_LEFT: AtomicU64 = AtomicU64::new(0);
 
@@ -101,9 +244,11 @@ pub(crate) fn note_runs(id: u64, returned: bool, runs: &[(usize, usize, bool)], 
         return;
     }
     let mut bytes = [0u64; CAUSES];
+    let mut known_ends = 0u64;
     for &(a, b, known) in runs {
         if known {
             bytes[Cause::Written as usize] += (b - a) as u64;
+            known_ends += edge_bytes(a, b, from, to, start, end) as u64;
             continue;
         }
         let edge = edge_bytes(a, b, from, to, start, end);
@@ -115,6 +260,9 @@ pub(crate) fn note_runs(id: u64, returned: bool, runs: &[(usize, usize, bool)], 
         if n > 0 {
             c.fetch_add(n, Relaxed);
         }
+    }
+    if known_ends > 0 {
+        WRITTEN[2].fetch_add(known_ends, Relaxed);
     }
     record(id, runs.iter().map(|&(a, b, _)| (a, b)));
 }
@@ -129,7 +277,7 @@ pub(crate) fn note_whole(id: u64, from: usize, to: usize) {
 
 fn record(id: u64, ranges: impl Iterator<Item = (usize, usize)>) {
     let frame = crate::frame::current();
-    let mut recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut recs = recs_shard().lock().unwrap_or_else(|e| e.into_inner());
     for (from, to) in ranges {
         if recs.len() >= RECS_MOST {
             RECS_LEFT.fetch_add(1, Relaxed);
@@ -156,35 +304,76 @@ fn edge_bytes(a: usize, b: usize, from: usize, to: usize, start: usize, end: usi
     bytes
 }
 
-/// Whether to look at this run of parts written since taken (one in 16).
+/// Whether to look at this run of parts written since taken (one in 16, by
+/// a count of the thread's own: one count for all threads was a cache line
+/// they all wrote at every run).
 pub(crate) fn sample_now() -> bool {
-    static N: AtomicU64 = AtomicU64::new(0);
-    N.fetch_add(1, Relaxed).is_multiple_of(16)
+    thread_local! {
+        static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    N.with(|n| {
+        let at = n.get();
+        n.set(at.wrapping_add(1));
+        at.is_multiple_of(16)
+    })
+}
+
+/// The [`DIFFER`] slot of a 4 KiB piece with `n` bytes not as held.
+fn differ_slot(n: usize) -> usize {
+    match n {
+        0..=16 => 0,
+        17..=256 => 1,
+        257..=2048 => 2,
+        _ => 3,
+    }
 }
 
 /// Compares title memory `[at, at + held.len())` with what the window holds
-/// there (`held`), 4 KiB at a time, before the refresh copies it.
+/// there (`held`), 4 KiB at a time from `at`, before the refresh copies it.
+/// Title memory is read up to 256 KiB at a time (it was read 4 KiB at a
+/// time, a kernel copy each).
 pub(crate) fn sample(at: usize, held: &[u8]) {
     thread_local! {
         static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    const PART: usize = 4096;
+    const READ: usize = 64 * PART;
     TITLE.with_borrow_mut(|title| {
         let mut same = 0u64;
+        let mut differ = [0u64; 4];
         let mut off = 0;
         while off < held.len() {
-            let n = PART.min(held.len() - off);
+            let n = READ.min(held.len() - off);
             title.resize(n, 0);
             // (Pages that are not there read as zeros.)
             crate::host::copy_mapped(title.as_mut_ptr(), (at + off) as *const u8, n, false);
-            if title[..n] == held[off..off + n] {
-                same += n as u64;
-            }
+            let (same_here, differ_here) = compare_pieces(&title[..n], &held[off..off + n]);
+            same += same_here;
+            differ.iter_mut().zip(differ_here).for_each(|(d, n)| *d += n);
             off += n;
         }
         SAMPLED[0].fetch_add(held.len() as u64, Relaxed);
         SAMPLED[1].fetch_add(same, Relaxed);
+        for (d, n) in DIFFER.iter().zip(differ) {
+            if n > 0 {
+                d.fetch_add(n, Relaxed);
+            }
+        }
     });
+}
+
+/// Of `title` and `held` (as long), 4 KiB pieces from the first byte on:
+/// the bytes of pieces alike, and those of the others by [`differ_slot`].
+fn compare_pieces(title: &[u8], held: &[u8]) -> (u64, [u64; 4]) {
+    let (mut same, mut differ) = (0u64, [0u64; 4]);
+    for (t, h) in title.chunks(PART).zip(held.chunks(PART)) {
+        if t == h {
+            same += t.len() as u64;
+        } else {
+            let n = t.iter().zip(h).filter(|(a, b)| a != b).count();
+            differ[differ_slot(n)] += t.len() as u64;
+        }
+    }
+    (same, differ)
 }
 
 /// What the ranges of one line copied: in all; each window's bytes once a
@@ -248,12 +437,19 @@ pub(crate) fn line(frames: f64) {
     let kept = [2, 3].map(|i| RETURNED[i].load(Relaxed));
     let cause = CAUSE.each_ref().map(|c| c.swap(0, Relaxed));
     let sampled = SAMPLED.each_ref().map(|c| c.swap(0, Relaxed));
+    let differ = DIFFER.each_ref().map(|c| c.swap(0, Relaxed));
+    let written = WRITTEN.each_ref().map(|c| c.swap(0, Relaxed));
     let left = RECS_LEFT.swap(0, Relaxed);
-    let mut done = {
-        let mut recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
-        take_done(&mut recs, crate::frame::current())
-    };
-    if !on() && !keep_returned() && done.is_empty() && cause.iter().all(|&c| c == 0) {
+    let now = crate::frame::current();
+    let mut done = Vec::new();
+    for shard in &RECS {
+        let mut recs = shard.lock().unwrap_or_else(|e| e.into_inner());
+        if !recs.is_empty() {
+            done.append(&mut take_done(&mut recs, now));
+        }
+    }
+    let parting = part_taken();
+    if !on() && !keep_returned() && !parting && done.is_empty() && cause.iter().all(|&c| c == 0) && written[3] == 0 {
         return;
     }
     let t = tally(&mut done);
@@ -266,7 +462,11 @@ pub(crate) fn line(frames: f64) {
          by cause, per frame of the line ({frames:.0}): {:.1} MB of all, new windows {:.1} MB, windows made again over memory let go in the \
          last minute {:.1} MB, ends of spans (pages held in part) {:.1} MB, written since taken {:.1} MB, not watched (whole) {:.1} MB; \
          of written parts sampled, {:.1} of {:.1} MB were as the window held them; {:.1} windows made again {:.1} MB per frame, \
-         {} kept past the floor ({:.0} MB, VICTORY_WINDOW_KEEP_RETURNED={}); {left} ranges not counted",
+         {} kept past the floor ({:.0} MB, VICTORY_WINDOW_KEEP_RETURNED={}); {left} ranges not counted; \
+         written since taken by how it was noted: {:.1} MB on pages noted written whole (64 KiB guards, the runtime's table, or all 16 \
+         parts), {:.1} MB by 4 KiB parts; {:.1} MB of it on pages taken before that the span holds in part; span-end parts taken before \
+         and not written since {:.1} MB ({} with VICTORY_WINDOW_PART_TAKEN={}); of sampled 4 KiB pieces not as held, by bytes that \
+         differed: up to 16 {:.2} MB, 17-256 {:.2} MB, 257-2048 {:.2} MB, more {:.2} MB",
         t.frames,
         mb(t.total, n),
         t.windows as f64 / n.max(1.0),
@@ -286,6 +486,16 @@ pub(crate) fn line(frames: f64) {
         kept[0],
         mb(kept[1], 1.0),
         u8::from(keep_returned()),
+        mb(written[0], frames),
+        mb(written[1], frames),
+        mb(written[2], frames),
+        mb(written[3], frames),
+        if parting { "left alone" } else { "copied again" },
+        u8::from(parting),
+        mb(differ[0], frames),
+        mb(differ[1], frames),
+        mb(differ[2], frames),
+        mb(differ[3], frames),
     );
 }
 
@@ -458,6 +668,69 @@ mod tests {
         // Let go again later: lately again, and the longer end kept.
         note_gone(&mut gone, 4 * MB, 2 * MB, 100_000);
         assert!(over_gone(&gone, 5 * MB, MB, 100_500, 8 * MB));
+    }
+
+    #[test]
+    fn parts_held_are_those_the_span_holds_all_of_in_the_copy() {
+        use super::{PART, parts_held};
+        let page = 10;
+        let at = |part: usize| page * PAGE + part * PART;
+        // The whole page, a copy over it.
+        assert_eq!(parts_held(page, at(0), at(16), at(0), at(16)), u16::MAX);
+        // Parts 2-5, and a span that cuts parts 1 and 6.
+        assert_eq!(parts_held(page, at(2), at(6), 0, usize::MAX), 0b11_1100);
+        assert_eq!(parts_held(page, at(1) + 1, at(6) + 1, 0, usize::MAX), 0b11_1100);
+        // The copy begins in part 3: part 3 is its piece in the copy, and the
+        // parts before it are in neither.
+        assert_eq!(parts_held(page, at(3) + 100, at(5), at(3) + 100, usize::MAX), 0b1_1000);
+        assert_eq!(parts_held(page, at(0), at(16), at(3) + 100, usize::MAX), !0b111);
+    }
+
+    #[test]
+    fn a_part_taken_after_its_last_write_is_not_stale() {
+        use super::still_stale;
+        let mut at = [0u64; 16];
+        at[1] = 20;
+        at[2] = 8;
+        let never = |_: u64| -> u16 { panic!("not asked") };
+        // Taken whole at 10, written at 15; part 1 taken at 20: clean; part
+        // 2 at 8 (before the page was): as the page says.
+        assert_eq!(still_stale(0b111, 10, 15, None, &at, never), 0b101);
+        // Written at 25: by what the parts noted say.
+        assert_eq!(still_stale(0b111, 10, 25, None, &at, |t| if t == 20 { 0b1 } else { u16::MAX }), 0b101);
+        assert_eq!(still_stale(0b111, 10, 25, None, &at, |_| u16::MAX), 0b111);
+        // A stamp after the part was taken.
+        assert_eq!(still_stale(0b111, 10, 15, Some(21), &at, |_| u16::MAX), 0b111);
+        // A part not to copy anyway stays out.
+        assert_eq!(still_stale(0b100, 10, 15, None, &at, never), 0b100);
+    }
+
+    #[test]
+    fn a_page_whose_parts_were_all_taken_is_taken_as_of_the_oldest() {
+        use super::took_parts;
+        let mut at = [0u64; 16];
+        assert_eq!(took_parts(&mut at, 0x00ff, u16::MAX, 7), None);
+        assert_eq!(took_parts(&mut at, 0x0f00, u16::MAX, 9), None);
+        // Newer askings only raise a part.
+        assert_eq!(took_parts(&mut at, 0x0001, u16::MAX, 3), None);
+        assert_eq!(at[0], 7);
+        assert_eq!(took_parts(&mut at, 0xf000, u16::MAX, 12), Some(7));
+        // Only the parts in the copy count.
+        let mut at = [0u64; 16];
+        assert_eq!(took_parts(&mut at, 0b110, 0b110, 4), Some(4));
+    }
+
+    #[test]
+    fn sampled_pieces_are_told_by_how_much_differs() {
+        use super::{PART, compare_pieces};
+        let held = vec![0u8; 4 * PART + 100];
+        let mut title = held.clone();
+        title[PART + 3] = 1; // 1 byte
+        title[2 * PART..2 * PART + 300].fill(1); // 300 bytes
+        title[4 * PART + 50] = 1; // the short last piece, 1 byte
+        let (same, differ) = compare_pieces(&title, &held);
+        assert_eq!(same, 2 * PART as u64);
+        assert_eq!(differ, [PART as u64 + 100, 0, PART as u64, 0]);
     }
 
     #[test]
