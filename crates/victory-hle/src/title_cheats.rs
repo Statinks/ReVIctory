@@ -1802,6 +1802,16 @@ fn worlds_own(base: usize, entity: usize) -> bool {
 /// player: never the player, `keep` (its vehicles), a vehicle with someone
 /// not the world's in it, or a ped the game says may not be deleted (the
 /// player's group, a script's). How many vehicles and peds.
+/// `VICTORY_TRAFFIC_CLEAR=1`: the no-traffic hold also removes the world's
+/// own vehicles and peds already there. Off by default since 2026-12-02: with
+/// it on the title hung within 30 s to 3 min in three runs of three (the
+/// removal runs wherever the task-queue hook is called, not at a place of the
+/// title's own for deleting).
+fn traffic_clear() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TRAFFIC_CLEAR").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn clear_around(base: usize, player: usize, keep: [usize; 2]) -> (u32, u32) {
     let Some(at) = entity_position(player) else { return (0, 0) };
     let near = |e: usize| entity_position(e).is_some_and(|p| (0..3).map(|i| (p[i] - at[i]) * (p[i] - at[i])).sum::<f32>() <= CLEAR_RADIUS * CLEAR_RADIUS);
@@ -2042,7 +2052,7 @@ fn hold_tick(base: usize) {
         }
         let ms = millis_since_start();
         let player = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
-        if player != 0 && ms.saturating_sub(h.cleared_at) >= CLEAR_EVERY {
+        if player != 0 && traffic_clear() && ms.saturating_sub(h.cleared_at) >= CLEAR_EVERY {
             h.cleared_at = ms;
             let (v, p) = clear_around(base, player, [vehicle, h.last_vehicle]);
             h.removed.0 += u64::from(v);
