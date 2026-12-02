@@ -1487,6 +1487,8 @@ impl Staging {
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::hitch::uploaded(read as u64);
     }
 
     /// For the frame recording: what the image the title's occlusion test is

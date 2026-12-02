@@ -975,6 +975,11 @@ pub(crate) fn asked(ns: u64) {
     ASKING_NS.fetch_add(ns, Relaxed);
 }
 
+/// The landing (microseconds) and the asking (nanoseconds) so far, for `crate::hitch`.
+pub(crate) fn landing_asking() -> [u64; 2] {
+    [LANDING_US.load(Relaxed), ASKING_NS.load(Relaxed)]
+}
+
 /// The run's name: the log's stamp, or now in Unix seconds.
 fn run_name() -> String {
     let stamp = std::env::var_os("VICTORY_LOG_FILE")
