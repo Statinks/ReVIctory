@@ -207,7 +207,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 50] = [
+const CHECKS: [Check; 51] = [
     // Its first instructions, with the TLS index and the per-thread queues
     // (TLS slot 0 + 0x1400).
     Check {
@@ -374,6 +374,12 @@ const CHECKS: [Check; 50] = [
         at: VEHICLE_DELETE,
         hex: "564883ec204889ce8b899c000000e84dbb3c044885c07412f00fbaa8a406000000730731c0e98e000000448b05f75bab098b0d015cab098d410131d241f7f089",
     },
+    // A vehicle id's component (all of it): what the queue's guard reads.
+    Check {
+        what: "vehicle component",
+        at: VEHICLE_COMPONENT,
+        hex: "89c82500003e003d00000400753a81e1ffff01000faf0d897ce005488b058e7ce00583c10d0fb70448483dffff00007417488b0d887ce005480faf81d8000000480381d0000000c331c0c3",
+    },
     Check { what: "ped delete", at: PED_DELETE, hex: "564883ec204889ce4885c974084889f1e8bb8725014885f60f95c04883c4205ec3" },
     Check {
         what: "ped deletable",
@@ -490,6 +496,7 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             natives::RESET_PARKED_VEHICLE_DENSITY,
             "game timer",
             "vehicle delete",
+            "vehicle component",
             "ped delete",
             "ped deletable",
             "script owner",
@@ -1812,36 +1819,125 @@ fn traffic_clear() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_TRAFFIC_CLEAR").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `+0x4db6340(id)`: a vehicle id's component (null for an id that is not
+/// a vehicle's, `(id & 0x3e0000) == 0x40000`); its +0x6a4 bit 0 says the
+/// vehicle is queued for deletion already (`+0x9ea7e0` sets it and queues
+/// only when it was clear; without the component it queues every time).
+const VEHICLE_COMPONENT: usize = 0x4db_6340;
+/// `[+0xa4a0408]`: the deferred-deletion ring `+0x9ea7e0` writes: its size
+/// (u32), +8 the entries, +0x10 the write index, +0x14 the read index (as
+/// the game's flushes, `+0x138baf0`, read it; the game runs them itself).
+const DELETE_QUEUE: usize = 0xa4a_0408;
+/// A vehicle queued and still there after this long (ms) is not queued
+/// again: counted as not deletable.
+const QUEUED_GIVE_UP: u64 = 10_000;
+
+/// What the clearing remembers between passes: the vehicles it queued
+/// (id, when), the ids it gave up on, the peds it deleted (id) that are
+/// still there, and its tallies.
+#[derive(Default)]
+struct Clearing {
+    queued: Vec<(u32, u64)>,
+    given_up: Vec<u32>,
+    peds_tried: Vec<u32>,
+    /// Vehicles gone after being queued, given up, skipped as not a
+    /// vehicle's id or already queued by the game.
+    gone: u64,
+    refused: u64,
+    /// The thread and the first pass logged.
+    said: bool,
+}
+
+static CLEARING: std::sync::Mutex<Clearing> =
+    std::sync::Mutex::new(Clearing { queued: Vec::new(), given_up: Vec::new(), peds_tried: Vec::new(), gone: 0, refused: 0, said: false });
+
+/// The deletion ring's free entries now (`None`: not readable).
+fn delete_queue_room(base: usize) -> Option<u32> {
+    let size = peek(base + DELETE_QUEUE, 4)? as u32;
+    let write = peek(base + DELETE_QUEUE + 0x10, 4)? as u32;
+    let read = peek(base + DELETE_QUEUE + 0x14, 4)? as u32;
+    (size != 0).then(|| size - (write + size - read % size) % size)
+}
+
+/// Removes the world's own vehicles and peds within [`CLEAR_RADIUS`] of the
+/// player: never the player, `keep` (its vehicles), a vehicle with someone
+/// not the world's in it, or a ped the game says may not be deleted (the
+/// player's group, a script's). A vehicle is queued once only, and only with
+/// its component (the game's own guard against queuing twice) and while
+/// the ring has room for a quarter of it; one still there after
+/// [`QUEUED_GIVE_UP`] is not tried again. A ped is tried once. How many
+/// vehicles queued and peds deleted.
 fn clear_around(base: usize, player: usize, keep: [usize; 2]) -> (u32, u32) {
     let Some(at) = entity_position(player) else { return (0, 0) };
     let near = |e: usize| entity_position(e).is_some_and(|p| (0..3).map(|i| (p[i] - at[i]) * (p[i] - at[i])).sum::<f32>() <= CLEAR_RADIUS * CLEAR_RADIUS);
     type DeleteVehicle = unsafe extern "system" fn(usize, u32);
     type KeptOccupant = unsafe extern "system" fn(u32) -> u8;
+    type Component = unsafe extern "system" fn(u32) -> usize;
     type Deletable = unsafe extern "system" fn(usize, u8, u8, u8, u8, u8, u8) -> u8;
     type DeletePed = unsafe extern "system" fn(usize, u8);
+    let mut c = CLEARING.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.said {
+        c.said = true;
+        tracing::info!(
+            thread = crate::title_settings::thread_id(),
+            "title cheats: no traffic's clearing runs here (the holds' frame on the game's task queue 4, where the game makes its own cheats)"
+        );
+    }
+    let now = millis_since_start();
+    let id_of = |e: usize| peek(e + ENTITY_ID, 4).map(|v| v as u32);
+    let vehicles: Vec<(usize, u32)> = pool_live(base, VEHICLE_POOL).into_iter().filter_map(|v| Some((v, id_of(v)?))).collect();
+    // The queued ones: gone, or given up on after a while.
+    let alive = |id: u32| vehicles.iter().any(|(_, i)| *i == id);
+    let before = c.queued.len();
+    let mut give_up = Vec::new();
+    c.queued.retain(|&(id, since)| {
+        if !alive(id) {
+            return false;
+        }
+        if now.saturating_sub(since) >= QUEUED_GIVE_UP {
+            give_up.push(id);
+            return false;
+        }
+        true
+    });
+    c.gone += (before - c.queued.len() - give_up.len()) as u64;
+    if !give_up.is_empty() {
+        tracing::info!(count = give_up.len(), "title cheats: vehicles queued for deletion still there after 10 s: not tried again (not deletable)");
+    }
+    c.given_up.extend(give_up);
+    c.given_up.retain(|id| alive(*id));
+    let room = delete_queue_room(base).unwrap_or(0);
+    let size = peek(base + DELETE_QUEUE, 4).map_or(0, |v| v as u32);
     let mut removed = (0, 0);
-    for v in pool_live(base, VEHICLE_POOL) {
-        if removed.0 >= CLEAR_VEHICLES {
+    for &(v, id) in &vehicles {
+        if removed.0 >= CLEAR_VEHICLES || room.saturating_sub(removed.0) <= size * 3 / 4 {
             break;
         }
-        if keep.contains(&v) || !near(v) || !worlds_own(base, v) {
+        if keep.contains(&v) || c.given_up.contains(&id) || c.queued.iter().any(|q| q.0 == id) || !near(v) || !worlds_own(base, v) {
             continue;
         }
-        let Some(id) = peek(v + ENTITY_ID, 4) else { continue };
-        // SAFETY (both): the game's functions (compared at load), as its
-        // own culling calls them, on a live vehicle of its pool, on its
-        // update.
-        if unsafe { game::<KeptOccupant>(base, VEHICLE_KEPT_OCCUPANT)(id as u32) } & 1 != 0 {
+        // SAFETY (all): the game's functions (compared at load), as its own
+        // culling calls them, on a live vehicle of its pool, on its update.
+        let component = if id & 0x3e_0000 == 0x4_0000 { unsafe { game::<Component>(base, VEHICLE_COMPONENT)(id) } } else { 0 };
+        if component == 0 || peek(component + 0x6a4, 4).is_none_or(|f| f & 1 != 0) {
+            c.refused += 1;
+            c.given_up.push(id);
+            continue;
+        }
+        if unsafe { game::<KeptOccupant>(base, VEHICLE_KEPT_OCCUPANT)(id) } & 1 != 0 {
             continue;
         }
         unsafe { game::<DeleteVehicle>(base, VEHICLE_DELETE)(v, 0) };
+        c.queued.push((id, now));
         removed.0 += 1;
     }
-    for p in pool_live(base, PED_POOL) {
+    let peds: Vec<(usize, u32)> = pool_live(base, PED_POOL).into_iter().filter_map(|p| Some((p, id_of(p)?))).collect();
+    c.peds_tried.retain(|id| peds.iter().any(|(_, i)| i == id));
+    for &(p, id) in &peds {
         if removed.1 >= CLEAR_PEDS {
             break;
         }
-        if p == player || !near(p) || !worlds_own(base, p) {
+        if p == player || c.peds_tried.contains(&id) || !near(p) || !worlds_own(base, p) {
             continue;
         }
         // SAFETY (both): as above, on a live ped of its pool.
@@ -1849,9 +1945,17 @@ fn clear_around(base: usize, player: usize, keep: [usize; 2]) -> (u32, u32) {
             continue;
         }
         unsafe { game::<DeletePed>(base, PED_DELETE)(p, 0) };
+        c.peds_tried.push(id);
         removed.1 += 1;
     }
     removed
+}
+
+/// The clearing's tallies for the log: queued vehicles gone, queued now,
+/// given up on, refused (no component, or queued by the game already).
+fn clearing_said() -> String {
+    let c = CLEARING.lock().unwrap_or_else(|e| e.into_inner());
+    format!("gone {}, queued {}, not deletable {}, refused {}", c.gone, c.queued.len(), c.given_up.len(), c.refused)
 }
 
 /// The six per-frame density natives called with `value`.
@@ -2017,6 +2121,17 @@ fn hold_tick(base: usize) {
     if base == 0 || !HOLDING.load(Relaxed) {
         return;
     }
+    // Which of the game's threads run the holds' frame (task queue 4's
+    // closures): each new one logged, the first eight.
+    {
+        static THREADS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let thread = crate::title_settings::thread_id();
+        let mut seen = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 8 && !seen.contains(&thread) {
+            seen.push(thread);
+            tracing::info!(thread, threads_so_far = seen.len(), "title cheats: the holds' frame runs on this thread of the game's (task queue 4)");
+        }
+    }
     let mut h = holds();
     h.ticks += 1;
     let mut said: Vec<String> = Vec::new();
@@ -2108,6 +2223,7 @@ fn hold_tick(base: usize) {
             weather = h.weather.is_some(),
             traffic = h.traffic.is_some(),
             removed_vehicles = h.removed.0,
+            clearing = %clearing_said(),
             removed_peds = h.removed.1,
             invincible = h.invincible.is_some(),
             "title cheats: bench holds kept (frames since the last such line)"
@@ -2798,7 +2914,8 @@ mod tests {
         let entity = |kind: u32, x: f32| {
             let mut e = vec![0u8; 0x100];
             e[0x70..0x74].copy_from_slice(&x.to_le_bytes());
-            e[0x9c..0xa0].copy_from_slice(&7u32.to_le_bytes());
+            // A vehicle's id (type 2 in bits 17-21); peds ignore it here.
+            e[0x9c..0xa0].copy_from_slice(&(0x4_0000u32 | kind).to_le_bytes());
             e[0xe8..0xec].copy_from_slice(&(kind << 18).to_le_bytes());
             e
         };
@@ -2827,6 +2944,15 @@ mod tests {
         fake.write(SCRIPT_OWNER, &[0x31, 0xc0, 0xc3]);
         fake.write(VEHICLE_KEPT_OCCUPANT, &[0x31, 0xc0, 0xc3]);
         fake.write(PED_DELETABLE, &[0xb0, 0x01, 0xc3]);
+        // Every vehicle's component: a block of ours, not queued yet; the
+        // ring: 64 entries, empty.
+        let component = vec![0u8; 0x700];
+        let mut get = vec![0x48, 0xb8];
+        get.extend(imm(component.as_ptr() as u64));
+        get.push(0xc3);
+        fake.write(VEHICLE_COMPONENT, &get);
+        fake.write(DELETE_QUEUE, &64u32.to_le_bytes());
+        fake.write(DELETE_QUEUE + 0x10, &[0; 8]);
         let mut counts = Box::new([0u64; 2]);
         for (i, at) in [VEHICLE_DELETE, PED_DELETE].into_iter().enumerate() {
             let mut count = vec![0x48, 0xb8];
@@ -2836,11 +2962,19 @@ mod tests {
         }
         let player = p_items.as_ptr() as usize;
         let kept = v_items.as_ptr() as usize + 3 * 0x100;
+        assert_eq!(delete_queue_room(b), Some(64));
         assert_eq!(clear_around(b, player, [kept, 0]), (1, 1));
         // SAFETY: our box, which the fakes wrote.
         assert_eq!(unsafe { std::ptr::read_volatile(&*counts) }, [1, 1]);
+        // Again: the queued vehicle and the deleted ped (both still in the
+        // fake pools) are not tried twice.
+        assert_eq!(clear_around(b, player, [kept, 0]), (0, 0));
+        assert_eq!(unsafe { std::ptr::read_volatile(&*counts) }, [1, 1]);
+        // A full ring takes nothing more.
+        fake.write(DELETE_QUEUE + 0x10, &60u32.to_le_bytes());
+        assert_eq!(delete_queue_room(b), Some(4));
         assert_eq!(entity_position(player + 0x100), Some([20.0, 0.0, 0.0]));
-        drop((v_items, v_words, v_header, p_items, p_words, p_header, counts));
+        drop((v_items, v_words, v_header, p_items, p_words, p_header, counts, component));
     }
 
     /// The game's own image (`VICTORY_TITLE_EXE`), mapped read only as in
