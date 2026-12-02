@@ -37,7 +37,7 @@
 //! | Freeze clock (hold) | `SET_MILLISECONDS_PER_GAME_MINUTE(2^28)` (the length before kept, set back when off); each frame the game minute and the clock are read, and set again (`SET_CLOCK_TIME`) only if they moved |
 //! | Hold clear weather (hold) | the season's clear sky ([`CLEAR_WEATHERS`]: AM_Clear_W in winter, by the types' names in `feed::WEATHER_NAMES`, each checked by its hash), held by the game's own persist (`+0x2371e60(index, 0)`, what `SET_WEATHER_TYPE` reaches; the held type `[+0xab461cc]`), set again whenever it is not that; off: `+0x2370e70` (held type -1) |
 //! | Weather type (hold; the pipe's `weather <name\|index>`) | that type, held as above |
-//! | No traffic or pedestrians (hold) | `SET_RANDOM_VEHICLE_DENSITY(0)` and `SET_PARKED_VEHICLE_DENSITY(0)` (caps the game does not reset; the ones before put back when off); the eight per-frame densities (`title_natives::FRAME_DENSITIES`, reset to 1 by the game each frame) stored at 0 at every call of the game's task-queue function (many a frame, so before the population reads them whatever the frame's order), and their six natives called each frame |
+//! | No traffic or pedestrians (hold) | `SET_RANDOM_VEHICLE_DENSITY(0)` and `SET_PARKED_VEHICLE_DENSITY(0)` (caps the game does not reset; the ones before put back when off); the eight per-frame densities (`title_natives::FRAME_DENSITIES`, reset to 1 by the game each frame) stored at 0 at every call of the game's task-queue function (many a frame, so before the population reads them whatever the frame's order), and their six natives called each frame; the wanted level's most 0 (`+0x582f080`, back when off); every 250 ms the world's own vehicles and peds within 500 m removed (population kind 1-5 at +0xe8 and no script owner; vehicles with someone not the world's in them, the player's current and last vehicle, and peds the game says may not be deleted are kept; at most 30 vehicles and 10 peds a time: `+0x9ea7e0`, `+0x124d700`, sites the Z-ROX trainer lists for 1.0.2.1, compared here at load) |
 //! | Invincible, never wanted (hold) | `SET_ENTITY_PROOFS_ALL(player, true, 6)` when on, again every 2 s or for a new player ped; each frame the wanted level read, cleared (`+0x2367480`, as Clear wanted) when above 0; off: `CLEAR_PED_PROOFS` |
 //!
 //! The holds start off, last while the game runs, and are made on the
@@ -207,7 +207,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 44] = [
+const CHECKS: [Check; 50] = [
     // Its first instructions, with the TLS index and the per-thread queues
     // (TLS slot 0 + 0x1400).
     Check {
@@ -364,6 +364,33 @@ const CHECKS: [Check; 44] = [
         at: WEATHER_SET_PERSIST,
         hex: "56574883ec28390d14407d08764f89d689cfe8c9eaffff89f289f9c70543437d080000000083e202d1eae851e8a1ffc5f057c9b9ffffffff41b001893def427d08893ded427d08893d1f437d08e8feefffff4080e601408835ef427d084883c4285f5ec3",
     },
+    // No traffic's clearing: the vehicle delete (queued), the ped delete,
+    // whether a ped may be deleted, an entity's script owner, a vehicle's
+    // occupants not the world's, and the wanted level's most. All of each
+    // first 0x22-0x4d bytes (the sites the Z-ROX trainer's tables list for
+    // 1.0.2.1, checked here against our exe).
+    Check {
+        what: "vehicle delete",
+        at: VEHICLE_DELETE,
+        hex: "564883ec204889ce8b899c000000e84dbb3c044885c07412f00fbaa8a406000000730731c0e98e000000448b05f75bab098b0d015cab098d410131d241f7f089",
+    },
+    Check { what: "ped delete", at: PED_DELETE, hex: "564883ec204889ce4885c974084889f1e8bb8725014885f60f95c04883c4205ec3" },
+    Check {
+        what: "ped deletable",
+        at: PED_DELETABLE,
+        hex: "4883ec28c5f96ec2448a5c24508a442460448a542458488d542420c4c37920c001c4c37920c102c4c37920c303c5f97e024488520488420566c742060100e87d",
+    },
+    Check { what: "script owner", at: SCRIPT_OWNER, hex: "4883ec28e837912b048b15cd09f6094889c1e8b9c530044885c0750731c04883c428c34889c1488b40084883c1084883c42848ff6038" },
+    Check {
+        what: "vehicle occupants",
+        at: VEHICLE_KEPT_OCCUPANT,
+        hex: "4156565755534883ec20e87189bb0431ff4885c07445488b48084889c64883c640e85ab4ab0489c341be0000380039fb400f95c574274889f189fae850b5ab04",
+    },
+    Check {
+        what: "wanted most",
+        at: WANTED_SET_MAX,
+        hex: "56574883ec28890d40167f0483f9067c138b0d255c6104890d2b167f044883c4285f5ec385c9742189cee8712418fbffc689c789f1e8662418fb29f889c1c1e91f01c1d1f901f9ebce31c9ebca",
+    },
     Check {
         what: "weather persist clear",
         at: WEATHER_CLEAR_PERSIST,
@@ -376,6 +403,25 @@ const CHECKS: [Check; 44] = [
 const WEATHER_PERSIST: usize = 0xab4_61cc;
 const WEATHER_SET_PERSIST: usize = 0x237_1e60;
 const WEATHER_CLEAR_PERSIST: usize = 0x237_0e70;
+
+/// `+0x9ea7e0(vehicle, 0)`: queues a vehicle's deletion (what the game's
+/// own vehicle culling calls).
+const VEHICLE_DELETE: usize = 0x9e_a7e0;
+/// `+0x124d700(ped, 0)`: deletes a ped (some cleanup at once; the game's
+/// deferred-delete queue calls it, `+0x138bbc5`).
+const PED_DELETE: usize = 0x124_d700;
+/// `+0x4c8910(ped, 0, 0, 0, 0, 0, 0)`: whether a ped may be deleted (all
+/// flags 0: only the world's own, outside the player's group, no script's).
+const PED_DELETABLE: usize = 0x4c_8910;
+/// `+0xb82e60(entity)`: the script owning the entity, null for the world's.
+const SCRIPT_OWNER: usize = 0xb8_2e60;
+/// `+0x2fae00(id)`: whether a vehicle carries an occupant that is not the
+/// world's own (the player, a mission ped).
+const VEHICLE_KEPT_OCCUPANT: usize = 0x2f_ae00;
+/// `+0x582f080(level)`: the wanted level's most (`[+0xa0206cc]`; 0: never
+/// wanted) and its points' cap.
+const WANTED_SET_MAX: usize = 0x582_f080;
+const WANTED_MAX: usize = 0xa02_06cc;
 
 /// The checks every cheat needs (the queue and the player).
 const ALWAYS: [&str; 4] = ["task queue", "closure copy", "empty function", "player ped"];
@@ -443,6 +489,14 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             natives::RESET_RANDOM_VEHICLE_DENSITY,
             natives::RESET_PARKED_VEHICLE_DENSITY,
             "game timer",
+            "vehicle delete",
+            "ped delete",
+            "ped deletable",
+            "script owner",
+            "vehicle occupants",
+            "wanted most",
+            "vehicle of an id",
+            "ped of an id",
         ],
         Cheat::Invincible(_) => &[
             "game timer",
@@ -1439,6 +1493,13 @@ struct Holds {
     traffic: Option<(f32, f32)>,
     /// Invincible: the ped last proofed, and when (ms since start).
     invincible: Option<(usize, u64)>,
+    /// No traffic: the wanted level's most before it went on, when the last
+    /// clearing ran (ms), and the vehicles and peds removed so far.
+    wanted_most: Option<i32>,
+    cleared_at: u64,
+    removed: (u64, u64),
+    /// The player's last vehicle (never removed).
+    last_vehicle: usize,
     /// No idle camera: the camera's rotation (z) when it went on, and the
     /// nudges seen so far.
     idle_cam: Option<(f32, u64)>,
@@ -1457,6 +1518,10 @@ static HOLDS: std::sync::Mutex<Holds> =
         invincible: None,
         idle_cam: None,
         idle_byte: false,
+        wanted_most: None,
+        cleared_at: 0,
+        removed: (0, 0),
+        last_vehicle: 0,
         ticks: 0,
         logged: (0, 0),
     });
@@ -1677,6 +1742,108 @@ fn say_weather_types(types: &[u32]) {
     tracing::info!(count = types.len(), types = %listed.join(", "), "title cheats: the game's weather types (index hash name)");
 }
 
+/// The wanted level's most set to `level` (`+0x582f080`).
+fn set_wanted_most(base: usize, level: i32) {
+    type SetMost = unsafe extern "system" fn(i32);
+    // SAFETY: the game's function (compared at load), with a level 0-6, on
+    // the game's update.
+    unsafe { game::<SetMost>(base, WANTED_SET_MAX)(level.clamp(0, 6)) };
+}
+
+/// No traffic's clearing: how often, how far, at most how many a time (ped
+/// deletion does some cleanup at once).
+const CLEAR_EVERY: u64 = 250;
+const CLEAR_RADIUS: f32 = 500.0;
+const CLEAR_VEHICLES: u32 = 30;
+const CLEAR_PEDS: u32 = 10;
+
+/// The live entities of a pool (`[+pool]`: +0 the entries, +8 their size,
+/// +0xc how many, +0x28 a word each, +0x30 the bits a live one's word has).
+fn pool_live(base: usize, pool: usize) -> Vec<usize> {
+    let live = || -> Option<Vec<usize>> {
+        let pool = peek(base + pool, 8).filter(|p| *p != 0)? as usize;
+        let items = peek(pool, 8).filter(|p| *p != 0)? as usize;
+        let size = peek(pool + 8, 4)? as u32 as usize;
+        let slots = (peek(pool + 0xc, 4)? as u32 as usize).min(0x2_0000);
+        let words = read(peek(pool + 0x28, 8)? as usize, slots * 4)?;
+        let mask = peek(pool + 0x30, 4)? as u32;
+        (size != 0).then(|| {
+            words
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(_, w)| mask & !u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == 0)
+                .map(|(i, _)| items + i * size)
+                .collect()
+        })
+    };
+    live().unwrap_or_default()
+}
+
+/// An entity's world position: +0x70 x and y within a 32 m cell, z, the
+/// cell (i16 x, y at +0x7c).
+fn entity_position(entity: usize) -> Option<[f32; 3]> {
+    let b = read(entity + 0x70, 16)?;
+    let f = |i: usize| f32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let cell = |i: usize| f32::from(i16::from_le_bytes([b[i], b[i + 1]])) * 32.0;
+    Some([f(0) + cell(12), f(4) + cell(14), f(8)])
+}
+
+/// Whether an entity is the world's own: its population kind (+0xe8 bits
+/// 18-21) 1-5 and no script owns it.
+fn worlds_own(base: usize, entity: usize) -> bool {
+    let kind = peek(entity + 0xe8, 4).map_or(0, |v| v as u32 >> 18 & 0xf);
+    type Owner = unsafe extern "system" fn(usize) -> usize;
+    // SAFETY: the game's function (compared at load) on a live entity of
+    // its pools, on its update.
+    (1..=5).contains(&kind) && unsafe { game::<Owner>(base, SCRIPT_OWNER)(entity) } == 0
+}
+
+/// Removes the world's own vehicles and peds within [`CLEAR_RADIUS`] of the
+/// player: never the player, `keep` (its vehicles), a vehicle with someone
+/// not the world's in it, or a ped the game says may not be deleted (the
+/// player's group, a script's). How many vehicles and peds.
+fn clear_around(base: usize, player: usize, keep: [usize; 2]) -> (u32, u32) {
+    let Some(at) = entity_position(player) else { return (0, 0) };
+    let near = |e: usize| entity_position(e).is_some_and(|p| (0..3).map(|i| (p[i] - at[i]) * (p[i] - at[i])).sum::<f32>() <= CLEAR_RADIUS * CLEAR_RADIUS);
+    type DeleteVehicle = unsafe extern "system" fn(usize, u32);
+    type KeptOccupant = unsafe extern "system" fn(u32) -> u8;
+    type Deletable = unsafe extern "system" fn(usize, u8, u8, u8, u8, u8, u8) -> u8;
+    type DeletePed = unsafe extern "system" fn(usize, u8);
+    let mut removed = (0, 0);
+    for v in pool_live(base, VEHICLE_POOL) {
+        if removed.0 >= CLEAR_VEHICLES {
+            break;
+        }
+        if keep.contains(&v) || !near(v) || !worlds_own(base, v) {
+            continue;
+        }
+        let Some(id) = peek(v + ENTITY_ID, 4) else { continue };
+        // SAFETY (both): the game's functions (compared at load), as its
+        // own culling calls them, on a live vehicle of its pool, on its
+        // update.
+        if unsafe { game::<KeptOccupant>(base, VEHICLE_KEPT_OCCUPANT)(id as u32) } & 1 != 0 {
+            continue;
+        }
+        unsafe { game::<DeleteVehicle>(base, VEHICLE_DELETE)(v, 0) };
+        removed.0 += 1;
+    }
+    for p in pool_live(base, PED_POOL) {
+        if removed.1 >= CLEAR_PEDS {
+            break;
+        }
+        if p == player || !near(p) || !worlds_own(base, p) {
+            continue;
+        }
+        // SAFETY (both): as above, on a live ped of its pool.
+        if unsafe { game::<Deletable>(base, PED_DELETABLE)(p, 0, 0, 0, 0, 0, 0) } & 1 == 0 {
+            continue;
+        }
+        unsafe { game::<DeletePed>(base, PED_DELETE)(p, 0) };
+        removed.1 += 1;
+    }
+    removed
+}
+
 /// The six per-frame density natives called with `value`.
 fn set_densities(base: usize, value: f32) -> Result<(), String> {
     let all = natives::DENSITY_FRAME.map(|name| natives::handler(base, name));
@@ -1735,6 +1902,10 @@ fn no_traffic(base: usize, on: bool) -> Result<String, String> {
     let mut h = holds();
     if !on {
         let Some(before) = h.traffic.take() else { return Ok("Off (it was not on).".to_owned()) };
+        let most = h.wanted_most.take().unwrap_or(6);
+        set_wanted_most(base, most);
+        let removed = h.removed;
+        tracing::info!(vehicles = removed.0, peds = removed.1, wanted_most = most, "title cheats: no traffic off (removed while on; wanted level's most back)");
         holds_changed(&h);
         let restore = caps_to_restore(before);
         set_vehicle_caps(base, restore)?;
@@ -1751,10 +1922,18 @@ fn no_traffic(base: usize, on: bool) -> Result<String, String> {
     }
     set_densities(base, 0.0)?;
     h.traffic = Some(before);
+    if h.wanted_most.is_none() {
+        h.wanted_most = peek(base + WANTED_MAX, 4).map(|v| v as u32 as i32).filter(|m| (0..=6).contains(m));
+    }
+    set_wanted_most(base, 0);
+    h.removed = (0, 0);
+    h.cleared_at = 0;
     holds_changed(&h);
     Ok(format!(
-        "On: the vehicles' density caps 0 (random and parked, were {:.2}/{:.2}), the per-frame vehicle and ped densities 0 \
-         (no new ones; those there leave as the game removes them). The log says how many are in the world every 10 s.",
+        "On: the vehicles' density caps 0 (random and parked, were {:.2}/{:.2}), the per-frame vehicle and ped densities 0, \
+         the wanted level's most 0 (no police called); the world's own vehicles and peds within {CLEAR_RADIUS} m are removed \
+         every {CLEAR_EVERY} ms (at most {CLEAR_VEHICLES} vehicles and {CLEAR_PEDS} peds a time; never the player, their vehicle, their \
+         group or a script's). The log says how many are in the world every 10 s.",
         before.0, before.1
     ))
 }
@@ -1853,6 +2032,22 @@ fn hold_tick(base: usize) {
             said.push("vehicle density caps set again".to_owned());
         }
         let _ = set_densities(base, 0.0);
+        if peek(base + WANTED_MAX, 4).is_some_and(|m| m as u32 != 0) {
+            set_wanted_most(base, 0);
+            said.push("wanted level's most set to 0 again".to_owned());
+        }
+        let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+        if vehicle != 0 {
+            h.last_vehicle = vehicle;
+        }
+        let ms = millis_since_start();
+        let player = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+        if player != 0 && ms.saturating_sub(h.cleared_at) >= CLEAR_EVERY {
+            h.cleared_at = ms;
+            let (v, p) = clear_around(base, player, [vehicle, h.last_vehicle]);
+            h.removed.0 += u64::from(v);
+            h.removed.1 += u64::from(p);
+        }
     }
     if h.idle_byte
         && let Ok(byte) = natives::handler(base, natives::IDLE_BYTE_CANDIDATE)
@@ -1902,6 +2097,8 @@ fn hold_tick(base: usize) {
             clock = h.clock.is_some(),
             weather = h.weather.is_some(),
             traffic = h.traffic.is_some(),
+            removed_vehicles = h.removed.0,
+            removed_peds = h.removed.1,
             invincible = h.invincible.is_some(),
             "title cheats: bench holds kept (frames since the last such line)"
         );
@@ -1934,6 +2131,8 @@ fn release_holds(base: usize) {
     }
     if let Some(before) = traffic {
         let _ = set_vehicle_caps(base, caps_to_restore(before));
+        let most = holds().wanted_most.take().unwrap_or(6);
+        set_wanted_most(base, most);
     }
     tracing::info!("title cheats: the bench holds let go (the Cheats tab was turned off)");
     for c in [Cheat::FreezeClock(false), Cheat::WeatherClear(false), Cheat::NoTraffic(false), Cheat::Invincible(false), Cheat::NoIdleCam(false), Cheat::IdleByte(false)] {
@@ -2481,7 +2680,17 @@ mod tests {
         for at in natives::FRAME_DENSITIES {
             fake.write(at, &1.0f32.to_le_bytes());
         }
+        // The wanted level's most: a fake that stores its level; no player
+        // here, so no clearing.
+        // mov rax, most ; mov [rax], ecx ; ret
+        let mut most = vec![0x48, 0xb8];
+        most.extend(imm((b + WANTED_MAX) as u64));
+        most.extend([0x89, 0x08, 0xc3]);
+        fake.write(WANTED_SET_MAX, &most);
+        fake.write(WANTED_MAX, &5u32.to_le_bytes());
+        fake.write(PLAYER_PED, &0u64.to_le_bytes());
         assert!(no_traffic(b, true).unwrap().starts_with("On: the vehicles' density caps 0 (random and parked, were 0.50/1.00)"));
+        assert_eq!(peek(b + WANTED_MAX, 4), Some(0));
         assert_eq!(vehicle_caps(b), Some((0.0, 0.0)));
         assert!(FRAME_STORES.load(Relaxed));
         // The per-frame stores (what the task-queue hook does at each
@@ -2496,6 +2705,7 @@ mod tests {
         hold_tick(b);
         assert_eq!(vehicle_caps(b), Some((0.0, 0.0)));
         assert!(no_traffic(b, false).unwrap().starts_with("Off: the vehicles' density caps back to 0.50/1.00"));
+        assert_eq!(peek(b + WANTED_MAX, 4), Some(5));
         assert!(!FRAME_STORES.load(Relaxed));
         hold_tick(b);
         // SAFETY: our box, which the fakes wrote.
@@ -2564,6 +2774,63 @@ mod tests {
         assert!(weather_clear(b, true).is_err());
         assert!(!HOLDING.load(Relaxed));
         drop((position, heading, calls, types));
+    }
+
+    /// No traffic's clearing on fake pools: only the world's own (kind 1-5,
+    /// no script owner), near the player, never the player or a kept
+    /// vehicle, nor a slot that is not live.
+    #[test]
+    fn the_clearing_takes_only_the_worlds_own_near_the_player() {
+        let fake = Fake::new();
+        let b = fake.base;
+        let imm = |v: u64| v.to_le_bytes();
+        // An entity: +0x70 x, y, z (cells 0), +0x9c its id, +0xe8 its kind.
+        let entity = |kind: u32, x: f32| {
+            let mut e = vec![0u8; 0x100];
+            e[0x70..0x74].copy_from_slice(&x.to_le_bytes());
+            e[0x9c..0xa0].copy_from_slice(&7u32.to_le_bytes());
+            e[0xe8..0xec].copy_from_slice(&(kind << 18).to_le_bytes());
+            e
+        };
+        // A pool of `entities` (0x100 each), the live ones' words 0x3.
+        let pool = |entities: &[Vec<u8>], live: &[bool]| {
+            let items: Vec<u8> = entities.concat();
+            let words: Vec<u8> = live.iter().flat_map(|l| if *l { 0x3u32 } else { 0x1 }.to_le_bytes()).collect();
+            let mut header = vec![0u8; 0x38];
+            header[0x8..0xc].copy_from_slice(&0x100u32.to_le_bytes());
+            header[0xc..0x10].copy_from_slice(&(entities.len() as u32).to_le_bytes());
+            header[0x30..0x34].copy_from_slice(&0x3u32.to_le_bytes());
+            (items, words, header)
+        };
+        let vehicles = [entity(1, 10.0), entity(7, 10.0), entity(1, 1000.0), entity(1, 10.0), entity(1, 10.0)];
+        let (v_items, v_words, mut v_header) = pool(&vehicles, &[true, true, true, true, false]);
+        v_header[0..8].copy_from_slice(&imm(v_items.as_ptr() as u64));
+        v_header[0x28..0x30].copy_from_slice(&imm(v_words.as_ptr() as u64));
+        let peds = [entity(1, 0.0), entity(3, 20.0), entity(6, 20.0)];
+        let (p_items, p_words, mut p_header) = pool(&peds, &[true, true, true]);
+        p_header[0..8].copy_from_slice(&imm(p_items.as_ptr() as u64));
+        p_header[0x28..0x30].copy_from_slice(&imm(p_words.as_ptr() as u64));
+        fake.write(VEHICLE_POOL, &imm(v_header.as_ptr() as u64));
+        fake.write(PED_POOL, &imm(p_header.as_ptr() as u64));
+        assert_eq!(pool_live(b, VEHICLE_POOL).len(), 4);
+        // No owner, no kept occupant, every ped deletable; the deletes count.
+        fake.write(SCRIPT_OWNER, &[0x31, 0xc0, 0xc3]);
+        fake.write(VEHICLE_KEPT_OCCUPANT, &[0x31, 0xc0, 0xc3]);
+        fake.write(PED_DELETABLE, &[0xb0, 0x01, 0xc3]);
+        let mut counts = Box::new([0u64; 2]);
+        for (i, at) in [VEHICLE_DELETE, PED_DELETE].into_iter().enumerate() {
+            let mut count = vec![0x48, 0xb8];
+            count.extend(imm(&mut counts[i] as *mut u64 as u64));
+            count.extend([0x48, 0xff, 0x00, 0xc3]);
+            fake.write(at, &count);
+        }
+        let player = p_items.as_ptr() as usize;
+        let kept = v_items.as_ptr() as usize + 3 * 0x100;
+        assert_eq!(clear_around(b, player, [kept, 0]), (1, 1));
+        // SAFETY: our box, which the fakes wrote.
+        assert_eq!(unsafe { std::ptr::read_volatile(&*counts) }, [1, 1]);
+        assert_eq!(entity_position(player + 0x100), Some([20.0, 0.0, 0.0]));
+        drop((v_items, v_words, v_header, p_items, p_words, p_header, counts));
     }
 
     /// The game's own image (`VICTORY_TITLE_EXE`), mapped read only as in
