@@ -5053,6 +5053,7 @@ impl Shadow {
             1
         };
         let us = took.as_micros() as u64;
+        crate::census::copied(self.start as usize, bytes, kind);
         KINDS[kind * 2].fetch_add(bytes as u64, Ordering::Relaxed);
         KINDS[kind * 2 + 1].fetch_add(us, Ordering::Relaxed);
         // Could be in place (`crate::inplace`): in the PC's memory, never

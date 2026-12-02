@@ -2136,6 +2136,9 @@ fn title_waits_line() {
     if let Some(line) = soft::line(secs) {
         tracing::info!("{line}");
     }
+    if let Some(line) = soft::census(secs) {
+        tracing::info!("{line}");
+    }
     let folds: [u64; 3] = std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed));
     tracing::info!(
         "page-mapping copies beside the title per second: {:.1} folded into the one before them, {:.0} pages that needed no change of their own (VICTORY_ALIAS_FOLD); \

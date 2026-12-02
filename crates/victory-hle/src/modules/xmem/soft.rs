@@ -1684,6 +1684,7 @@ fn fault(at: usize, write: bool, pc: usize) -> bool {
         let title = title_offset(pc);
         if title.is_some() {
             count(11, 1);
+            TITLE_TOUCH[write as usize].fetch_add(1, Ordering::Relaxed);
         }
         // The first ones said, by who touched the page: the title's code
         // (its image) or ours.
@@ -1948,6 +1949,179 @@ fn read_write_run(title: usize, host: *mut u8, len: usize, write: bool) -> usize
     }
     drop(sections);
     handled
+}
+
+/// Pages of the table the title's own code touched first, since the last
+/// census: by reading, by writing.
+static TITLE_TOUCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the census is said (`VICTORY_MAP_CENSUS=1`; off unless set).
+fn census_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_CENSUS").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// What one reservation of the title's holds, for [`census`].
+#[derive(Clone, Default)]
+struct Census {
+    views: u64,
+    view_pages: u64,
+    entries: u64,
+    mapped: u64,
+    low: usize,
+    high: usize,
+}
+
+impl Census {
+    fn span(&mut self, at: usize, len: usize) {
+        if self.high == 0 {
+            self.low = at;
+        }
+        self.low = self.low.min(at);
+        self.high = self.high.max(at + len);
+    }
+}
+
+/// How many addresses outside the page pools show each physical page: pages
+/// shown once, twice, three times or more, and pages shown in more than one
+/// reservation. `shown`: a page (its section and index) with the address it
+/// is shown at and the reservation's number.
+fn shown_census(mut shown: Vec<((usize, usize), usize, usize)>) -> [u64; 4] {
+    shown.sort_unstable();
+    shown.dedup();
+    let mut out = [0u64; 4];
+    let mut i = 0;
+    while i < shown.len() {
+        let page = shown[i].0;
+        let n = shown[i..].iter().take_while(|s| s.0 == page).count();
+        out[(n - 1).min(2)] += 1;
+        if shown[i..i + n].iter().any(|s| s.2 != shown[i].2) {
+            out[3] += 1;
+        }
+        i += n;
+    }
+    out
+}
+
+/// `VICTORY_MAP_CENSUS=1`, every ten seconds or so: where the title's
+/// physical pages are shown and what is copied from where. Per reservation
+/// of the title's that holds anything: its views, the table's entries in it
+/// and how many of them are mapped, the span they lie in, and the bytes our
+/// GPU side copied out of it since the last census. Then how many addresses
+/// show one page at once, and whether the title's own code reads or writes
+/// the table's pages it touches. Counts alone: nothing is changed by it.
+pub(super) fn census(secs: f64) -> Option<String> {
+    if !census_on() {
+        return None;
+    }
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    static SECS: AtomicU64 = AtomicU64::new(0);
+    let since = SECS.fetch_add((secs * 1000.0) as u64, Ordering::Relaxed) + (secs * 1000.0) as u64;
+    if TURN.fetch_add(1, Ordering::Relaxed) % 2 == 0 {
+        return None;
+    }
+    let secs = (SECS.swap(0, Ordering::Relaxed).max(since) as f64 / 1000.0).max(0.001);
+    let started = std::time::Instant::now();
+    let reserved: Vec<(usize, usize, bool)> = RESERVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&base, &(len, pool))| (base, len, pool))
+        .collect();
+    let which = |at: usize| reserved.iter().position(|&(base, len, _)| at >= base && at - base < len).unwrap_or(reserved.len());
+    let mut held = vec![Census::default(); reserved.len() + 1];
+    let mut shown: Vec<((usize, usize), usize, usize)> = Vec::new();
+    {
+        let physical = super::physical_raw();
+        for (&at, (len, slice)) in &physical.views {
+            let i = which(at);
+            let pages = len / PAGE;
+            held[i].views += 1;
+            held[i].view_pages += pages as u64;
+            held[i].span(at, *len);
+            // A pool shows every page once, at its own place: the addresses
+            // counted are those elsewhere. (A long view elsewhere is counted
+            // by its first pages alone.)
+            if !reserved.get(i).is_some_and(|r| r.2) {
+                let section = slice.section.handle as usize;
+                shown.extend((0..pages.min(SHOWN_MOST)).map(|k| ((section, slice.index + k), at + k * PAGE, i)));
+            }
+        }
+    }
+    {
+        let table = table();
+        for (&at, entry) in table.iter() {
+            let i = which(at);
+            held[i].entries += 1;
+            held[i].mapped += entry.mapped as u64;
+            held[i].span(at, PAGE);
+            shown.push(((entry.slice.section.handle as usize, entry.slice.index), at, i));
+        }
+    }
+    let [once, twice, more, across] = shown_census(shown);
+    let copied = victory_gpu::census_ranges(&reserved.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>());
+    let mb_s = |bytes: u64| bytes as f64 / 1e6 / secs;
+    let copied_of = |base: usize, len: usize| copied.iter().find(|c| c.0 == (base, len)).map(|c| c.1).unwrap_or([0; 3]);
+    let mut text = format!(
+        "map census (VICTORY_MAP_CENSUS), {} reservations of the title's, over {secs:.1} s:",
+        reserved.len()
+    );
+    for (i, h) in held.iter().enumerate() {
+        let (base, len, pool) = reserved.get(i).copied().unwrap_or((0, 0, false));
+        let c = if i < reserved.len() { copied_of(base, len) } else { copied_of(0, 0) };
+        if h.views + h.entries == 0 && c == [0; 3] {
+            continue;
+        }
+        let name = if i == reserved.len() {
+            "outside them".to_owned()
+        } else {
+            format!("{base:#x} {} MB{}", len >> 20, if pool { " (page pool)" } else { "" })
+        };
+        text += &format!(
+            " [{name}: {} views of {} pages, {} table pages ({} mapped), all within {} MB; copied out of it per second: windows {:.1} MB, title buffers {:.1} MB, copies in card memory {:.1} MB]",
+            h.views,
+            h.view_pages,
+            h.entries,
+            h.mapped,
+            (h.high - h.low) >> 20,
+            mb_s(c[2]),
+            mb_s(c[1]),
+            mb_s(c[0]),
+        );
+    }
+    let touch: [u64; 2] = std::array::from_fn(|i| TITLE_TOUCH[i].swap(0, Ordering::Relaxed));
+    text += &format!(
+        "; physical pages by how many addresses outside the page pools show them: {once} at one, {twice} at two, {more} at three or more, {across} in more than one reservation; \
+         table pages the title's own code touched first per second: {:.1} by reading, {:.1} by writing; the census took {:.2} ms",
+        touch[0] as f64 / secs,
+        touch[1] as f64 / secs,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    Some(text)
+}
+
+/// Pages of one view counted page by page in [`census`]'s tally of addresses.
+const SHOWN_MOST: usize = 4096;
+
+#[cfg(test)]
+mod census_tests {
+    use super::shown_census;
+
+    #[test]
+    fn pages_are_counted_by_the_addresses_that_show_them() {
+        let page = |n: usize| (7usize, n);
+        let shown = vec![
+            (page(1), 0x10000, 0),
+            (page(2), 0x20000, 0),
+            (page(2), 0x30000, 0),
+            (page(3), 0x40000, 0),
+            (page(3), 0x50000, 1),
+            (page(3), 0x60000, 1),
+            // The same address said twice is one address.
+            (page(1), 0x10000, 0),
+        ];
+        assert_eq!(shown_census(shown), [1, 1, 1, 1]);
+    }
 }
 
 /// For the copier's line: what the table did since the last one.
