@@ -24,6 +24,33 @@ pub(crate) fn on() -> bool {
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The PC's free physical memory as [`refresh`] last read it, bytes (0: not yet).
+static FREE: AtomicU64 = AtomicU64::new(0);
+
+/// For `crate::hitch`: when the last trim (or sweep of slices that released something) began
+/// and ended, coarse ms (began 0: none yet; ended under began: running).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn trim_span() -> (u64, u64) {
+    (trim::SPAN[0].load(Ordering::Relaxed), trim::SPAN[1].load(Ordering::Relaxed))
+}
+
+/// For `crate::hitch`: bytes the trim's slices released so far.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn trim_released() -> u64 {
+    trim::RELEASED.load(Ordering::Relaxed)
+}
+
+/// For `crate::hitch`: the PC's free memory as last read and the trim's line, bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn free_and_line() -> (u64, u64) {
+    (FREE.load(Ordering::Relaxed), trim::LINE.load(Ordering::Relaxed))
+}
+
+/// For `crate::hitch`: `VICTORY_TRIM_MODE` as taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn trim_mode() -> &'static str {
+    trim::mode().name()
+}
 
 /// The PC's free physical memory now, bytes (0 if it cannot be read).
 fn physical_free() -> u64 {
@@ -142,6 +169,7 @@ pub(crate) fn refresh() {
     // VICTORY_RESIDENCY off; run 031948 fell to 791 MB free).
     if !on() {
         if let Some(status) = memory_status() {
+            FREE.store(status.ullAvailPhys, Ordering::Relaxed);
             trim::look(status.ullAvailPhys, status.ullTotalPhys);
         }
         return;
@@ -149,6 +177,7 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    FREE.store(physical, Ordering::Relaxed);
     trim::look(physical, status.ullTotalPhys);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
@@ -224,14 +253,126 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 ///
 /// It is done again no sooner than half a minute later, and two minutes later when the last
 /// one gave back less than 512 MB (the memory is then held by others, or in use).
+///
+/// # How (`VICTORY_TRIM_MODE`)
+///
+/// On an RX 9070 XT with 32 GB (two sessions of 2 h 47 and 1 h 47 on 2026-12-01, 47 and 25
+/// trims) the whole-process trim took 1.4-2.1 s each time and the working set from about
+/// 15.3 GB to 3.2 GB, yet the PC's free memory rose by a median of 516 and 685 MB only (under
+/// 512 MB in 23 of 47 and 8 of 25), and the working set was back at 15 GB by the next one, 56
+/// to 122 s later: most of what is taken there is in use and comes straight back. Of the worst
+/// ten-second windows (under 15 fps) a third had a trim within 12 s. Hence the modes:
+///
+/// * `whole` (the default until the others are measured): as above, `K32EmptyWorkingSet` on the
+///   process. Ten seconds after each, a line says how much of what was taken was back.
+/// * `gated`: the same call from a thread at `THREAD_PRIORITY_BELOW_NORMAL`, and when more than
+///   half of what the last one took was back in the working set ten seconds later, the next
+///   waits twice as long, and twice again (30 s, 1, 2, 4, 8 min at most) until one is not
+///   undone; with free memory under half the line, the plain rest again.
+/// * `slices`: a thread releases private committed pages a few at a time, from one and a half
+///   times the line down (64 MB a second there, 512 MB at the line, 1 GiB below it). It walks
+///   the address space with `VirtualQuery`, 4 MB of addresses at a time, asks
+///   `K32QueryWorkingSetEx` which of those pages are in the working set, and calls
+///   `VirtualUnlock` on each run of them that is private, not locked and not a large page; a
+///   millisecond's sleep after every 16 MB. Ten seconds after a piece was released it is asked
+///   again: with more than a quarter of the pages back, that 4 MB is hot and is left alone for
+///   2 minutes, then 4, 8, 16 when it is found hot again. A pass over the address space begins
+///   no sooner than a minute after the last began. Mapped files and sections and images are
+///   never touched: the driver's shader cache and the card's mapped memory are among them and
+///   cannot be told from ours with `VirtualQuery`. For what that leaves, the whole process is
+///   still emptied when free memory falls under half the line (every 2 minutes at most).
+///
+/// # What Microsoft's reference says, and what it does not
+///
+/// Read on learn.microsoft.com on 2026-12-02:
+///
+/// * `EmptyWorkingSet` "removes as many pages as possible from the working set"; the same as
+///   `SetProcessWorkingSetSize(Ex)` with both sizes -1. Neither takes a range or an amount.
+/// * `VirtualUnlock`: "Calling VirtualUnlock on a range of memory that is not locked releases
+///   the pages from the process's working set"; if any page of the range is not locked it
+///   "removes such pages from the working set, sets last error to ERROR_NOT_LOCKED, and returns
+///   FALSE". So FALSE is the expected answer here, and TRUE means the range was locked with
+///   `VirtualLock` and is no longer (counted in the minute's line; nothing in this workspace
+///   locks pages, and pages `QueryWorkingSetEx` shows as locked are passed over).
+/// * `PSAPI_WORKING_SET_EX_BLOCK` has Valid, ShareCount, Win32Protection, Shared, Node, Locked,
+///   LargePage and Bad. Nothing in it tells a page's age or whether it was read lately, and no
+///   other documented call does: which pages the title touched in the last seconds cannot be
+///   asked. The hot pieces above are found by releasing and looking again instead.
+/// * `SetProcessWorkingSetSizeEx` with a maximum: by default "the system might allow an
+///   application to exceed its maximum" when memory is abundant, and
+///   `QUOTA_LIMITS_HARDWS_MAX_ENABLE` makes it a limit never exceeded. Not used: a hard limit
+///   makes Windows choose the pages, at the moment of the fault, and a soft one is this trim
+///   left to Windows.
+/// * `PROCESS_MEMORY_COUNTERS::PageFaultCount` is "the number of page faults", a DWORD, soft
+///   and hard together.
+///
+/// Not in the reference, tried here (the tests at the end of this file, Windows 11 26300):
+/// released pages keep their bytes and read back the same; `QueryWorkingSetEx` shows them as
+/// not valid right after and valid again once read; asking it about addresses that are not
+/// allocated succeeds and shows them as not valid.
+///
+/// Assumed, not verified: that a released private page is treated like one `EmptyWorkingSet`
+/// took (onto the modified list, back with a soft fault until it is written out and reused);
+/// that page protections, guard pages and write watches are as untouched by `VirtualUnlock` as
+/// they are by `EmptyWorkingSet`, which has run here since 2026-11-30; that many short calls
+/// hold up other threads' page faults less than one call of 1.7 s (the reason for slices; the
+/// minute's line gives the longest call); that below-normal priority helps `gated` at all.
 mod trim {
     use super::{GIB, MIB};
+    use std::collections::{HashMap, VecDeque};
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     static BUSY: AtomicBool = AtomicBool::new(false);
     /// When the last one ended (coarse ms; 0: none yet), and what it gave back, bytes.
     static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// When the last release (a whole trim, or a sweep of slices that released something)
+    /// began and ended, coarse ms (began 0: none yet; ended under began: running).
+    pub(super) static SPAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Bytes the slices released so far.
+    pub(super) static RELEASED: AtomicU64 = AtomicU64::new(0);
+    /// The line in use, bytes (0: off or not asked yet).
+    pub(super) static LINE: AtomicU64 = AtomicU64::new(0);
+    /// `gated`: whole trims in a row that were undone within ten seconds.
+    static STRIKES: AtomicU64 = AtomicU64::new(0);
+
+    /// `VICTORY_TRIM_MODE`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Mode {
+        Whole,
+        Gated,
+        Slices,
+    }
+
+    impl Mode {
+        pub(super) fn name(self) -> &'static str {
+            match self {
+                Mode::Whole => "whole",
+                Mode::Gated => "gated",
+                Mode::Slices => "slices",
+            }
+        }
+    }
+
+    /// The mode `asked` for; anything else than `gated` and `slices` is `whole`.
+    pub(super) fn mode_of(asked: Option<&str>) -> Mode {
+        match asked.map(str::trim) {
+            Some("slices") => Mode::Slices,
+            Some("gated") => Mode::Gated,
+            _ => Mode::Whole,
+        }
+    }
+
+    pub(super) fn mode() -> Mode {
+        static MODE: OnceLock<Mode> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let mode = mode_of(std::env::var("VICTORY_TRIM_MODE").ok().as_deref());
+            if mode != Mode::Whole {
+                tracing::info!(target: "victory_gpu::memory", "the working-set trim: VICTORY_TRIM_MODE={}", mode.name());
+            }
+            mode
+        })
+    }
 
     /// The line in bytes under which memory is short on a PC of `total` bytes; `None`: off.
     pub(super) fn line(total: u64, off: bool, mb: Option<u64>) -> Option<u64> {
@@ -257,6 +398,118 @@ mod trim {
         if gave < 512 * MIB { 120_000 } else { 30_000 }
     }
 
+    /// Whether a whole trim that took `taken` bytes out of the working set was undone: more
+    /// than half of them were `back` ten seconds later.
+    pub(super) fn undone(taken: u64, back: u64) -> bool {
+        taken != 0 && back > taken / 2
+    }
+
+    /// `gated`: the rest after a trim that gave back `gave` bytes, the last `strikes` of them
+    /// undone, with `physical` bytes free and the line at `line`: doubled for each undone one
+    /// (8 minutes at most), but the plain rest with less than half the line free.
+    pub(super) fn rest_gated(gave: u64, strikes: u64, physical: u64, line: u64) -> u64 {
+        let rest = rest(gave);
+        if physical < line / 2 { rest } else { (rest << strikes.min(4)).min(480_000) }
+    }
+
+    /// `slices`: how many bytes a sweep (one a second) is to release with `free` bytes of the
+    /// PC's memory free and the line at `line`: nothing from one and a half times the line up,
+    /// 64 MiB just under that, rising to 512 MiB at the line, and 1 GiB under it.
+    pub(super) fn slice_bytes(free: u64, line: u64) -> u64 {
+        let start = line + line / 2;
+        if free >= start {
+            0
+        } else if free <= line {
+            GIB
+        } else {
+            64 * MIB + (u128::from(448 * MIB) * u128::from(start - free) / u128::from(start - line)) as u64
+        }
+    }
+
+    pub(super) const PAGE: usize = 4096;
+    /// Pages are asked about, released and judged in pieces of this many bytes of addresses.
+    pub(super) const CHUNK: usize = 4 << 20;
+    /// A sweep looks at this many bytes of committed private addresses at most.
+    const SCAN_MOST: u64 = 4 * GIB;
+    /// A millisecond's sleep after this many bytes released.
+    const PAUSE_EVERY: u64 = 16 * MIB;
+    /// A released piece is looked at again this many ms later.
+    const JUDGE_MS: u64 = 10_000;
+    /// A pass over the address space begins no sooner than this many ms after the last began.
+    const PASS_MS: u64 = 60_000;
+    /// Where a pass begins (nothing is mapped under 64 KiB).
+    const LOWEST: usize = 0x1_0000;
+
+    /// Whether a region with this state and type (`MEMORY_BASIC_INFORMATION`) is swept:
+    /// committed and private. Mapped views and images are not (see the module's comment).
+    pub(super) fn wanted(state: u32, kind: u32) -> bool {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_PRIVATE: u32 = 0x2_0000;
+        state == MEM_COMMIT && kind == MEM_PRIVATE
+    }
+
+    /// A `PSAPI_WORKING_SET_EX_INFORMATION`: an address and what `QueryWorkingSetEx` says of it.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Page {
+        pub at: usize,
+        pub flags: usize,
+    }
+
+    /// The bits of `PSAPI_WORKING_SET_EX_BLOCK`: Valid, Shared, Locked, LargePage, Bad.
+    pub(super) const VALID: usize = 1;
+    pub(super) const SHARED: usize = 1 << 15;
+    pub(super) const LOCKED: usize = 1 << 22;
+    pub(super) const LARGE: usize = 1 << 23;
+    pub(super) const BAD: usize = 1 << 31;
+
+    /// Whether a page with these flags is released: in the working set, and neither shared,
+    /// locked, a large page nor bad.
+    pub(super) fn releasable(flags: usize) -> bool {
+        flags & VALID != 0 && flags & (SHARED | LOCKED | LARGE | BAD) == 0
+    }
+
+    /// The next run of releasable pages at or after `from`: where it starts and how many.
+    pub(super) fn next_run(pages: &[Page], from: usize) -> Option<(usize, usize)> {
+        let start = from + pages.get(from..)?.iter().position(|p| releasable(p.flags))?;
+        let len = pages[start..].iter().take_while(|p| releasable(p.flags)).count();
+        Some((start, len))
+    }
+
+    /// The pieces found hot: until when each is left alone (coarse ms), and how often in a row
+    /// it was found hot.
+    #[derive(Default)]
+    pub(super) struct Hot(HashMap<usize, (u64, u8)>);
+
+    impl Hot {
+        /// Whether piece `chunk` is left alone at `now`.
+        pub(super) fn skip(&self, chunk: usize, now: u64) -> bool {
+            self.0.get(&chunk).is_some_and(|&(until, _)| now < until)
+        }
+
+        /// Of `released` pages of piece `chunk`, `back` were in the working set again at `now`,
+        /// ten seconds later. With more than a quarter back it is hot (true): left alone for 2
+        /// minutes, and 4, 8, 16 the next times in a row. Under 16 pages say nothing.
+        pub(super) fn judge(&mut self, chunk: usize, released: u32, back: u32, now: u64) -> bool {
+            if released < 16 {
+                return false;
+            }
+            if u64::from(back) * 4 > u64::from(released) {
+                let level = self.0.get(&chunk).map_or(1, |&(_, level)| (level + 1).min(4));
+                self.0.insert(chunk, (now + (120_000 << (level - 1)), level));
+                true
+            } else {
+                self.0.remove(&chunk);
+                false
+            }
+        }
+
+        /// The pieces left alone at `now`.
+        pub(super) fn held(&self, now: u64) -> usize {
+            self.0.values().filter(|&&(until, _)| now < until).count()
+        }
+    }
+
     fn working_set() -> u64 {
         use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -266,47 +519,398 @@ mod trim {
         c.WorkingSetSize as u64
     }
 
+    /// A release begins (for [`SPAN`]).
+    fn begins() {
+        SPAN[1].store(0, Ordering::Relaxed);
+        SPAN[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+    }
+
+    fn ends() {
+        SPAN[1].store(crate::host::coarse_ms().max(SPAN[0].load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+
     /// Asked once a second with the PC's free and whole memory.
     pub(super) fn look(physical: u64, total: u64) {
         let Some(line) = asked(total) else { return };
-        if physical >= line {
+        LINE.store(line, Ordering::Relaxed);
+        let mode = mode();
+        let gave = LAST[1].load(Ordering::Relaxed);
+        // Under what the whole process is emptied, and how long after the last time.
+        let (under, rest) = match mode {
+            Mode::Whole => (line, rest(gave)),
+            Mode::Gated => (line, rest_gated(gave, STRIKES.load(Ordering::Relaxed), physical, line)),
+            Mode::Slices => {
+                start_slices(line);
+                (line / 2, 120_000)
+            }
+        };
+        if physical >= under {
             return;
         }
         let now = crate::host::coarse_ms();
         let last = LAST[0].load(Ordering::Relaxed);
-        if last != 0 && now.saturating_sub(last) < rest(LAST[1].load(Ordering::Relaxed)) {
+        if last != 0 && now.saturating_sub(last) < rest {
             return;
         }
         if BUSY.swap(true, Ordering::Relaxed) {
             return;
         }
-        let spawned = std::thread::Builder::new().name("victory-trim".into()).spawn(move || {
-            use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let (set, began) = (working_set(), std::time::Instant::now());
-            // SAFETY: our own process; the call takes pages out of its working set and changes
-            // nothing they hold.
-            let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
-            let took = began.elapsed().as_millis();
-            let free = super::physical_free();
-            let gave = free.saturating_sub(physical);
-            tracing::warn!(
-                target: "victory_gpu::memory",
-                "the PC ran short of memory ({} MB free, under the line of {} MB): the process's memory it does not touch \
-                 was handed back in {took} ms (VICTORY_TRIM=0: not done): {} -> {} MB in the working set, {} MB free now{}",
-                physical / MIB,
-                line / MIB,
-                set / MIB,
-                working_set() / MIB,
-                free / MIB,
-                if ok { "" } else { "; Windows refused" }
-            );
-            LAST[1].store(gave, Ordering::Relaxed);
-            LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
-            BUSY.store(false, Ordering::Relaxed);
-        });
+        let spawned = std::thread::Builder::new().name("victory-trim".into()).spawn(move || empty(physical, under, mode));
         if spawned.is_err() {
             BUSY.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// The whole process's working set is emptied (on a thread of its own), and ten seconds
+    /// later it is seen how much of it was back.
+    fn empty(physical: u64, line: u64, mode: Mode) {
+        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        if mode == Mode::Gated {
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        }
+        let (set, began) = (working_set(), std::time::Instant::now());
+        begins();
+        // SAFETY: our own process; the call takes pages out of its working set and changes
+        // nothing they hold.
+        let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
+        ends();
+        let took = began.elapsed().as_millis();
+        let (free, after) = (super::physical_free(), working_set());
+        let gave = free.saturating_sub(physical);
+        tracing::warn!(
+            target: "victory_gpu::memory",
+            "the PC ran short of memory ({} MB free, under the line of {} MB): the process's memory it does not touch \
+             was handed back in {took} ms (VICTORY_TRIM=0: not done): {} -> {} MB in the working set, {} MB free now{}",
+            physical / MIB,
+            line / MIB,
+            set / MIB,
+            after / MIB,
+            free / MIB,
+            if ok { "" } else { "; Windows refused" }
+        );
+        LAST[1].store(gave, Ordering::Relaxed);
+        LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+        BUSY.store(false, Ordering::Relaxed);
+        // No trim follows within these ten seconds: the shortest rest is thirty.
+        std::thread::sleep(std::time::Duration::from_millis(JUDGE_MS));
+        let (taken, back) = (set.saturating_sub(after), working_set().saturating_sub(after));
+        let strikes = if undone(taken, back) { STRIKES.load(Ordering::Relaxed) + 1 } else { 0 };
+        STRIKES.store(strikes, Ordering::Relaxed);
+        let free = super::physical_free();
+        tracing::info!(
+            target: "victory_gpu::memory",
+            "ten seconds after that trim {} of the {} MB it took were back in the working set ({}%); {} MB free now; \
+             VICTORY_TRIM_MODE={}{}",
+            back / MIB,
+            taken / MIB,
+            back * 100 / taken.max(1),
+            free / MIB,
+            mode.name(),
+            if mode == Mode::Gated {
+                format!(": {strikes} undone in a row, the next no sooner than {} s after it", rest_gated(gave, strikes, free, line) / 1000)
+            } else {
+                String::new()
+            }
+        );
+    }
+
+    /// What `QueryWorkingSetEx` says of `pages` (their `at` set); false: it failed.
+    fn query(pages: &mut [Page]) -> bool {
+        use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: our own process; `Page` is laid out as PSAPI_WORKING_SET_EX_INFORMATION (an
+        // address, then a word of flags), and the size is that of the slice.
+        unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), size_of_val(pages) as u32) != 0 }
+    }
+
+    /// What the slices did since the last line of theirs.
+    #[derive(Default)]
+    struct Stats {
+        /// Bytes released, sweeps that released something, calls of `VirtualUnlock`, the
+        /// longest of them in microseconds, and those that found locked pages.
+        released: u64,
+        sweeps: u32,
+        calls: u32,
+        longest_us: u64,
+        unlocked: u32,
+        /// Pages judged ten seconds after their release, those of them back, pieces found hot.
+        judged: u64,
+        back: u64,
+        hot: u32,
+    }
+
+    /// Takes the releasable pages of `pages` (consecutive, queried) out of the working set.
+    /// How many.
+    fn release(pages: &[Page], stats: &mut Stats) -> u32 {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        let (mut from, mut released) = (0, 0);
+        while let Some((start, len)) = next_run(pages, from) {
+            let began = std::time::Instant::now();
+            // SAFETY: pages of our own process that `QueryWorkingSetEx` just showed as not
+            // locked: the call takes them out of the working set and changes nothing they
+            // hold (it fails with ERROR_NOT_LOCKED, as documented for such pages).
+            let unlocked = unsafe { VirtualUnlock(pages[start].at as *const _, len * PAGE) } != 0;
+            stats.longest_us = stats.longest_us.max(began.elapsed().as_micros() as u64);
+            stats.calls += 1;
+            stats.unlocked += u32::from(unlocked);
+            released += len as u32;
+            from = start + len;
+        }
+        released
+    }
+
+    /// The slices' walk over the address space.
+    struct Sweeper {
+        cursor: usize,
+        /// When the pass under way began, and before when the next does not (coarse ms).
+        pass_began: u64,
+        not_before: u64,
+        passes: u32,
+        hot: Hot,
+        /// Released ranges waiting to be judged, each within one piece: from, to, pages
+        /// released, when.
+        judging: VecDeque<(usize, usize, u32, u64)>,
+        pages: Vec<Page>,
+        stats: Stats,
+    }
+
+    impl Sweeper {
+        fn new() -> Self {
+            Self {
+                cursor: LOWEST,
+                pass_began: 0,
+                not_before: 0,
+                passes: 0,
+                hot: Hot::default(),
+                judging: VecDeque::new(),
+                pages: vec![Page::default(); CHUNK / PAGE],
+                stats: Stats::default(),
+            }
+        }
+
+        /// Releases up to about `want` bytes from where the last sweep stopped. How many.
+        fn sweep(&mut self, want: u64, now: u64) -> u64 {
+            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+            if now < self.not_before {
+                return 0;
+            }
+            if self.cursor == LOWEST {
+                self.pass_began = now;
+            }
+            let (mut released, mut scanned, mut since_pause, mut marked) = (0u64, 0u64, 0u64, false);
+            while released < want && scanned < SCAN_MOST {
+                // SAFETY: plain data the call fills in, for an address of our own process.
+                let (info, got) = unsafe {
+                    let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                    let got = VirtualQuery(self.cursor as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
+                    (info, got)
+                };
+                let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+                if got == 0 || end <= self.cursor {
+                    // Past the last region: the pass is over.
+                    self.cursor = LOWEST;
+                    self.passes += 1;
+                    self.not_before = self.pass_began + PASS_MS;
+                    break;
+                }
+                if !wanted(info.State, info.Type) {
+                    self.cursor = end;
+                    continue;
+                }
+                while self.cursor < end && released < want && scanned < SCAN_MOST {
+                    let piece_end = end.min((self.cursor | (CHUNK - 1)) + 1);
+                    let (chunk, n) = (self.cursor / CHUNK, (piece_end - self.cursor) / PAGE);
+                    if !self.hot.skip(chunk, now) {
+                        for (i, page) in self.pages[..n].iter_mut().enumerate() {
+                            *page = Page { at: self.cursor + i * PAGE, flags: 0 };
+                        }
+                        if query(&mut self.pages[..n]) && next_run(&self.pages[..n], 0).is_some() {
+                            if !marked {
+                                marked = true;
+                                begins();
+                            }
+                            let pages = release(&self.pages[..n], &mut self.stats);
+                            match self.judging.back_mut() {
+                                Some(last) if last.0 / CHUNK == chunk && last.1 <= self.cursor => {
+                                    (last.1, last.2) = (piece_end, last.2 + pages);
+                                }
+                                _ => self.judging.push_back((self.cursor, piece_end, pages, now)),
+                            }
+                            let bytes = u64::from(pages) * PAGE as u64;
+                            released += bytes;
+                            since_pause += bytes;
+                            RELEASED.fetch_add(bytes, Ordering::Relaxed);
+                            if since_pause >= PAUSE_EVERY {
+                                since_pause = 0;
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        }
+                    }
+                    scanned += (piece_end - self.cursor) as u64;
+                    self.cursor = piece_end;
+                }
+            }
+            if marked {
+                ends();
+                self.stats.sweeps += 1;
+                self.stats.released += released;
+            }
+            // Never more waiting than a pass can leave.
+            while self.judging.len() > 16_384 {
+                self.judging.pop_front();
+            }
+            released
+        }
+
+        /// Looks again at the pieces released ten seconds ago and more.
+        fn judge(&mut self, now: u64) {
+            while let Some(&(from, to, released, at)) = self.judging.front() {
+                if now.saturating_sub(at) < JUDGE_MS {
+                    break;
+                }
+                self.judging.pop_front();
+                let (chunk, pages) = (from / CHUNK, &mut self.pages[..(to - from) / PAGE]);
+                for (i, page) in pages.iter_mut().enumerate() {
+                    *page = Page { at: from + i * PAGE, flags: 0 };
+                }
+                if !query(pages) {
+                    continue;
+                }
+                let back = pages.iter().filter(|p| releasable(p.flags)).count() as u32;
+                self.stats.judged += u64::from(released);
+                self.stats.back += u64::from(back.min(released));
+                self.stats.hot += u32::from(self.hot.judge(chunk, released, back, now));
+            }
+        }
+    }
+
+    /// `slices`: the thread is started, once.
+    fn start_slices(line: u64) {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("victory-trim".into()).spawn(move || {
+            let mut sweeper = Sweeper::new();
+            let mut logged = crate::host::coarse_ms();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = crate::host::coarse_ms();
+                sweeper.judge(now);
+                let free = super::physical_free();
+                let want = if free == 0 { 0 } else { slice_bytes(free, line) };
+                // Not beside a trim of the whole process.
+                if want != 0 && !BUSY.load(Ordering::Relaxed) {
+                    sweeper.sweep(want, now);
+                }
+                if now.saturating_sub(logged) < 60_000 {
+                    continue;
+                }
+                logged = now;
+                let s = std::mem::take(&mut sweeper.stats);
+                if s.released == 0 && s.judged == 0 {
+                    continue;
+                }
+                let mb = |pages: u64| pages * PAGE as u64 / MIB;
+                tracing::info!(
+                    target: "victory_gpu::memory",
+                    "the trim in slices (VICTORY_TRIM_MODE=slices), the last minute: {} MB taken out of the working set by {} \
+                     sweeps in {} calls, the longest {:.2} ms; of {} MB looked at again ten seconds after their release {} MB \
+                     were back ({}%), {} pieces of 4 MB newly left alone as hot, {} left alone now; {} passes over the address \
+                     space so far; {} MB of the PC's memory free (slices under {} MB, the whole process under {} MB), working \
+                     set {} MB{}",
+                    s.released / MIB,
+                    s.sweeps,
+                    s.calls,
+                    s.longest_us as f64 / 1e3,
+                    mb(s.judged),
+                    mb(s.back),
+                    s.back * 100 / s.judged.max(1),
+                    s.hot,
+                    sweeper.hot.held(now),
+                    sweeper.passes,
+                    free / MIB,
+                    (line + line / 2) / MIB,
+                    line / 2 / MIB,
+                    working_set() / MIB,
+                    if s.unlocked == 0 { String::new() } else { format!("; {} calls found locked pages and unlocked them", s.unlocked) }
+                );
+            }
+        });
+        if spawned.is_err() {
+            STARTED.store(false, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        /// `len` bytes of fresh private memory, each page written.
+        fn touched(len: usize) -> *mut u8 {
+            // SAFETY: a fresh allocation of our own, written within its length.
+            unsafe {
+                let at = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+                assert!(!at.is_null());
+                for page in 0..len / PAGE {
+                    at.add(page * PAGE).cast::<u64>().write(0xfeed_0000 + page as u64);
+                }
+                at
+            }
+        }
+
+        fn asked(at: usize, n: usize) -> Vec<Page> {
+            let mut pages: Vec<Page> = (0..n).map(|i| Page { at: at + i * PAGE, flags: 0 }).collect();
+            assert!(query(&mut pages));
+            pages
+        }
+
+        #[test]
+        fn released_pages_leave_the_working_set_keep_their_bytes_and_come_back_when_read() {
+            const N: usize = 64;
+            let at = touched(N * PAGE);
+            let pages = asked(at as usize, N);
+            assert!(pages.iter().all(|p| releasable(p.flags)), "written private pages are in the working set");
+            let mut stats = Stats::default();
+            assert_eq!(release(&pages, &mut stats), N as u32);
+            // One run, one call, and it found nothing locked (ERROR_NOT_LOCKED, as documented).
+            assert_eq!((stats.calls, stats.unlocked), (1, 0));
+            assert!(asked(at as usize, N).iter().all(|p| p.flags & VALID == 0), "released pages are not in the working set");
+            for page in 0..N {
+                // SAFETY: within the allocation.
+                assert_eq!(unsafe { at.add(page * PAGE).cast::<u64>().read() }, 0xfeed_0000 + page as u64);
+            }
+            assert!(asked(at as usize, N).iter().all(|p| releasable(p.flags)), "read again, they are back");
+            // SAFETY: our allocation; asking about its addresses afterwards reads nothing there.
+            unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+            assert!(asked(at as usize, N).iter().all(|p| !releasable(p.flags)), "addresses not allocated are not valid");
+        }
+
+        #[test]
+        fn a_sweep_releases_about_what_was_asked_from_its_cursor_on_and_notes_it_for_judging() {
+            let len = 2 * CHUNK;
+            let at = touched(len);
+            let mut sweeper = Sweeper::new();
+            sweeper.cursor = at as usize;
+            let released = sweeper.sweep(MIB, 5_000);
+            // It stops at the end of the piece (4 MB of addresses at most) in which it had enough.
+            assert!((MIB..MIB + CHUNK as u64).contains(&released), "{released}");
+            assert_eq!(sweeper.cursor, at as usize + released as usize);
+            assert_eq!(sweeper.stats.released, released);
+            assert_eq!(sweeper.judging.iter().map(|j| u64::from(j.2)).sum::<u64>() * PAGE as u64, released);
+            // Ten seconds later nothing of it was read again: no piece is hot.
+            sweeper.judge(5_000 + JUDGE_MS);
+            assert!(sweeper.judging.is_empty());
+            assert_eq!((sweeper.stats.judged * PAGE as u64, sweeper.stats.back, sweeper.stats.hot), (released, 0, 0));
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
         }
     }
 }
@@ -364,5 +968,108 @@ mod tests {
         // A trim that gave back little is not repeated for two minutes.
         assert_eq!(rest(100 * MIB), 120_000);
         assert_eq!(rest(4 * GIB), 30_000);
+    }
+
+    #[test]
+    fn the_trim_mode_is_whole_unless_gated_or_slices_is_asked_for() {
+        use super::trim::{Mode, mode_of};
+        assert_eq!(mode_of(None), Mode::Whole);
+        assert_eq!(mode_of(Some("whole")), Mode::Whole);
+        assert_eq!(mode_of(Some("1")), Mode::Whole);
+        assert_eq!(mode_of(Some(" slices ")), Mode::Slices);
+        assert_eq!(mode_of(Some("gated")), Mode::Gated);
+        assert_eq!([Mode::Whole, Mode::Gated, Mode::Slices].map(Mode::name), ["whole", "gated", "slices"]);
+    }
+
+    #[test]
+    fn a_gated_trim_rests_twice_as_long_after_each_one_that_was_undone() {
+        use super::trim::{rest_gated, undone};
+        // Session 225807: 15148 -> 3500 MB; back at 15 GB within a minute.
+        assert!(undone(11_648 * MIB, 6_000 * MIB));
+        assert!(!undone(11_648 * MIB, 5_824 * MIB));
+        assert!(!undone(0, 0));
+        let line = 3162 * MIB;
+        assert_eq!(rest_gated(GIB, 0, 3000 * MIB, line), 30_000);
+        assert_eq!(rest_gated(GIB, 1, 3000 * MIB, line), 60_000);
+        assert_eq!(rest_gated(GIB, 3, 3000 * MIB, line), 240_000);
+        assert_eq!(rest_gated(GIB, 4, 3000 * MIB, line), 480_000);
+        assert_eq!(rest_gated(GIB, 9, 3000 * MIB, line), 480_000);
+        // One that gave back little rests two minutes already; eight at most.
+        assert_eq!(rest_gated(100 * MIB, 1, 3000 * MIB, line), 240_000);
+        assert_eq!(rest_gated(100 * MIB, 3, 3000 * MIB, line), 480_000);
+        // With less than half the line free, undone or not.
+        assert_eq!(rest_gated(GIB, 4, 1500 * MIB, line), 30_000);
+    }
+
+    #[test]
+    fn slices_begin_at_one_and_a_half_times_the_line_and_grow_toward_it() {
+        use super::trim::slice_bytes;
+        let line = 3200 * MIB;
+        assert_eq!(slice_bytes(8 * GIB, line), 0);
+        assert_eq!(slice_bytes(4800 * MIB, line), 0);
+        assert_eq!(slice_bytes(4800 * MIB - 1, line), 64 * MIB);
+        assert_eq!(slice_bytes(4000 * MIB, line), 288 * MIB);
+        assert_eq!(slice_bytes(3200 * MIB + 1, line), 512 * MIB - 1);
+        assert_eq!(slice_bytes(3200 * MIB, line), GIB);
+        assert_eq!(slice_bytes(0, line), GIB);
+        // No overflow with a line of many GiB.
+        assert_eq!(slice_bytes(100_000 * MIB, 80_000 * MIB), 64 * MIB + 448 * MIB * 2 / 4);
+    }
+
+    #[test]
+    fn only_committed_private_regions_and_unshared_unlocked_pages_are_released() {
+        use super::trim::{BAD, LARGE, LOCKED, Page, SHARED, VALID, next_run, releasable, wanted};
+        const COMMIT: u32 = 0x1000;
+        const PRIVATE: u32 = 0x2_0000;
+        let (reserve, free, mapped, image) = (0x2000, 0x1_0000, 0x4_0000, 0x100_0000);
+        assert!(wanted(COMMIT, PRIVATE));
+        assert!(!wanted(reserve, PRIVATE));
+        assert!(!wanted(free, 0));
+        // The driver's shader cache files and the card's mapped memory; the modules.
+        assert!(!wanted(COMMIT, mapped));
+        assert!(!wanted(COMMIT, image));
+        // A protection (bits 4-14) and a share count (1-3) say nothing.
+        assert!(releasable(VALID | 4 << 4 | 1 << 1));
+        for not in [0, SHARED, VALID | SHARED, VALID | LOCKED, VALID | LARGE, VALID | BAD] {
+            assert!(!releasable(not), "{not:#x}");
+        }
+        let pages: Vec<Page> = [0, VALID, VALID, VALID | LOCKED, VALID, 0, 0, VALID | SHARED, VALID]
+            .iter()
+            .enumerate()
+            .map(|(i, &flags)| Page { at: i << 12, flags })
+            .collect();
+        assert_eq!(next_run(&pages, 0), Some((1, 2)));
+        assert_eq!(next_run(&pages, 2), Some((2, 1)));
+        assert_eq!(next_run(&pages, 3), Some((4, 1)));
+        assert_eq!(next_run(&pages, 5), Some((8, 1)));
+        assert_eq!(next_run(&pages, 9), None);
+        assert_eq!(next_run(&pages, 20), None);
+        assert_eq!(next_run(&pages[5..8], 0), None);
+    }
+
+    #[test]
+    fn a_piece_whose_pages_come_back_is_left_alone_longer_each_time() {
+        use super::trim::Hot;
+        let mut hot = Hot::default();
+        assert!(!hot.skip(7, 0));
+        // A quarter back is not hot; more is.
+        assert!(!hot.judge(7, 1024, 256, 10_000));
+        assert!(!hot.skip(7, 10_000));
+        assert!(hot.judge(7, 1024, 257, 10_000));
+        assert!(hot.skip(7, 10_000) && hot.skip(7, 129_999) && !hot.skip(7, 130_000));
+        assert!(!hot.skip(8, 10_000));
+        assert_eq!((hot.held(10_000), hot.held(130_000)), (1, 0));
+        // Hot again once released again: 4, 8, then 16 minutes and no more.
+        for (time, minutes) in [(200_000, 4), (500_000, 8), (1_000_000, 16), (2_000_000, 16)] {
+            assert!(hot.judge(7, 1024, 1024, time));
+            assert!(hot.skip(7, time + minutes * 60_000 - 1) && !hot.skip(7, time + minutes * 60_000));
+        }
+        // Cold once: forgotten, and two minutes again the next time.
+        assert!(!hot.judge(7, 1024, 0, 3_000_000));
+        assert!(hot.judge(7, 1024, 600, 3_100_000));
+        assert!(!hot.skip(7, 3_220_000));
+        // A handful of pages says nothing either way.
+        assert!(!hot.judge(9, 15, 15, 0));
+        assert!(!hot.skip(9, 1));
     }
 }

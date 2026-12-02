@@ -12405,6 +12405,10 @@ impl Host {
             }
             let presented = p.meter.record_present(p.hwnd, status);
             showing.end();
+            #[cfg(feature = "diagnostics")]
+            if presented {
+                crate::hitch::presented();
+            }
             if !presented { return None; }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

@@ -120,6 +120,9 @@ mod switch;
 mod ab;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod bench;
+/// Frames over 100 ms, each with what went on over it (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+mod hitch;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
