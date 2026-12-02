@@ -16,6 +16,9 @@
 //! - `cheat <text>`: through the sink the overlay side registers
 //!   ([`set_cheat_sink`]).
 //! - `shot <name>`: the next presented frame saved as `<name>.png`.
+//! - `timeline <name>`: a timeline's recording from the next present on,
+//!   beside the file of `VICTORY_TIMELINE` as `<file>.<name>.json` (only where
+//!   `VICTORY_TIMELINE` was set at the start; `crate::timeline`).
 //! - `run <plan file>`: runs a plan (below) on a thread of its own.
 //! - `stop`: stops it (the segment it has open is dropped, not written).
 //! - `status`: `idle` or the plan's step, segments written, the folder.
@@ -221,6 +224,8 @@ enum Command {
     Set(String, bool),
     Cheat(String),
     Shot(String),
+    /// A timeline's recording from the next present on (`crate::timeline::request`).
+    Timeline(String),
     Run(PathBuf),
     Stop,
     Status,
@@ -266,6 +271,7 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "status" => bare(Command::Status),
         "mark" => parse_name("mark", rest).map(Command::Mark),
         "shot" => parse_name("shot", rest).map(Command::Shot),
+        "timeline" => parse_name("timeline", rest).map(Command::Timeline),
         "set" => parse_set(rest).map(|(s, on)| Command::Set(s, on)),
         "cheat" if !rest.is_empty() => Ok(Command::Cheat(rest.to_string())),
         "run" if !rest.is_empty() => Ok(Command::Run(PathBuf::from(rest.trim_matches('"')))),
@@ -286,6 +292,9 @@ enum Step {
     End,
     Set(String, bool),
     Shot(String),
+    /// A timeline's recording from the next present on; a wait after it
+    /// gives it its frames.
+    Timeline(String),
     Repeat(u32, Vec<Step>),
 }
 
@@ -319,6 +328,7 @@ fn parse_plan(text: &str) -> Result<Vec<Step>, String> {
                 Step::Set(s, on)
             }
             "shot" => Step::Shot(parse_name("shot", rest).map_err(at)?),
+            "timeline" => Step::Timeline(parse_name("timeline", rest).map_err(at)?),
             "repeat" => {
                 let times: u32 = rest.parse().ok().filter(|t| (1..=1000).contains(t)).ok_or_else(|| at(format!("repeat needs 1 to 1000 (got {rest:?})")))?;
                 if open.len() > 8 {
@@ -775,6 +785,7 @@ impl Bench {
             Command::Set(switch, on) => self.set(&switch, on).map(|()| format!("{switch} {}", u8::from(on))),
             Command::Cheat(text) => cheat(&text).map(|()| format!("cheat {text}")),
             Command::Shot(name) => self.want_shot(name.clone()).map(|()| format!("shot {name} at the next present")),
+            Command::Timeline(name) => crate::timeline::request(&name).map(|()| format!("timeline {name} from the next present")),
             Command::Run(path) => self.run_plan(&path),
             Command::Stop => {
                 if lock(&self.plan).running {
@@ -887,6 +898,7 @@ impl Bench {
                 }
                 Step::Set(switch, on) => self.set(switch, *on),
                 Step::Shot(name) => self.want_shot(name.clone()).map(|()| self.shot_taken(Duration::from_secs(5))),
+                Step::Timeline(name) => crate::timeline::request(name),
                 Step::Repeat(..) => Ok(()),
             };
             if let Err(e) = went {
@@ -1114,6 +1126,11 @@ mod tests {
         assert_eq!(parse_command("set VICTORY_X off"), Ok(Command::Set("VICTORY_X".into(), false)));
         assert_eq!(parse_command("cheat spot 1"), Ok(Command::Cheat("spot 1".into())));
         assert_eq!(parse_command("shot a.b_c"), Ok(Command::Shot("a.b_c".into())));
+        assert_eq!(parse_command("timeline drive-2"), Ok(Command::Timeline("drive-2".into())));
+        assert!(parse_command("timeline").is_err());
+        assert_eq!(parse_plan("timeline stand
+wait 3
+"), Ok(vec![Step::Timeline("stand".into()), Step::Wait(3.0)]));
         assert_eq!(parse_command(r#"run "C:\plans\a b.plan""#), Ok(Command::Run(PathBuf::from(r"C:\plans\a b.plan"))));
         assert_eq!(parse_command("stop"), Ok(Command::Stop));
         assert_eq!(parse_command("status"), Ok(Command::Status));

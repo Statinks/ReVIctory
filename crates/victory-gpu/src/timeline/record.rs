@@ -498,6 +498,29 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    /// A recording is under way (getting ready, recording or being written),
+    /// and its name if it was asked for by name ([`request`]).
+    going: bool,
+    label: Option<String>,
+}
+
+/// A recording asked for now, by its name ([`request`]).
+static REQUEST: Mutex<Option<String>> = Mutex::new(None);
+
+/// Asks for a recording from the next present on, written beside the file
+/// of `VICTORY_TIMELINE` with `name` before its ending (the bench's
+/// `timeline <name>`). Only where `VICTORY_TIMELINE` was set at the start
+/// (the title's imports are bound then), and one at a time.
+pub(crate) fn request(name: &str) -> Result<(), String> {
+    if asked().is_none() {
+        return Err("no timeline: VICTORY_TIMELINE was not set at the start".to_string());
+    }
+    let mut request = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(waiting) = request.as_ref() {
+        return Err(format!("timeline {waiting} not begun yet"));
+    }
+    *request = Some(name.to_string());
+    Ok(())
 }
 
 /// The title's present came back.
@@ -512,13 +535,25 @@ pub(crate) fn presented() {
         made: 0,
         writing: false,
         before: None,
+        going: false,
+        label: None,
     });
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&after) = asked.after.get(stage.made) else {
+    if stage.writing {
         return;
-    };
-    if stage.writing || asked.started.elapsed().as_secs_f64() < after {
-        return;
+    }
+    let after = asked.after.get(stage.made).copied();
+    if !stage.going {
+        // The next of the times asked for has come, or one was asked for
+        // now ([`request`]).
+        let timed = after.is_some_and(|a| asked.started.elapsed().as_secs_f64() >= a);
+        if !timed {
+            let Some(name) = REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return;
+            };
+            stage.label = Some(name);
+        }
+        stage.going = true;
     }
     if !stage.ready {
         // The buffers, the card's lists and the threads' clocks take a
@@ -546,14 +581,15 @@ pub(crate) fn presented() {
     }
     stage.writing = true;
     let before = stage.before.take().unwrap_or_default();
-    // Several recordings: a file each.
-    let file = match asked.after.len() {
-        1 => asked.file.clone(),
-        _ => {
-            let end = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
-            asked.file.with_extension(format!("{after:.0}.{end}"))
-        }
+    // Several recordings: a file each; one asked for by name: its name.
+    let ending = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
+    let label = stage.label.take();
+    let file = match (&label, asked.after.len()) {
+        (Some(name), _) => asked.file.with_extension(format!("{name}.{ending}")),
+        (None, 1) => asked.file.clone(),
+        (None, _) => asked.file.with_extension(format!("{:.0}.{ending}", after.unwrap_or(0.0))),
     };
+    let timed = label.is_none();
     drop(stage);
     let write = move || {
         let after = super::report::Threads::now();
@@ -563,8 +599,11 @@ pub(crate) fn presented() {
         super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
         crate::host::timeline_restart();
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-        (stage.began, stage.frames, stage.writing) = (false, 0, false);
-        stage.made += 1;
+        (stage.began, stage.frames, stage.writing, stage.going) = (false, 0, false, false);
+        if timed {
+            stage.made += 1;
+        }
+        tracing::info!(file = %file.display(), "the timeline is written (VICTORY_TIMELINE)");
     };
     if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {
         tracing::warn!("no thread to write the timeline");
