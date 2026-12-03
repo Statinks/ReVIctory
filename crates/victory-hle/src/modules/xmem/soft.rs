@@ -712,6 +712,7 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
     }
     if census_on() {
         map_runs(&changed, 1);
+        map_back(&changed);
     }
     count(0, changed.len() as u64);
     count(14, changed.iter().filter(|c| c.2.is_some()).count() as u64);
@@ -1085,6 +1086,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
     }
     if census_on() {
         map_runs(&changed, 0);
+        map_back(&changed);
     }
     count(0, changed.len() as u64);
     // The notes, as for a mapping (`super::prepare`, `super::tell`).
@@ -2158,6 +2160,17 @@ pub(super) fn census(secs: f64) -> Option<String> {
             by_both as f64 / secs
         );
     }
+    for (name, tally) in ["in the GPU-only range", "elsewhere"].iter().zip(&MAP_BACK) {
+        let [all, first, back, other, soon]: [u64; 5] = std::array::from_fn(|i| tally[[0, 1, 2, 3, 4][i]].swap(0, Ordering::Relaxed));
+        text += &format!(
+            "; pages given to an address {name} per second: {:.0}, of them {:.0} the first that address shows, {:.0} the page it showed last              ({:.0} of them within 100 ms of their unmapping), {:.0} another page",
+            all as f64 / secs,
+            first as f64 / secs,
+            back as f64 / secs,
+            soon as f64 / secs,
+            other as f64 / secs
+        );
+    }
     Some(text)
 }
 
@@ -2260,12 +2273,77 @@ fn map_runs(changed: &[(usize, Option<Slice>, Option<Slice>)], path: usize) {
     }
 }
 
+/// For [`census`]: what each address of the table showed last (section and
+/// page), and when it was unmapped since (ms; 0: still shown).
+static SHOWED: LazyLock<Mutex<std::collections::HashMap<usize, (usize, usize, u64)>>> = LazyLock::new(Default::default);
+/// Pages given to an address since the last census, by where (0 the GPU-only
+/// range, 1 elsewhere): all, those the address shows for the first time,
+/// those it showed last before (mapped back), of them those mapped back
+/// within [`BACK_SOON_MS`] of their unmapping, and those put in the place of
+/// another page.
+static MAP_BACK: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+const BACK_SOON_MS: u64 = 100;
+
+/// What a page given to an address is, by what that address showed last:
+/// 1 nothing before, 2 that same page, 3 another.
+fn back_kind(before: Option<(usize, usize)>, new: (usize, usize)) -> usize {
+    match before {
+        None => 1,
+        Some(b) if b == new => 2,
+        Some(_) => 3,
+    }
+}
+
+/// `VICTORY_MAP_CENSUS=1`: of the pages the table's changes give to
+/// addresses, how many are the page that address showed last. A copy of
+/// ours over such an address takes the page again as never taken (its note
+/// goes with the table's stamp), although the bytes may be as it holds them.
+/// Counts only.
+fn map_back(changed: &[(usize, Option<Slice>, Option<Slice>)]) {
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    let now = START.elapsed().as_millis() as u64 + 1;
+    let key = |s: &Option<Slice>| s.as_ref().map(|s| (s.section.handle as usize, s.index));
+    let mut showed = SHOWED.lock().unwrap_or_else(|e| e.into_inner());
+    for (at, old, new) in changed {
+        let (old, new) = (key(old), key(new));
+        if old == new {
+            continue;
+        }
+        let Some(new) = new else {
+            // Unmapped: what it showed is remembered, with the time.
+            if let Some(old) = old {
+                showed.insert(*at, (old.0, old.1, now));
+            }
+            continue;
+        };
+        let tally = &MAP_BACK[usize::from(!GPU_ONLY.contains(at))];
+        // (A page put straight in the place of another: the address showed `old` last.)
+        let before = old.map(|o| (o.0, o.1, now)).or_else(|| showed.get(at).copied());
+        let kind = back_kind(before.map(|b| (b.0, b.1)), new);
+        tally[0].fetch_add(1, Ordering::Relaxed);
+        tally[kind].fetch_add(1, Ordering::Relaxed);
+        if kind == 2 && before.is_some_and(|b| b.2 != 0 && now - b.2 <= BACK_SOON_MS) {
+            tally[4].fetch_add(1, Ordering::Relaxed);
+        }
+        showed.insert(*at, (new.0, new.1, 0));
+    }
+}
+
 /// Pages of one view counted page by page in [`census`]'s tally of addresses.
 const SHOWN_MOST: usize = 4096;
 
 #[cfg(test)]
 mod census_tests {
     use super::shown_census;
+
+    #[test]
+    fn a_page_given_to_an_address_is_told_by_what_the_address_showed_last() {
+        use super::back_kind;
+        assert_eq!(back_kind(None, (1, 7)), 1);
+        assert_eq!(back_kind(Some((1, 7)), (1, 7)), 2);
+        assert_eq!(back_kind(Some((1, 8)), (1, 7)), 3);
+        assert_eq!(back_kind(Some((2, 7)), (1, 7)), 3);
+    }
 
     #[test]
     fn aliases_and_layout_are_told_apart() {
