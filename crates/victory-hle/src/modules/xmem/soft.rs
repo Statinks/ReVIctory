@@ -711,7 +711,7 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
         map.extend(changed.iter().filter(|c| c.2.is_some()).map(|c| c.0));
     }
     if census_on() {
-        map_runs(&changed);
+        map_runs(&changed, 1);
     }
     count(0, changed.len() as u64);
     count(14, changed.iter().filter(|c| c.2.is_some()).count() as u64);
@@ -1082,6 +1082,9 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
             ANY.store(true, Ordering::Release);
         }
         CHANGING.set(false);
+    }
+    if census_on() {
+        map_runs(&changed, 0);
     }
     count(0, changed.len() as u64);
     // The notes, as for a mapping (`super::prepare`, `super::tell`).
@@ -2100,7 +2103,13 @@ pub(super) fn census(secs: f64) -> Option<String> {
         touch[1] as f64 / secs,
         started.elapsed().as_secs_f64() * 1000.0
     );
-    for (name, tally) in ["all addresses", "the GPU-only range 0x700000000"].iter().zip(&MAP_RUNS) {
+    let names = [
+        "page-mapping copies and maps, all addresses",
+        "page-mapping copies and maps, the GPU-only range 0x700000000",
+        "scattered maps, all addresses",
+        "scattered maps, the GPU-only range 0x700000000",
+    ];
+    for (name, tally) in names.iter().zip(&MAP_RUNS) {
         let [calls, pages, same, by_address, by_both]: [u64; 5] = std::array::from_fn(|i| tally[i].swap(0, Ordering::Relaxed));
         text += &format!(
             "; table changes as tile mappings, {name}, per second: {:.1} calls, {:.0} pages ({:.0} given the page they showed already), the rest in {:.0} runs of addresses side by side, {:.0} runs with their pages side by side too",
@@ -2120,14 +2129,16 @@ pub(super) fn census(secs: f64) -> Option<String> {
 /// the page they showed already, and the runs the rest fall into when put in
 /// order of address: runs of addresses side by side, and runs whose pages
 /// are side by side in one section too (one range of an UpdateTileMappings).
-static MAP_RUNS: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+static MAP_RUNS: [[AtomicU64; 5]; 4] = [const { [const { AtomicU64::new(0) }; 5] }; 4];
 
 /// The range of the title's only the GPU reads (its second reservation).
 const GPU_ONLY: std::ops::Range<usize> = 0x7_0000_0000..0xD_0000_0000;
 
-fn map_runs(changed: &[(usize, Option<Slice>, Option<Slice>)]) {
+/// `path`: 0 the title's page-mapping copies and maps ([`apply`]), 1 its
+/// scattered maps set aside ([`apply_aside`]).
+fn map_runs(changed: &[(usize, Option<Slice>, Option<Slice>)], path: usize) {
     let key = |s: &Option<Slice>| s.as_ref().map(|s| (s.section.handle as usize, s.index));
-    for (which, tally) in MAP_RUNS.iter().enumerate() {
+    for (which, tally) in MAP_RUNS[path * 2..path * 2 + 2].iter().enumerate() {
         let mut real: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
         let (mut pages, mut same) = (0u64, 0u64);
         for (at, old, new) in changed {
