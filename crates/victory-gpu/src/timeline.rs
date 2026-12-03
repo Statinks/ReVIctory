@@ -17,6 +17,10 @@
 //! - kernel calls on the address space that took long;
 //! - the card: when each submission began and ended on it (timestamps).
 //!
+//! `VICTORY_TIMELINE_CATCH=<ms>[,<most>]` beside it: the recording goes round
+//! its buffers and a frame that long is written with the frames around it
+//! (`<file>.catch-<n>-<ms>ms.json/.txt`; `record::Catch`).
+//!
 //! Without the variable nothing is wrapped and a span is one load of a
 //! flag; a build without `diagnostics` has nothing of it.
 
@@ -32,7 +36,7 @@ pub use hooks::import;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) use record::{called, card_wait, on, polled, presented, request, sent, ticks, title_thread, told};
+pub(crate) use record::{STAMPS_KEPT, called, card_wait, on, polled, presented, request, ring, sent, ticks, title_thread, told};
 
 /// A span of ours: from where it is made until it is dropped.
 #[cfg(not(all(windows, feature = "diagnostics")))]

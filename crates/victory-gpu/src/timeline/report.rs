@@ -299,7 +299,15 @@ impl Trace {
                 }),
                 Kind::Wake => trace.wakes.entry(e.a).or_default().push((e.t0, e.thread)),
                 Kind::Sent => {
-                    let on = (e.b as usize).checked_sub(1).and_then(|at| stamps.get(at)).copied().unwrap_or((0, 0));
+                    // (Times that ended before it was sent are an earlier
+                    // submission's: the stamps of a recording that waits for
+                    // a long frame go round, and the card had not run this.)
+                    let on = (e.b as usize)
+                        .checked_sub(1)
+                        .and_then(|at| stamps.get(at))
+                        .copied()
+                        .filter(|on| on.1 + frequency() / 5000 >= e.t0)
+                        .unwrap_or((0, 0));
                     trace.runs.push(Run {
                         fence: e.a,
                         t0: e.t0,
@@ -978,11 +986,12 @@ mod tests {
     fn real_waits_are_recorded_with_who_ended_them() {
         use super::super::{hooks, record, span};
         use std::sync::{Arc, Condvar, Mutex};
+        let _one = record::TEST.lock().unwrap_or_else(|e| e.into_inner());
         hooks::wrap_own();
         record::make_room();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let lock = Arc::new(Mutex::new(()));
-        record::begin();
+        record::begin(false);
         record::frame();
         let first = super::super::record::ticks();
         let worker = {
@@ -1023,7 +1032,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         drop(held);
         let second = second.join().unwrap();
-        let data = record::end();
+        let data = record::end(None);
         assert_eq!(data.lost, 0);
         let trace = Trace::new(data.events, &[]);
         let chain = trace.chain(me, last, first);

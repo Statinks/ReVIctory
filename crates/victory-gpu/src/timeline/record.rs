@@ -65,6 +65,9 @@ const STACKS: usize = 1 << 17;
 pub(super) const DEPTH: usize = 14;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// Events and stacks go round their buffers, the oldest written over: a
+/// recording that waits for a long frame ([`Catch`]).
+static RING: AtomicBool = AtomicBool::new(false);
 static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
@@ -91,6 +94,11 @@ pub(crate) fn ticks() -> u64 {
 
 pub(super) fn micros(ticks: u64) -> u64 {
     ticks.saturating_mul(1_000_000) / frequency()
+}
+
+/// Whether the recording under way goes round its buffers.
+pub(crate) fn ring() -> bool {
+    RING.load(Ordering::Relaxed)
 }
 
 /// Whether events are recorded now.
@@ -121,14 +129,18 @@ fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: 
     if slots.is_null() {
         return;
     }
-    let at = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut at = NEXT.fetch_add(1, Ordering::Relaxed);
     if at >= EVENTS {
-        return;
+        if !RING.load(Ordering::Relaxed) {
+            return;
+        }
+        at %= EVENTS;
     }
     // SAFETY: a plain query.
     let cpu = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() } as u16;
     let event = Event { t0, t1, a, b, name, thread, stack, cpu, kind };
-    // SAFETY: within the buffer, and this place was given to this call alone.
+    // SAFETY: within the buffer, and this place was given to this call alone
+    // (round the buffer, to the call a million events later).
     unsafe {
         let slot = &*slots.add(at);
         (*slot.event.get()).write(event);
@@ -136,14 +148,15 @@ fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: 
     }
 }
 
-/// The caller's stack: its place, plus one.
+/// The caller's stack: its place, plus one (round the buffer: how many were
+/// kept before it, plus one).
 fn stack() -> u32 {
     let stacks = STACK.load(Ordering::Acquire);
     if stacks.is_null() {
         return 0;
     }
     let at = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
-    if at >= STACKS {
+    if at >= STACKS && !RING.load(Ordering::Relaxed) {
         return 0;
     }
     let mut frames = [0usize; DEPTH];
@@ -156,9 +169,9 @@ fn stack() -> u32 {
             frames.as_mut_ptr().cast(),
             std::ptr::null_mut(),
         );
-        stacks.add(at).write(frames);
+        stacks.add(at % STACKS).write(frames);
     }
-    at as u32 + 1
+    (at as u32).wrapping_add(1)
 }
 
 /// Shorter spans of ours are not kept (microseconds).
@@ -450,12 +463,12 @@ fn sample() {
 fn keep(frames: [usize; DEPTH]) -> u32 {
     let stacks = STACK.load(Ordering::Acquire);
     let at = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
-    if stacks.is_null() || at >= STACKS {
+    if stacks.is_null() || (at >= STACKS && !RING.load(Ordering::Relaxed)) {
         return 0;
     }
     // SAFETY: the place was given to this call alone.
-    unsafe { stacks.add(at).write(frames) };
-    at as u32 + 1
+    unsafe { stacks.add(at % STACKS).write(frames) };
+    (at as u32).wrapping_add(1)
 }
 
 /// What was asked for.
@@ -465,6 +478,48 @@ struct Asked {
     after: Vec<f64>,
     frames: u64,
     started: std::time::Instant,
+    /// A long frame is waited for, from so many seconds on.
+    catch: Option<Catch>,
+    catch_from: f64,
+}
+
+/// A recording that waits for a long frame: `VICTORY_TIMELINE_CATCH=<ms>[,<most>]`
+/// beside `VICTORY_TIMELINE`. From `VICTORY_TIMELINE_AT` seconds (60) on it
+/// records round its buffers (the last five seconds or so are in them); a
+/// frame of `ms` or longer is written with the [`CATCH_BEFORE`] frames
+/// before it and the [`CATCH_AFTER`] after it, as
+/// `<file>.catch-<n>-<its ms>ms.json/.txt`, and the next is waited for
+/// [`CATCH_REST`] seconds later. While it waits the sampler runs (a core
+/// of the PC's, and the title's threads held some hundred times a second).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Catch {
+    ms: f64,
+    /// Not more of them a run.
+    most: usize,
+}
+
+const CATCH_MOST: usize = 12;
+const CATCH_REST: u64 = 15;
+const CATCH_BEFORE: usize = 3;
+const CATCH_AFTER: u64 = 2;
+
+/// `<ms>[,<most>]`.
+fn parse_catch(text: &str) -> Option<Catch> {
+    let mut parts = text.splitn(2, ',');
+    let ms = parts.next()?.trim().parse::<f64>().ok().filter(|ms| *ms >= 1.0)?;
+    let most = parts.next().and_then(|m| m.trim().parse().ok()).unwrap_or(CATCH_MOST);
+    Some(Catch { ms, most })
+}
+
+/// What a recording round the buffers is written for.
+struct Hit {
+    /// Frames still to record.
+    left: u64,
+    /// What ended from here on is written (ticks).
+    since: u64,
+    label: String,
+    /// A long frame (not one asked for by name).
+    caught: bool,
 }
 
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
@@ -490,9 +545,13 @@ fn asked() -> Option<&'static Asked> {
             let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok());
             let text = file.to_string_lossy();
             let (when, file) = parse(&text);
+            let catch = std::env::var("VICTORY_TIMELINE_CATCH").ok().and_then(|v| parse_catch(&v));
+            let from = number("VICTORY_TIMELINE_AT").unwrap_or(60.0);
+            // (Waiting for a long frame, no recording by the clock unless
+            // its times are given.)
             let (after, frames) = when.unwrap_or_else(|| {
                 (
-                    vec![number("VICTORY_TIMELINE_AT").unwrap_or(60.0)],
+                    if catch.is_some() { Vec::new() } else { vec![from] },
                     number("VICTORY_TIMELINE_FRAMES").map_or(3, |n| n as u64),
                 )
             });
@@ -501,6 +560,8 @@ fn asked() -> Option<&'static Asked> {
                 after,
                 frames: frames.clamp(1, 60),
                 started: std::time::Instant::now(),
+                catch,
+                catch_from: from,
             })
         })
         .as_ref()
@@ -524,6 +585,16 @@ struct Stage {
     /// and its name if it was asked for by name ([`request`]).
     going: bool,
     label: Option<String>,
+    /// The recording under way waits for a long frame ([`Catch`]): the
+    /// last presents (ticks), what it is written for once that is known,
+    /// those written so far, when the last was, and when the threads'
+    /// clocks were last read.
+    catching: bool,
+    presents: std::collections::VecDeque<u64>,
+    hit: Option<Hit>,
+    caught: usize,
+    rested: Option<std::time::Instant>,
+    snapped: u64,
 }
 
 /// A recording asked for now, by its name ([`request`]).
@@ -559,6 +630,12 @@ pub(crate) fn presented() {
         before: None,
         going: false,
         label: None,
+        catching: false,
+        presents: std::collections::VecDeque::new(),
+        hit: None,
+        caught: 0,
+        rested: None,
+        snapped: 0,
     });
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
     if stage.writing {
@@ -568,12 +645,20 @@ pub(crate) fn presented() {
     if !stage.going {
         // The next of the times asked for has come, or one was asked for
         // now ([`request`]).
-        let timed = after.is_some_and(|a| asked.started.elapsed().as_secs_f64() >= a);
+        let passed = asked.started.elapsed().as_secs_f64();
+        let timed = after.is_some_and(|a| passed >= a);
         if !timed {
-            let Some(name) = REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-                return;
-            };
-            stage.label = Some(name);
+            if let Some(name) = REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                stage.label = Some(name);
+            } else {
+                // Or a long frame is waited for.
+                let rested = stage.rested.is_none_or(|r| r.elapsed().as_secs() >= CATCH_REST);
+                let more = asked.catch.is_some_and(|c| stage.caught < c.most);
+                if !(more && rested && passed >= asked.catch_from) {
+                    return;
+                }
+                stage.catching = true;
+            }
         }
         stage.going = true;
     }
@@ -588,24 +673,82 @@ pub(crate) fn presented() {
     if !stage.began {
         stage.began = true;
         stage.before = Some(super::report::Threads::now());
-        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
-        begin();
+        if stage.catching {
+            let ms = asked.catch.map_or(0.0, |c| c.ms);
+            tracing::info!(file = %asked.file.display(), ms, "the timeline waits for a long frame (VICTORY_TIMELINE_CATCH)");
+        } else {
+            tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        }
+        begin(stage.catching);
         if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
         }
+        let now = ticks();
         frame();
+        stage.snapped = now;
+        stage.presents.clear();
+        stage.presents.push_back(now);
         return;
     }
+    let now = ticks();
     frame();
-    stage.frames += 1;
-    if stage.frames < asked.frames {
-        return;
+    if stage.catching {
+        let last = stage.presents.back().copied();
+        stage.presents.push_back(now);
+        while stage.presents.len() > CATCH_BEFORE + 2 {
+            stage.presents.pop_front();
+        }
+        if stage.hit.is_none() {
+            let took = last.map_or(0.0, |l| micros(now.saturating_sub(l)) as f64 / 1000.0);
+            if let Some(name) = REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // One asked for by name: the frames from here on.
+                stage.before = Some(super::report::Threads::now());
+                stage.hit = Some(Hit {
+                    left: asked.frames,
+                    since: now,
+                    label: name,
+                    caught: false,
+                });
+            } else if asked.catch.is_some_and(|c| took >= c.ms) {
+                let since = stage.presents.front().copied().unwrap_or(now);
+                let label = format!("catch-{}-{took:.0}ms", stage.caught + 1);
+                tracing::warn!(ms = took, name = %label, "the timeline caught a long frame (VICTORY_TIMELINE_CATCH)");
+                stage.hit = Some(Hit {
+                    left: CATCH_AFTER,
+                    since,
+                    label,
+                    caught: true,
+                });
+            } else {
+                // The threads' clocks, for what is written, are not older
+                // than two seconds.
+                if micros(now.saturating_sub(stage.snapped)) >= 2_000_000 {
+                    stage.snapped = now;
+                    stage.before = Some(super::report::Threads::now());
+                }
+                return;
+            }
+        }
+        if let Some(hit) = stage.hit.as_mut()
+            && hit.left > 0
+        {
+            hit.left -= 1;
+            return;
+        }
+    } else {
+        stage.frames += 1;
+        if stage.frames < asked.frames {
+            return;
+        }
     }
     stage.writing = true;
     let before = stage.before.take().unwrap_or_default();
+    let hit = stage.hit.take();
+    let since = hit.as_ref().map(|h| h.since);
+    let caught = hit.as_ref().is_some_and(|h| h.caught);
     // Several recordings: a file each; one asked for by name: its name.
     let ending = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
-    let label = stage.label.take();
+    let label = stage.label.take().or(hit.map(|h| h.label));
     let file = match (&label, asked.after.len()) {
         (Some(name), _) => asked.file.with_extension(format!("{name}.{ending}")),
         (None, 1) => asked.file.clone(),
@@ -617,11 +760,16 @@ pub(crate) fn presented() {
         let after = super::report::Threads::now();
         // The spans under way at the last present end first.
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let data = end();
+        let data = end(since);
         super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
         crate::host::timeline_restart();
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
         (stage.began, stage.frames, stage.writing, stage.going) = (false, 0, false, false);
+        if std::mem::take(&mut stage.catching) {
+            stage.presents.clear();
+            stage.rested = Some(std::time::Instant::now());
+            stage.caught += usize::from(caught);
+        }
         if timed {
             stage.made += 1;
         }
@@ -652,8 +800,9 @@ pub(super) fn make_room() {
     SLOTS.store(zeroed(EVENTS), Ordering::Release);
 }
 
-/// Recording starts.
-pub(super) fn begin() {
+/// Recording starts; `ring`: round the buffers until it ends.
+pub(super) fn begin(ring: bool) {
+    RING.store(ring, Ordering::SeqCst);
     ON.store(true, Ordering::SeqCst);
 }
 
@@ -665,36 +814,79 @@ pub(super) struct Data {
     pub(super) lost: usize,
 }
 
-/// Recording ends.
-pub(super) fn end() -> Data {
+/// Recording ends. `since`: of a recording round the buffers, only what
+/// ended at or after that many ticks is given.
+pub(super) fn end(since: Option<u64>) -> Data {
     ON.store(false, Ordering::SeqCst);
     // Those about to write do.
     std::thread::sleep(std::time::Duration::from_millis(20));
     let taken = NEXT.load(Ordering::SeqCst);
     TITLES.iter().for_each(|t| t.store(0, Ordering::SeqCst));
     let slots = SLOTS.load(Ordering::Acquire);
-    let mut events = Vec::with_capacity(taken.min(EVENTS));
+    let mut events = Vec::with_capacity(if since.is_some() { 1 << 16 } else { taken.min(EVENTS) });
+    // The oldest event still in the buffer.
+    let mut oldest = u64::MAX;
     for at in 0..taken.min(EVENTS) {
-        // SAFETY: within the buffer; a written place is never written again.
+        // SAFETY: within the buffer; nothing writes now.
         unsafe {
             let slot = &*slots.add(at);
             if slot.written.load(Ordering::Acquire) {
-                events.push((*slot.event.get()).assume_init());
+                let event = (*slot.event.get()).assume_init();
                 slot.written.store(false, Ordering::Release);
+                oldest = oldest.min(event.t1);
+                if since.is_none_or(|s| event.t1 >= s) {
+                    events.push(event);
+                }
             }
         }
     }
     NEXT.store(0, Ordering::SeqCst);
-    let count = NEXT_STACK.swap(0, Ordering::SeqCst).min(STACKS);
-    // SAFETY: that many were given out; each was written before the event
-    // that names it.
-    let stacks = unsafe { std::slice::from_raw_parts(STACK.load(Ordering::Acquire), count) }.to_vec();
+    let given = NEXT_STACK.swap(0, Ordering::SeqCst);
+    RING.store(false, Ordering::SeqCst);
+    let kept = STACK.load(Ordering::Acquire);
+    let Some(since) = since else {
+        // SAFETY: that many were given out; each was written before the
+        // event that names it.
+        let stacks = unsafe { std::slice::from_raw_parts(kept, given.min(STACKS)) }.to_vec();
+        return Data {
+            events,
+            stacks,
+            lost: taken.saturating_sub(EVENTS),
+        };
+    };
+    // Round the buffers: the stacks of the events given alone, those not
+    // written over since.
+    let mut stacks = Vec::new();
+    for event in &mut events {
+        let Some(count) = (event.stack as usize).checked_sub(1) else {
+            continue;
+        };
+        event.stack = 0;
+        if count < given && given - count <= STACKS {
+            // SAFETY: within the buffer; written before the event that names it.
+            stacks.push(unsafe { kept.add(count % STACKS).read() });
+            event.stack = stacks.len() as u32;
+        }
+    }
+    // The card's times of the last submissions alone are still there
+    // (`crate::host`'s stamps go round as well).
+    let mut sent: Vec<usize> = (0..events.len()).filter(|&i| events[i].kind == Kind::Sent).collect();
+    sent.sort_unstable_by_key(|&i| std::cmp::Reverse(events[i].t0));
+    for &i in sent.iter().skip(STAMPS_KEPT) {
+        events[i].b = 0;
+    }
     Data {
         events,
         stacks,
-        lost: taken.saturating_sub(EVENTS),
+        // Events from `since` on were written over if the buffer does not
+        // reach back that far.
+        lost: if taken > EVENTS && oldest > since { taken - EVENTS } else { 0 },
     }
 }
+
+/// Submissions whose times on the card are kept round the buffer (`MOST` of
+/// `crate::host`'s stamps).
+pub(crate) const STAMPS_KEPT: usize = 1024;
 
 /// Objects threads stand at now, by a hash of theirs: releases of a lock
 /// nobody waits for are not recorded.
@@ -725,9 +917,56 @@ pub(super) fn stood_at(object: u64) -> bool {
     place(object).load(Ordering::SeqCst) != 0
 }
 
+/// The tests that record take turns: there is one recorder.
+#[cfg(test)]
+pub(super) static TEST: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::parse;
+
+    /// Round the buffer the newest events are there, with their stacks, and
+    /// only those from the asked moment on are given.
+    #[test]
+    fn round_the_buffer_the_last_events_are_kept() {
+        use super::{DEPTH, EVENTS, Kind, STACKS, begin, end, keep, make_room, put, ring};
+        let _one = super::TEST.lock().unwrap_or_else(|e| e.into_inner());
+        make_room();
+        begin(true);
+        assert!(ring());
+        let n = EVENTS as u64 + 1000;
+        // (Stacks go round too: more than there is room for.)
+        for i in 0..STACKS + 10 {
+            keep([i; DEPTH]);
+        }
+        for i in 1..=n {
+            let stack = if i == n { keep([7; DEPTH]) } else { 0 };
+            put(Kind::Told, "a test's", (i, i), 0, i, stack);
+        }
+        let data = end(Some(n - 499));
+        assert!(!ring());
+        let mine: Vec<_> = data.events.iter().filter(|e| e.name == "a test's").collect();
+        assert_eq!(mine.len(), 500);
+        assert!(mine.iter().all(|e| e.b >= n - 499));
+        assert_eq!(data.lost, 0, "the buffer reaches back further than was asked");
+        let last = mine.iter().find(|e| e.b == n).unwrap();
+        assert_eq!(data.stacks[last.stack as usize - 1], [7; DEPTH]);
+        // Asked for more than the buffer holds: said lost.
+        begin(true);
+        for i in 1..=n {
+            put(Kind::Told, "a test's", (i + 10, i + 10), 0, i, 0);
+        }
+        let data = end(Some(1));
+        assert!(data.lost >= 1000, "{}", data.lost);
+        // Not round the buffer, what has no room is left out as before.
+        begin(false);
+        for i in 1..=n {
+            put(Kind::Told, "a test's", (i, i), 0, i, 0);
+        }
+        let data = end(None);
+        assert!(data.lost >= 1000);
+        assert!(data.events.iter().filter(|e| e.name == "a test's").all(|e| e.b <= EVENTS as u64));
+    }
 
     #[test]
     fn a_timeline_is_asked_for_by_seconds_frames_and_a_file() {
@@ -735,5 +974,14 @@ mod tests {
         assert_eq!(parse("120+130.5,20,D:/a,b.json"), (Some((vec![120.0, 130.5], 20)), "D:/a,b.json"));
         assert_eq!(parse("D:/a,1,2.json"), (None, "D:/a,1,2.json"));
         assert_eq!(parse("D:/a.json"), (None, "D:/a.json"));
+    }
+
+    #[test]
+    fn a_long_frame_is_asked_for_by_its_ms() {
+        use super::{CATCH_MOST, Catch, parse_catch};
+        assert_eq!(parse_catch("100"), Some(Catch { ms: 100.0, most: CATCH_MOST }));
+        assert_eq!(parse_catch(" 80.5, 3"), Some(Catch { ms: 80.5, most: 3 }));
+        assert_eq!(parse_catch("0"), None);
+        assert_eq!(parse_catch("on"), None);
     }
 }

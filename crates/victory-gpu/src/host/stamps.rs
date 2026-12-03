@@ -11,6 +11,7 @@ use super::*;
 
 /// Submissions stamped (three frames have some hundred and twenty).
 const MOST: usize = 1024;
+const _: () = assert!(MOST == crate::timeline::STAMPS_KEPT);
 
 struct Stamps {
     /// The first half the lists that go ahead, then those that go behind.
@@ -51,6 +52,11 @@ pub(super) fn take() -> Option<usize> {
         return None;
     }
     let at = NEXT.fetch_add(1, Ordering::Relaxed);
+    if crate::timeline::ring() {
+        // A recording that waits for a long frame: round the stamps, the
+        // last `MOST` submissions keep theirs.
+        return Some(at % MOST);
+    }
     (at < MOST).then_some(at)
 }
 
