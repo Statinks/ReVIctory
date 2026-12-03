@@ -117,8 +117,6 @@ mod soft;
 #[cfg(windows)]
 mod census;
 #[cfg(windows)]
-mod readmostly;
-#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
