@@ -624,6 +624,186 @@ mod trim {
         }
     }
 
+    /// `VICTORY_TRIM_CENSUS=0`: no census at a whole trim ([`census`]).
+    fn census_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_CENSUS").is_none_or(|v| v != "0"))
+    }
+
+    /// The kinds a census tells apart: private memory, views of sections the page file backs
+    /// (the title's physical pages among them), views of files, images.
+    pub(super) const KINDS: [&str; 4] = ["private", "sections", "files", "images"];
+
+    /// Which of [`KINDS`] a committed region of this type (`MEMORY_BASIC_INFORMATION`) is;
+    /// `file`: a file's name was found for it.
+    pub(super) fn kind_of(kind: u32, file: bool) -> Option<usize> {
+        match kind {
+            0x2_0000 => Some(0),
+            0x4_0000 => Some(if file { 2 } else { 1 }),
+            0x100_0000 => Some(3),
+            _ => None,
+        }
+    }
+
+    /// What of the process's committed addresses lies in its working set.
+    #[derive(Default, Clone, Copy, Debug)]
+    pub(super) struct Census {
+        /// By kind: bytes committed, and bytes of them in the working set.
+        pub(super) kinds: [[u64; 2]; 4],
+        pub(super) took_ms: u64,
+    }
+
+    /// The file a view at `at` shows, by its last name; `None`: none (a section of the page
+    /// file's).
+    fn mapped_file(at: usize) -> Option<String> {
+        use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut name = [0u16; 512];
+        // SAFETY: our own process and a buffer of that many characters.
+        let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), at as *const _, name.as_mut_ptr(), name.len() as u32) };
+        if n == 0 {
+            return None;
+        }
+        let name = String::from_utf16_lossy(&name[..n as usize]);
+        Some(name.rsplit('\\').next().unwrap_or(&name).to_string())
+    }
+
+    /// Walks the address space and asks `QueryWorkingSetEx` about every committed page: a
+    /// second or so for some 36 GB of them, on the trim's own thread. Nothing is changed.
+    /// `files`: bytes in the working set by file shown.
+    pub(super) fn census(mut files: Option<&mut HashMap<String, u64>>) -> Census {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let began = std::time::Instant::now();
+        let mut census = Census::default();
+        let mut pages = vec![Page::default(); CHUNK / PAGE];
+        let mut at = LOWEST;
+        loop {
+            // SAFETY: plain data the call fills in, for an address of our own process.
+            let (info, got) = unsafe {
+                let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                let got = VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
+                (info, got)
+            };
+            let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            if got == 0 || end <= at {
+                break;
+            }
+            let from = std::mem::replace(&mut at, end);
+            if info.State != MEM_COMMIT {
+                continue;
+            }
+            let name = if info.Type == 0x4_0000 { mapped_file(from) } else { None };
+            let Some(kind) = kind_of(info.Type, name.is_some()) else {
+                continue;
+            };
+            let (mut a, mut within) = (from, 0u64);
+            while a < end {
+                let n = ((end - a) / PAGE).min(pages.len());
+                if n == 0 {
+                    break;
+                }
+                for (i, page) in pages[..n].iter_mut().enumerate() {
+                    *page = Page { at: a + i * PAGE, flags: 0 };
+                }
+                if query(&mut pages[..n]) {
+                    within += pages[..n].iter().filter(|p| p.flags & VALID != 0).count() as u64 * PAGE as u64;
+                }
+                a += n * PAGE;
+            }
+            census.kinds[kind][0] += (end - from) as u64;
+            census.kinds[kind][1] += within;
+            if let (Some(files), Some(name)) = (files.as_deref_mut(), name)
+                && within != 0
+            {
+                *files.entry(name).or_default() += within;
+            }
+        }
+        census.took_ms = began.elapsed().as_millis() as u64;
+        census
+    }
+
+    /// The PC's own counters (the system's performance counters, asked by their English
+    /// names): MB on the modified list (pages taken from working sets that must be written
+    /// to the page file before their memory is free), MB of standby pages, the page file's
+    /// use in percent, and pages read back from disk a second since the last asking (hard
+    /// faults of every program; 0 at the first asking). `None`: the counters are not there.
+    fn pc() -> Option<(u64, u64, f64, f64)> {
+        use windows_sys::Win32::System::Performance::{
+            PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterValue,
+            PdhOpenQueryW,
+        };
+        const NAMES: [&str; 5] = [
+            "\\Memory\\Modified Page List Bytes",
+            "\\Memory\\Standby Cache Normal Priority Bytes",
+            "\\Memory\\Standby Cache Reserve Bytes",
+            "\\Paging File(_Total)\\% Usage",
+            "\\Memory\\Pages Input/sec",
+        ];
+        /// The query and its counters (handles, kept for the run).
+        static QUERY: OnceLock<Option<(usize, [usize; 5])>> = OnceLock::new();
+        let (query, counters) = (*QUERY.get_or_init(|| {
+            // SAFETY: plain calls with valid out pointers and terminated names.
+            unsafe {
+                let mut query = std::ptr::null_mut();
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+                    return None;
+                }
+                let mut counters = [0usize; 5];
+                for (name, counter) in NAMES.iter().zip(&mut counters) {
+                    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                    let mut handle = std::ptr::null_mut();
+                    if PdhAddEnglishCounterW(query, wide.as_ptr(), 0, &mut handle) != 0 {
+                        return None;
+                    }
+                    *counter = handle as usize;
+                }
+                Some((query as usize, counters))
+            }
+        }))?;
+        let mut values = [0f64; 5];
+        // SAFETY: the query and counters made above; a valid out pointer.
+        unsafe {
+            if PdhCollectQueryData(query as _) != 0 {
+                return None;
+            }
+            for (value, counter) in values.iter_mut().zip(counters) {
+                let mut got = PDH_FMT_COUNTERVALUE::default();
+                // (A rate has no value at the first asking: left at 0.)
+                if PdhGetFormattedCounterValue(counter as _, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut got) == 0 {
+                    *value = got.Anonymous.doubleValue;
+                }
+            }
+        }
+        Some(((values[0] / MIB as f64) as u64, ((values[1] + values[2]) / MIB as f64) as u64, values[3], values[4]))
+    }
+
+    /// `pc`'s values as text.
+    fn pc_text() -> String {
+        match pc() {
+            Some((modified, standby, file, read)) => format!(
+                "the PC: {modified} MB on the modified list, {standby} MB standby, the page file {file:.1}% used, \
+                 {read:.0} pages a second read back from disk since the last line of this kind"
+            ),
+            None => "the PC's counters are not there".to_string(),
+        }
+    }
+
+    /// A census's kinds as text; `before`: against what was there then.
+    pub(super) fn kinds_text(census: &Census, before: Option<&Census>) -> String {
+        let mut text = String::new();
+        for (i, name) in KINDS.iter().enumerate() {
+            let [committed, within] = census.kinds[i];
+            if i != 0 {
+                text.push_str(", ");
+            }
+            match before {
+                None => text.push_str(&format!("{name} {} of {} MB committed", within / MIB, committed / MIB)),
+                Some(b) => text.push_str(&format!("{name} {} MB (of {} before)", within / MIB, b.kinds[i][1] / MIB)),
+            }
+        }
+        text
+    }
+
     /// The whole process's working set is emptied (on a thread of its own), and ten seconds
     /// later it is seen how much of it was back.
     fn empty(physical: u64, line: u64, mode: Mode) {
@@ -635,6 +815,24 @@ mod trim {
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         }
+        // What is there to take (a second or so; `VICTORY_TRIM_CENSUS=0`: not looked at).
+        let before = census_on().then(|| {
+            let mut files = HashMap::new();
+            let census = census(Some(&mut files));
+            let mut files: Vec<(String, u64)> = files.into_iter().collect();
+            files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let largest: Vec<String> = files.iter().take(6).map(|(name, bytes)| format!("{name} {} MB", bytes / MIB)).collect();
+            tracing::info!(
+                target: "victory_gpu::memory",
+                "before the trim, in the working set by kind (looked at in {} ms; VICTORY_TRIM_CENSUS=0: not): {}; the files \
+                 with most in it: {}; {}",
+                census.took_ms,
+                kinds_text(&census, None),
+                if largest.is_empty() { "none".to_string() } else { largest.join(", ") },
+                pc_text()
+            );
+            census
+        });
         let (set, began) = (working_set(), std::time::Instant::now());
         begins();
         // SAFETY: our own process; the call takes pages out of its working set and changes
@@ -681,6 +879,16 @@ mod trim {
                 String::new()
             }
         );
+        if let Some(before) = before {
+            let after = census(None);
+            tracing::info!(
+                target: "victory_gpu::memory",
+                "ten seconds after that trim, in the working set again by kind (looked at in {} ms): {}; {}",
+                after.took_ms,
+                kinds_text(&after, Some(&before)),
+                pc_text()
+            );
+        }
     }
 
     /// What `QueryWorkingSetEx` says of `pages` (their `at` set); false: it failed.
@@ -917,6 +1125,34 @@ mod trim {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
+
+        /// A census finds private memory just written in the working set, and this test's
+        /// own image; the kinds are told apart by the region's type and a file's name.
+        #[test]
+        fn a_census_counts_what_lies_in_the_working_set_by_kind() {
+            assert_eq!(kind_of(0x2_0000, false), Some(0));
+            assert_eq!(kind_of(0x4_0000, false), Some(1));
+            assert_eq!(kind_of(0x4_0000, true), Some(2));
+            assert_eq!(kind_of(0x100_0000, false), Some(3));
+            assert_eq!(kind_of(0, false), None);
+            let len = 64 << 20;
+            let before = census(None);
+            let at = touched(len);
+            let mut files = HashMap::new();
+            let with = census(Some(&mut files));
+            // SAFETY: the allocation made above.
+            unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+            // (Other tests allocate and free meanwhile: half of it is proof enough.)
+            assert!(with.kinds[0][1] >= before.kinds[0][1] / 2 + len as u64 / 2, "{before:?} {with:?}");
+            assert!(with.kinds[0][0] >= with.kinds[0][1]);
+            assert!(with.kinds[3][1] > 0, "the test's own image is in memory: {with:?}");
+            let text = kinds_text(&with, Some(&before));
+            assert!(KINDS.iter().all(|k| text.contains(k)), "{text}");
+            // The PC's counters, where they are there, say something of the standby pages.
+            if let Some((_, standby, file, _)) = pc() {
+                assert!(standby > 0 && (0.0..=100.0).contains(&file));
+            }
+        }
 
         /// `len` bytes of fresh private memory, each page written.
         fn touched(len: usize) -> *mut u8 {
