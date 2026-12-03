@@ -4,49 +4,86 @@
 //! copy of title memory into a copy of ours ([`crate::shadow`]'s
 //! `count_copy`) is added to the reservation its copy begins in. Counts
 //! only; nothing is decided by them. Off (one load of a flag per copy)
-//! until the memory side names ranges.
+//! until the memory side names ranges; on, a copy takes no lock (the first
+//! census took one shared lock per copy, and the drive it ran in was slow).
 
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// Ranges counted apart, at most; what lies in none is counted together.
 const MOST: usize = 24;
 
+/// Counters a thread adds to are one of this many sets, by thread, each on
+/// cache lines of its own: a copy then takes no lock and writes no line
+/// another list thread writes.
+const SHARDS: usize = 16;
+
 static ON: AtomicBool = AtomicBool::new(false);
-static RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// The ranges named (base, bytes) and how many of them there are. Changed
+/// only by [`census_ranges`], and only when the title's reservations
+/// changed: the count is 0 while they are rewritten, so that a copy counted
+/// meanwhile is counted as in none, never by half a range.
+static RANGES: [[AtomicUsize; 2]; MOST] = [const { [const { AtomicUsize::new(0) }; 2] }; MOST];
+static NAMED: AtomicUsize = AtomicUsize::new(0);
+
 /// Bytes copied since the last taking, by range (the last: in none) and by
 /// kind of copy: in the card's memory, a title buffer's in the PC's memory,
 /// a window outside buffers.
-static COPIED: [[AtomicU64; 3]; MOST + 1] = [const { [const { AtomicU64::new(0) }; 3] }; MOST + 1];
+#[repr(align(128))]
+struct Counts([[AtomicU64; 3]; MOST + 1]);
+static COPIED: [Counts; SHARDS] = [const { Counts([const { [const { AtomicU64::new(0) }; 3] }; MOST + 1]) }; SHARDS];
+
+fn shard() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static MINE: usize = NEXT.fetch_add(1, Relaxed) % SHARDS;
+    }
+    MINE.with(|m| *m)
+}
 
 fn take(i: usize) -> [u64; 3] {
-    std::array::from_fn(|k| COPIED[i][k].swap(0, Relaxed))
+    std::array::from_fn(|k| COPIED.iter().map(|c| c.0[i][k].swap(0, Relaxed)).sum())
 }
 
 /// Names the ranges (base, bytes) copies are counted by from now on, and
 /// gives what was counted since the last call: each range of before with its
 /// bytes by kind (card memory, title buffers, windows), and last, as range
-/// `(0, 0)`, what lay in none.
+/// `(0, 0)`, what lay in none. (One caller at a time: the census.)
 pub fn census_ranges(ranges: &[(usize, usize)]) -> Vec<((usize, usize), [u64; 3])> {
-    let mut held = RANGES.write().unwrap_or_else(|e| e.into_inner());
-    let mut out: Vec<((usize, usize), [u64; 3])> = held.iter().enumerate().map(|(i, r)| (*r, take(i))).collect();
+    let before: Vec<(usize, usize)> =
+        RANGES[..NAMED.load(Relaxed)].iter().map(|r| (r[0].load(Relaxed), r[1].load(Relaxed))).collect();
+    let mut out: Vec<((usize, usize), [u64; 3])> = before.iter().enumerate().map(|(i, r)| (*r, take(i))).collect();
     out.push(((0, 0), take(MOST)));
-    *held = ranges.iter().copied().take(MOST).collect();
+    let ranges = &ranges[..ranges.len().min(MOST)];
+    if ranges != before {
+        NAMED.store(0, Relaxed);
+        for (slot, r) in RANGES.iter().zip(ranges) {
+            slot[0].store(r.0, Relaxed);
+            slot[1].store(r.1, Relaxed);
+        }
+        NAMED.store(ranges.len(), Relaxed);
+    }
     ON.store(true, Relaxed);
     out
 }
 
 /// A refresh copied `bytes` into a copy of ours that begins at `at` in
 /// title memory; `kind`: 0 in the card's memory, 1 a title buffer's, 2 a
-/// window outside buffers.
+/// window outside buffers. No lock: loads of the ranges and one add to
+/// this thread's counters.
 #[inline]
 pub(crate) fn copied(at: usize, bytes: usize, kind: usize) {
     if !ON.load(Relaxed) {
         return;
     }
-    let held = RANGES.read().unwrap_or_else(|e| e.into_inner());
-    let i = held.iter().position(|&(base, len)| at >= base && at - base < len).unwrap_or(MOST);
-    COPIED[i][kind.min(2)].fetch_add(bytes as u64, Relaxed);
+    let named = NAMED.load(Relaxed).min(MOST);
+    let i = RANGES[..named]
+        .iter()
+        .position(|r| {
+            let base = r[0].load(Relaxed);
+            at >= base && at - base < r[1].load(Relaxed)
+        })
+        .unwrap_or(MOST);
+    COPIED[shard()].0[i][kind.min(2)].fetch_add(bytes as u64, Relaxed);
 }
 
 #[cfg(test)]
