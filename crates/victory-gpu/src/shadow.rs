@@ -5629,9 +5629,10 @@ impl Shadow {
     /// `VICTORY_MAP_CENSUS=1`: whether windows copy bytes a window copied
     /// before, by a sampled eighth of `[from, to)`, which this copy just took.
     fn census_sample(&self, from: usize, to: usize) {
-        if !self.window || !crate::census::on() {
+        if !self.window || !crate::census::on() || !crate::census::sampling_allowed() {
             return;
         }
+        let began = std::time::Instant::now();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let part = crate::census::PART;
         let mut at = from.max(start).next_multiple_of(part);
@@ -5644,6 +5645,7 @@ impl Shadow {
             }
             at += part;
         }
+        crate::census::sampling_took(began.elapsed().as_nanos() as u64);
     }
 
     /// [`Shadow::take`].

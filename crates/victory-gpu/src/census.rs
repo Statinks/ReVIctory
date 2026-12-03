@@ -174,11 +174,38 @@ pub(crate) fn window_took(at: usize, part: &[u8]) {
     }
 }
 
+/// Nanoseconds the sampling took since the last taking, and the samplings
+/// left out because it had taken [`BUDGET_NS`] by then.
+static SAMPLING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The sampling's time between two takings (ten seconds apart) at most:
+/// 100 ms on all threads together. (The first drive with it, 035625, ran at
+/// 80-115 ms of copies a frame against 15; whether the sampling did that is
+/// not known, so it is timed and bounded.)
+const BUDGET_NS: u64 = 100_000_000;
+
+/// Whether a sampling may run now; if not it is counted as left out.
+#[inline]
+pub(crate) fn sampling_allowed() -> bool {
+    if SAMPLING[0].load(Relaxed) < BUDGET_NS {
+        return true;
+    }
+    SAMPLING[1].fetch_add(1, Relaxed);
+    false
+}
+
+/// A sampling took `ns`.
+#[inline]
+pub(crate) fn sampling_took(ns: u64) {
+    SAMPLING[0].fetch_add(ns, Relaxed);
+}
+
 /// Since the last call, bytes the windows' copies took, estimated from the
 /// sampled eighth: all, those whose bytes a window had copied before from
-/// the same address, from another address, and those all zeros.
-pub fn census_same() -> [u64; 4] {
-    std::array::from_fn(|k| SAME[k].swap(0, Relaxed) * 8 * PART as u64)
+/// the same address, from another address, and those all zeros; then the
+/// nanoseconds the sampling took and the samplings left out for its budget
+/// (with any left out, the bytes are too few and only their shares count).
+pub fn census_same() -> [u64; 6] {
+    std::array::from_fn(|k| if k < 4 { SAME[k].swap(0, Relaxed) * 8 * PART as u64 } else { SAMPLING[k - 4].swap(0, Relaxed) })
 }
 
 #[cfg(test)]
@@ -198,8 +225,15 @@ mod tests {
         window_took(0x7_0000_b000, &b); // new
         window_took(0x7_0020_3000, &zeros);
         let unit = 8 * PART as u64;
-        assert_eq!(census_same(), [5 * unit, unit, unit, unit]);
-        assert_eq!(census_same(), [0; 4]);
+        assert_eq!(census_same()[..4], [5 * unit, unit, unit, unit]);
+        assert_eq!(census_same()[..4], [0; 4]);
+        // The sampling's time is bounded between two takings.
+        assert!(sampling_allowed());
+        sampling_took(BUDGET_NS);
+        assert!(!sampling_allowed());
+        let got = census_same();
+        assert!(got[4] >= BUDGET_NS && got[5] >= 1);
+        assert!(sampling_allowed());
     }
 
     #[test]
