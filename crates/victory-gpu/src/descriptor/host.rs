@@ -3672,6 +3672,10 @@ impl HostHeap {
             .then(|| view_at(key as u32, (key >> 32) as u32))
             .flatten()
             .and_then(|view| {
+                // (The scratch heap is one of views: [`sampler_in_views`].)
+                if sampler_in_views(&view, "a slot watched") {
+                    return None;
+                }
                 static SCRATCH: Mutex<Option<ID3D12DescriptorHeap>> = Mutex::new(None);
                 let host = host()?;
                 let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -4058,6 +4062,11 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
+            // (A sampler's record in a heap of views is not made:
+            // [`sampler_in_views`]. Heaps of samplers returned above.)
+            if sampler_in_views(&view, "a slot made again") {
+                continue;
+            }
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
                 self.keep(slot, kept);
@@ -5235,7 +5244,13 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        // (A sampler's record in a heap of views: a null view,
+        // [`sampler_in_views`].)
+        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a draw") {
+            None
+        } else {
+            make_twinned(view, self.at(index), self.twin(index))
+        };
         let stand = match &kept {
             Some(_) => None,
             None if waits_gray(view) => neutral_for(view, self.at(index)),
@@ -5268,6 +5283,12 @@ impl HostHeap {
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
+                // (Not kept so: `make_at` gives its slot a null view, and
+                // says so, [`sampler_in_views`]. Heaps of samplers returned
+                // above.)
+                if sampler_guard() && is_sampler_record(&view) {
+                    return None;
+                }
                 let mut at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
                 if matches!(view, View::Constant(..)) {
@@ -6086,7 +6107,9 @@ impl HostHeap {
             } else {
                 (self.at(index), self.twin(index))
             };
-            let made_in = if later {
+            // (A sampler's record in a heap of views is not made, and the
+            // slot gets a null view below: [`sampler_in_views`].)
+            let made_in = if later || (!self.sampler && sampler_in_views(&view, "a title slot mirrored")) {
                 MadeIn::None
             } else {
                 match made_view_keep(key, &view, self.sampler, dst, dst_twin, |kept| match kept {
@@ -7356,6 +7379,58 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
+/// `VICTORY_SAMPLER_GUARD` (on; `0`: off, a sampler's record in a heap of
+/// views made with `CreateSampler` as before): [`sampler_in_views`].
+fn sampler_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// Whether `view` is a sampler's record.
+fn is_sampler_record(view: &View) -> bool {
+    matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
+}
+
+/// Whether a slot of a heap of views about to be made from `view` (`place`:
+/// on which path) is to get a null view instead: `view` is a sampler's,
+/// and the guard is on ([`sampler_guard`]). Said in the log the first 16
+/// times, then at each doubling, the guard on or off.
+///
+/// Ported from ReVIctory pull request #24 (staticman256, RX 9070 XT 16 GB).
+/// The title's heap of views lies in its frame allocator's memory, and a
+/// slot of it can hold the record of a sampler (left there from an earlier
+/// use of the memory, or put there by the title: which is not known).
+/// Nothing else tells a record's kind from its heap's, and
+/// [`make_twinned`] calls `CreateSampler` at whatever slot it is given.
+/// D3D12 allows that only at a slot of a sampler heap. On the AMD driver
+/// (as read from a crash dump upstream, not from the driver's source) a CPU
+/// handle of a heap the card does not see points at a 32-byte entry that
+/// begins with the address of the descriptor's bytes, and `CreateSampler`
+/// writes sampler state over it; the `CopyDescriptorsSimple` that then
+/// takes the slot to the heap the card sees follows the state as an
+/// address and faults in the driver (amdxc64.dll+0x361d946, a read of
+/// 0xffffffffffffffff, on a `victory-views` thread): 8 of 36 crashed runs
+/// there. A sampler is never read through a slot of a heap of views, so a
+/// null view there changes nothing drawn. Not seen in this fork's crash
+/// logs so far: the warning tells whether such records come by here.
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !is_sampler_record(view) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let guard = sampler_guard();
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(
+            seen,
+            place,
+            nulled = guard,
+            "VICTORY_SAMPLER_GUARD: a sampler's record in a heap of views (a null view there instead, unless the guard is off)"
+        );
+    }
+    guard
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -8385,6 +8460,41 @@ mod tests {
         let extra = dynamic_slots(1_000_500, null);
         assert_eq!(fit_title_slots(1_000_500, extra, null), 1_000_500);
         assert_eq!(extra, DYNAMIC << 2);
+    }
+
+    /// A sampler's record in a heap of views (`VICTORY_SAMPLER_GUARD`, from
+    /// ReVIctory pull request #24): the slot gets a null view, not
+    /// `CreateSampler`; copied on to the heap the card sees as a draw's
+    /// table is, the device stays alive. Other records are made as before.
+    #[test]
+    fn a_samplers_record_in_a_heap_of_views_is_made_null() {
+        let linear = 0x15;
+        let mut words = [linear, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, f32::MAX.to_bits()];
+        let sampler = View::Sampler(words);
+        assert!(sampler_in_views(&sampler, "a test"));
+        assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "a test"));
+        assert!(!sampler_in_views(&View::Shader(0, None), "a test"));
+        assert!(!sampler_in_views(&View::Constant(0x1000, 256), "a test"));
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let (Some(a), Some(b)) = (heap.dynamic(1), heap.dynamic(1)) else {
+            return;
+        };
+        for _ in 0..8 {
+            heap.make_at(a, &sampler);
+            words[0] ^= 1;
+            heap.make_at(b, &View::Sampler(words));
+            // SAFETY: slots of a live heap.
+            unsafe {
+                host.device.CopyDescriptorsSimple(1, heap.cpu(b), heap.cpu(a), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// The culling floor's count is said the first 16 times it grows, then
