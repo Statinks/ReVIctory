@@ -710,6 +710,9 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
     if aside() == 1 {
         map.extend(changed.iter().filter(|c| c.2.is_some()).map(|c| c.0));
     }
+    if census_on() {
+        map_runs(&changed);
+    }
     count(0, changed.len() as u64);
     count(14, changed.iter().filter(|c| c.2.is_some()).count() as u64);
     // The notes, as for a mapping (`super::prepare`, `super::tell`); runs of
@@ -2097,7 +2100,68 @@ pub(super) fn census(secs: f64) -> Option<String> {
         touch[1] as f64 / secs,
         started.elapsed().as_secs_f64() * 1000.0
     );
+    for (name, tally) in ["all addresses", "the GPU-only range 0x700000000"].iter().zip(&MAP_RUNS) {
+        let [calls, pages, same, by_address, by_both]: [u64; 5] = std::array::from_fn(|i| tally[i].swap(0, Ordering::Relaxed));
+        text += &format!(
+            "; table changes as tile mappings, {name}, per second: {:.1} calls, {:.0} pages ({:.0} given the page they showed already), the rest in {:.0} runs of addresses side by side, {:.0} runs with their pages side by side too",
+            calls as f64 / secs,
+            pages as f64 / secs,
+            same as f64 / secs,
+            by_address as f64 / secs,
+            by_both as f64 / secs
+        );
+    }
     Some(text)
+}
+
+/// For [`census`]: what the table's changes would cost as tile mappings of
+/// a reserved buffer. By all addresses and by those of the GPU-only range
+/// alone: calls that changed something, pages changed, of them pages given
+/// the page they showed already, and the runs the rest fall into when put in
+/// order of address: runs of addresses side by side, and runs whose pages
+/// are side by side in one section too (one range of an UpdateTileMappings).
+static MAP_RUNS: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+
+/// The range of the title's only the GPU reads (its second reservation).
+const GPU_ONLY: std::ops::Range<usize> = 0x7_0000_0000..0xD_0000_0000;
+
+fn map_runs(changed: &[(usize, Option<Slice>, Option<Slice>)]) {
+    let key = |s: &Option<Slice>| s.as_ref().map(|s| (s.section.handle as usize, s.index));
+    for (which, tally) in MAP_RUNS.iter().enumerate() {
+        let mut real: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
+        let (mut pages, mut same) = (0u64, 0u64);
+        for (at, old, new) in changed {
+            if which == 1 && !GPU_ONLY.contains(at) {
+                continue;
+            }
+            pages += 1;
+            if key(old) == key(new) {
+                same += 1;
+            } else {
+                real.push((*at, key(new)));
+            }
+        }
+        if pages == 0 {
+            continue;
+        }
+        real.sort_unstable_by_key(|r| r.0);
+        let (mut by_address, mut by_both) = (0u64, 0u64);
+        for (i, r) in real.iter().enumerate() {
+            let before = i.checked_sub(1).map(|i| real[i]);
+            let beside = before.is_some_and(|b| b.0 + PAGE == r.0);
+            let follows = beside
+                && match (before.and_then(|b| b.1), r.1) {
+                    (Some(b), Some(n)) => b.0 == n.0 && b.1 + 1 == n.1,
+                    (None, None) => true,
+                    _ => false,
+                };
+            by_address += !beside as u64;
+            by_both += !follows as u64;
+        }
+        for (i, n) in [1, pages, same, by_address, by_both].into_iter().enumerate() {
+            tally[i].fetch_add(n, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Pages of one view counted page by page in [`census`]'s tally of addresses.
