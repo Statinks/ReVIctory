@@ -106,11 +106,14 @@ pub(crate) enum Part {
     Neutral = 5,
     /// `unmake_stale` (after the lock: the stale slots, a lock at a time).
     UnmakeStale = 6,
+    /// `begun_before` under the lock: asked there, or the answer asked
+    /// before it taken (`VICTORY_BEGUN_AHEAD`).
+    BegunBefore = 7,
 }
 
-const PART_NAMES: [&str; 7] =
-    ["keep_safely", "keep_other", "known_now", "note_buffer", "made_view_keep", "neutral_for", "unmake_stale"];
-static PARTS: [[AtomicU64; 3]; 7] = [const { [const { AtomicU64::new(0) }; 3] }; 7];
+const PART_NAMES: [&str; 8] =
+    ["keep_safely", "keep_other", "known_now", "note_buffer", "made_view_keep", "neutral_for", "unmake_stale", "begun_before"];
+static PARTS: [[AtomicU64; 3]; 8] = [const { [const { AtomicU64::new(0) }; 3] }; 8];
 
 /// Times the scope it lives in as `part`, when holds are timed.
 pub(crate) struct PartTimer(Option<(usize, Instant)>);

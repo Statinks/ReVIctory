@@ -1019,11 +1019,17 @@ pub(crate) fn any_unseen() -> bool {
 /// first byte of a texture made that very millisecond, its title slot
 /// changed "at once" while lists sent before it read that slot by index.
 pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
+    begun_before_raw(texture.as_raw() as usize)
+}
+
+/// [`begun_before`] of the texture whose interface pointer is `raw`: of the
+/// texture there now (a caller that may have let go of its own checks that
+/// it still has it, as `descriptor::host::BegunAhead` does).
+pub(crate) fn begun_before_raw(raw: usize) -> Option<u64> {
     if !any_unseen() {
         return None;
     }
     let finished = crate::host::submissions().1;
-    let raw = texture.as_raw() as usize;
     let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
