@@ -45,7 +45,7 @@ pub(crate) fn trim_span() -> (u64, u64) {
     (trim::SPAN[0].load(Ordering::Relaxed), trim::SPAN[1].load(Ordering::Relaxed))
 }
 
-/// For `crate::hitch`: bytes the trim's slices released so far.
+/// For `crate::hitch`: bytes the trim's slices (or the files trim) released so far.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn trim_released() -> u64 {
     trim::RELEASED.load(Ordering::Relaxed)
@@ -306,6 +306,23 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 ///   never touched: the driver's shader cache and the card's mapped memory are among them and
 ///   cannot be told from ours with `VirtualQuery`. For what that leaves, the whole process is
 ///   still emptied when free memory falls under half the line (every 2 minutes at most).
+/// * `files` (an experiment, 2026-12-03): `last`, except that where it would empty the whole
+///   process it first takes out of the working set only the pages of views of files and of
+///   images, which are clean and go to the standby list (free at once), and leaves private
+///   memory and views of sections the page file backs, which go to the modified list and are
+///   not free until written to the page file. A whole trim took 11.6-15.8 GB out and free
+///   memory rose 0.5-1.2 GB; if the gain is the clean file pages, this gets it without the
+///   refaults of the title's own memory (62k page faults and a frame of 336 ms after one).
+///   Same walk and `VirtualUnlock` as `slices`, by page ([`file_page`]): taken when shareable,
+///   read-only or copy-on-write and not executable; left: code (the modules' and the
+///   title's, run every frame), pages written in a copy-on-write view (private copies,
+///   backed by the page file) and views that can be written (perhaps dirty). Pages other
+///   processes hold too (system DLLs) are taken and free nothing: which they are cannot be
+///   asked (ShareCount reads 7 for every shareable page). Pieces of 4 MB with more than a
+///   quarter back ten seconds later are left alone 2-16 minutes as in `slices`.
+///   `VICTORY_TRIM_FILES_IMAGES=0`: file views only. With free memory still under half the
+///   line after it, the whole process is emptied as in `last`. One line per trim: "the trim
+///   of file views and images (VICTORY_TRIM_MODE=files) ...". Not measured in the game yet.
 ///
 /// # What Microsoft's reference says, and what it does not
 ///
@@ -354,7 +371,7 @@ mod trim {
     /// When the last release (a whole trim, or a sweep of slices that released something)
     /// began and ended, coarse ms (began 0: none yet; ended under began: running).
     pub(super) static SPAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    /// Bytes the slices released so far.
+    /// Bytes the slices (or the files trim) released so far.
     pub(super) static RELEASED: AtomicU64 = AtomicU64::new(0);
     /// The line in use, bytes (0: off or not asked yet).
     pub(super) static LINE: AtomicU64 = AtomicU64::new(0);
@@ -368,6 +385,7 @@ mod trim {
         Whole,
         Gated,
         Slices,
+        Files,
     }
 
     impl Mode {
@@ -377,13 +395,15 @@ mod trim {
                 Mode::Whole => "whole",
                 Mode::Gated => "gated",
                 Mode::Slices => "slices",
+                Mode::Files => "files",
             }
         }
     }
 
-    /// The mode `asked` for; anything else than `whole`, `gated` and `slices` is `last`.
+    /// The mode `asked` for; anything else than `whole`, `gated`, `slices` and `files` is `last`.
     pub(super) fn mode_of(asked: Option<&str>) -> Mode {
         match asked.map(str::trim) {
+            Some("files") => Mode::Files,
             Some("slices") => Mode::Slices,
             Some("gated") => Mode::Gated,
             Some("whole") => Mode::Whole,
@@ -514,8 +534,14 @@ mod trim {
 
     /// The next run of releasable pages at or after `from`: where it starts and how many.
     pub(super) fn next_run(pages: &[Page], from: usize) -> Option<(usize, usize)> {
-        let start = from + pages.get(from..)?.iter().position(|p| releasable(p.flags))?;
-        let len = pages[start..].iter().take_while(|p| releasable(p.flags)).count();
+        run_where(pages, from, releasable)
+    }
+
+    /// The next run of pages whose flags are `ok` at or after `from`: where it starts and how
+    /// many.
+    pub(super) fn run_where(pages: &[Page], from: usize, ok: fn(usize) -> bool) -> Option<(usize, usize)> {
+        let start = from + pages.get(from..)?.iter().position(|p| ok(p.flags))?;
+        let len = pages[start..].iter().take_while(|p| ok(p.flags)).count();
         Some((start, len))
     }
 
@@ -580,7 +606,7 @@ mod trim {
         let gave = LAST[1].load(Ordering::Relaxed);
         // Under what the whole process is emptied, and how long after the last time.
         let (under, rest) = match mode {
-            Mode::Last => {
+            Mode::Last | Mode::Files => {
                 let was = super::SHORT.load(Ordering::Relaxed);
                 let short = next_short(was, physical, line);
                 if short != was {
@@ -591,10 +617,14 @@ mod trim {
                         if short { "short" } else { "no longer short" },
                         physical / MIB,
                         line / MIB,
-                        if short {
-                            "fewer spare staging blocks, scratch chunks and batch buffers are kept; the whole process is emptied only under half the line"
-                        } else {
+                        if !short {
                             "the spare things are kept as usual again"
+                        } else if mode == Mode::Files {
+                            "fewer spare staging blocks, scratch chunks and batch buffers are kept; under half the line file views \
+                             and images are taken out of the working set (VICTORY_TRIM_MODE=files), the whole process only if that \
+                             is not enough"
+                        } else {
+                            "fewer spare staging blocks, scratch chunks and batch buffers are kept; the whole process is emptied only under half the line"
                         }
                     );
                 }
@@ -804,35 +834,58 @@ mod trim {
         text
     }
 
-    /// The whole process's working set is emptied (on a thread of its own), and ten seconds
-    /// later it is seen how much of it was back.
+    /// The census before a trim, logged (a second or so).
+    fn census_before() -> Census {
+        let mut files = HashMap::new();
+        let census = census(Some(&mut files));
+        let mut files: Vec<(String, u64)> = files.into_iter().collect();
+        files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let largest: Vec<String> = files.iter().take(6).map(|(name, bytes)| format!("{name} {} MB", bytes / MIB)).collect();
+        tracing::info!(
+            target: "victory_gpu::memory",
+            "before the trim, in the working set by kind (looked at in {} ms; VICTORY_TRIM_CENSUS=0: not): {}; the files \
+             with most in it: {}; {}",
+            census.took_ms,
+            kinds_text(&census, None),
+            if largest.is_empty() { "none".to_string() } else { largest.join(", ") },
+            pc_text()
+        );
+        census
+    }
+
+    /// The census ten seconds after a trim, logged against the one `before` it.
+    fn census_after(before: &Census) {
+        let after = census(None);
+        tracing::info!(
+            target: "victory_gpu::memory",
+            "ten seconds after that trim, in the working set again by kind (looked at in {} ms): {}; {}",
+            after.took_ms,
+            kinds_text(&after, Some(before)),
+            pc_text()
+        );
+    }
+
+    /// A trim, on a thread of its own: with `physical` bytes free, under `line` (`last` and
+    /// `files`: half the trim's line).
     fn empty(physical: u64, line: u64, mode: Mode) {
-        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
-        if matches!(mode, Mode::Gated | Mode::Last) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        if matches!(mode, Mode::Gated | Mode::Last | Mode::Files) {
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         }
         // What is there to take (a second or so; `VICTORY_TRIM_CENSUS=0`: not looked at).
-        let before = census_on().then(|| {
-            let mut files = HashMap::new();
-            let census = census(Some(&mut files));
-            let mut files: Vec<(String, u64)> = files.into_iter().collect();
-            files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let largest: Vec<String> = files.iter().take(6).map(|(name, bytes)| format!("{name} {} MB", bytes / MIB)).collect();
-            tracing::info!(
-                target: "victory_gpu::memory",
-                "before the trim, in the working set by kind (looked at in {} ms; VICTORY_TRIM_CENSUS=0: not): {}; the files \
-                 with most in it: {}; {}",
-                census.took_ms,
-                kinds_text(&census, None),
-                if largest.is_empty() { "none".to_string() } else { largest.join(", ") },
-                pc_text()
-            );
-            census
-        });
+        let before = census_on().then(census_before);
+        if mode == Mode::Files && files(physical, line, before.as_ref()) {
+            return;
+        }
+        whole(physical, line, mode, before);
+    }
+
+    /// The whole process's working set is emptied, and ten seconds later it is seen how much
+    /// of it was back.
+    fn whole(physical: u64, line: u64, mode: Mode, before: Option<Census>) {
+        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let (set, began) = (working_set(), std::time::Instant::now());
         begins();
         // SAFETY: our own process; the call takes pages out of its working set and changes
@@ -873,22 +926,316 @@ mod trim {
             mode.name(),
             if mode == Mode::Gated {
                 format!(": {strikes} undone in a row, the next no sooner than {} s after it", rest_gated(gave, strikes, free, line) / 1000)
-            } else if mode == Mode::Last {
+            } else if matches!(mode, Mode::Last | Mode::Files) {
                 format!(": {strikes} undone in a row, the next no sooner than {} s after it", rest_last(gave, strikes, free, line * 2) / 1000)
             } else {
                 String::new()
             }
         );
         if let Some(before) = before {
-            let after = census(None);
+            census_after(&before);
+        }
+    }
+
+    /// `files`: `VICTORY_TRIM_FILES_IMAGES=0`: images are left alone, file views only.
+    fn images_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_FILES_IMAGES").is_none_or(|v| v != "0"))
+    }
+
+    /// `files`: the pieces found hot, kept from one trim to the next (only the trim's thread,
+    /// one at a time, takes it).
+    static FILES_HOT: std::sync::Mutex<Option<Hot>> = std::sync::Mutex::new(None);
+
+    /// `files`: file views and images are taken out of the working set with `physical` bytes
+    /// free, under `under` (half the line). False: free memory is still under it, and the whole
+    /// process is to be emptied after all (logged here).
+    fn files(physical: u64, under: u64, before: Option<&Census>) -> bool {
+        let images = images_on();
+        let mut hot = FILES_HOT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let (was, now) = (pc(), crate::host::coarse_ms());
+        begins();
+        let trim = take_files(images, &hot, now);
+        ends();
+        let (free, is) = (super::physical_free(), pc());
+        let taken = trim.taken[0] + trim.taken[1];
+        RELEASED.fetch_add(taken, Ordering::Relaxed);
+        let gave = free.saturating_sub(physical);
+        let mb = |bytes: u64| bytes / MIB;
+        let lists = match (was, is) {
+            (Some((m0, s0, ..)), Some((m1, s1, ..))) => {
+                format!("the modified list {m0} -> {m1} MB, standby {s0} -> {s1} MB over it")
+            }
+            _ => "the PC's counters are not there".to_string(),
+        };
+        let what = format!(
+            "the trim of file views and images (VICTORY_TRIM_MODE=files) with {} MB free (under half the line, {} MB): \
+             {} MB of file views and {} taken out of the working set in {} ms ({} calls, the longest {:.2} ms; left in it: \
+             {} MB of code, {} MB written or in views that can be written, {} MB locked or other, {} MB in pieces of \
+             4 MB left alone as hot ({} held)); {} -> {} MB free at once; {lists}",
+            mb(physical),
+            mb(under),
+            mb(trim.taken[0]),
+            if images { format!("{} MB of images", mb(trim.taken[1])) } else { "no images (VICTORY_TRIM_FILES_IMAGES=0)".to_string() },
+            trim.took_ms,
+            trim.calls,
+            trim.longest_us as f64 / 1e3,
+            mb(trim.left[0]),
+            mb(trim.left[1]),
+            mb(trim.left[2]),
+            mb(trim.left[HELD]),
+            hot.held(now),
+            mb(physical),
+            mb(free),
+        );
+        if free < under {
+            *FILES_HOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(hot);
             tracing::info!(
                 target: "victory_gpu::memory",
-                "ten seconds after that trim, in the working set again by kind (looked at in {} ms): {}; {}",
-                after.took_ms,
-                kinds_text(&after, Some(&before)),
-                pc_text()
+                "{what}; still under half the line: the whole process is emptied after all (what came back is not judged)"
             );
+            return false;
         }
+        LAST[1].store(gave, Ordering::Relaxed);
+        LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+        BUSY.store(false, Ordering::Relaxed);
+        // No trim follows within these ten seconds: the shortest rest is thirty.
+        std::thread::sleep(std::time::Duration::from_millis(JUDGE_MS));
+        let (back, newly) = trim.judge(&mut hot, crate::host::coarse_ms());
+        let strikes = if undone(taken, back[0] + back[1]) { STRIKES.load(Ordering::Relaxed) + 1 } else { 0 };
+        STRIKES.store(strikes, Ordering::Relaxed);
+        let later = super::physical_free();
+        tracing::info!(
+            target: "victory_gpu::memory",
+            "{what}; ten seconds later {} MB free, back in the working set {} MB of the file views ({}%) and {} MB of the \
+             images ({}%), {newly} pieces of 4 MB newly hot; {strikes} undone in a row, the next no sooner than {} s after it",
+            mb(later),
+            mb(back[0]),
+            back[0] * 100 / trim.taken[0].max(1),
+            mb(back[1]),
+            back[1] * 100 / trim.taken[1].max(1),
+            rest_last(gave, strikes, later, under * 2) / 1000
+        );
+        *FILES_HOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(hot);
+        if let Some(before) = before {
+            census_after(before);
+        }
+        true
+    }
+
+    /// `files`: what becomes of a page of a file view or an image, by its flags from
+    /// `QueryWorkingSetEx`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FilePage {
+        /// Not in the working set.
+        Out = 5,
+        /// Taken out: shareable, its view read-only or copy-on-write and not executable. Clean
+        /// unless the file was written elsewhere, it goes to the standby list and counts as
+        /// free at once once no other process's working set holds it. (Which pages others hold
+        /// too cannot be asked: ShareCount reads 7 for every shareable page here, a fresh file
+        /// of ours included; Windows 11 26300.)
+        Take = 6,
+        /// Left (index into [`FileTrim::left`]): executable (the code of the modules and of
+        /// the title, run every frame).
+        Code = 0,
+        /// A private copy of a page written (copy-on-write: backed by the page file now, so it
+        /// would go to the modified list like private memory), or a page of a view that can be
+        /// written (perhaps dirty: then on the modified list until written to its file).
+        Written = 1,
+        /// Locked, a large page, bad, or a protection with caching modifiers.
+        Kept = 2,
+    }
+
+    /// The page protection `QueryWorkingSetEx` gives (Win32Protection: a `PAGE_*` value).
+    pub(super) fn protection(flags: usize) -> usize {
+        (flags >> 4) & 0x7ff
+    }
+
+    pub(super) fn file_page(flags: usize) -> FilePage {
+        const READONLY: usize = 0x02;
+        const WRITECOPY: usize = 0x08;
+        const EXECUTE_ANY: usize = 0xf0;
+        const WRITABLE: usize = 0x04 | 0x40;
+        if flags & VALID == 0 {
+            return FilePage::Out;
+        }
+        if flags & (LOCKED | LARGE | BAD) != 0 {
+            return FilePage::Kept;
+        }
+        let protection = protection(flags);
+        if protection & EXECUTE_ANY != 0 {
+            return FilePage::Code;
+        }
+        if flags & SHARED == 0 || protection & WRITABLE != 0 {
+            return FilePage::Written;
+        }
+        if protection != READONLY && protection != WRITECOPY {
+            return FilePage::Kept;
+        }
+        FilePage::Take
+    }
+
+    fn take_page(flags: usize) -> bool {
+        file_page(flags) == FilePage::Take
+    }
+
+    /// Pages of one piece of 4 MB taken out, of one kind (0 file views, 1 images): bit `i`
+    /// for the page at `chunk * CHUNK + i * PAGE`.
+    pub(super) struct Taken {
+        pub chunk: usize,
+        pub kind: usize,
+        pub bits: [u64; CHUNK / PAGE / 64],
+        pub pages: u32,
+    }
+
+    /// What a trim of file views and images did.
+    #[derive(Default)]
+    pub(super) struct FileTrim {
+        /// Bytes taken out of the working set: file views, images.
+        pub taken: [u64; 2],
+        /// Bytes of those kinds left in it: code, written, locked or other ([`FilePage`]), in
+        /// pieces left alone as hot.
+        pub left: [u64; 4],
+        /// Calls of `VirtualUnlock`, the longest in microseconds, the whole in ms.
+        pub calls: u32,
+        pub longest_us: u64,
+        pub took_ms: u64,
+        pub released: Vec<Taken>,
+    }
+
+    impl FileTrim {
+        /// Notes `pages` taken out, of `kind`.
+        fn note(&mut self, kind: usize, pages: &[Page]) {
+            for page in pages {
+                let chunk = page.at / CHUNK;
+                let i = (page.at % CHUNK) / PAGE;
+                match self.released.last_mut() {
+                    Some(t) if t.chunk == chunk && t.kind == kind => {
+                        t.bits[i / 64] |= 1 << (i % 64);
+                        t.pages += 1;
+                    }
+                    _ => {
+                        let mut bits = [0u64; CHUNK / PAGE / 64];
+                        bits[i / 64] |= 1 << (i % 64);
+                        self.released.push(Taken { chunk, kind, bits, pages: 1 });
+                    }
+                }
+            }
+        }
+
+        /// Ten seconds later: bytes of each kind back in the working set, and how many pieces
+        /// `hot` newly holds as hot (judged by piece, both kinds together).
+        pub(super) fn judge(&self, hot: &mut Hot, now: u64) -> ([u64; 2], u32) {
+            let (mut back, mut newly) = ([0u64; 2], 0);
+            let mut pages = vec![Page::default(); CHUNK / PAGE];
+            // The piece being judged: which, pages released, pages back.
+            let mut piece: Option<(usize, u32, u32)> = None;
+            for t in &self.released {
+                for (i, page) in pages.iter_mut().enumerate() {
+                    *page = Page { at: t.chunk * CHUNK + i * PAGE, flags: 0 };
+                }
+                if !query(&mut pages) {
+                    continue;
+                }
+                let n = pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, p)| t.bits[i / 64] & (1 << (i % 64)) != 0 && p.flags & VALID != 0)
+                    .count() as u32;
+                back[t.kind] += u64::from(n) * PAGE as u64;
+                match &mut piece {
+                    Some((chunk, released, came)) if *chunk == t.chunk => (*released, *came) = (*released + t.pages, *came + n),
+                    _ => {
+                        if let Some((chunk, released, came)) = piece.replace((t.chunk, t.pages, n)) {
+                            newly += u32::from(hot.judge(chunk, released, came, now));
+                        }
+                    }
+                }
+            }
+            if let Some((chunk, released, came)) = piece {
+                newly += u32::from(hot.judge(chunk, released, came, now));
+            }
+            (back, newly)
+        }
+    }
+
+    /// [`FileTrim::left`]: pages taken but in pieces left alone as hot.
+    const HELD: usize = 3;
+
+    /// `files`: walks the address space and takes out of the working set the pages of views
+    /// of files and (`images`) of images that [`file_page`] takes, a run of them in one piece
+    /// of 4 MB at a time with `VirtualUnlock`, a millisecond's sleep after every 16 MB; pieces
+    /// `hot` holds at `now` are left alone. Private memory and views of sections the page file
+    /// backs are not looked at.
+    pub(super) fn take_files(images: bool, hot: &Hot, now: u64) -> FileTrim {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let began = std::time::Instant::now();
+        let mut trim = FileTrim::default();
+        let mut pages = vec![Page::default(); CHUNK / PAGE];
+        let (mut at, mut since_pause) = (LOWEST, 0u64);
+        loop {
+            // SAFETY: plain data the call fills in, for an address of our own process.
+            let (info, got) = unsafe {
+                let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                let got = VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
+                (info, got)
+            };
+            let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            if got == 0 || end <= at {
+                break;
+            }
+            let from = std::mem::replace(&mut at, end);
+            if info.State != MEM_COMMIT {
+                continue;
+            }
+            let kind = match kind_of(info.Type, info.Type == 0x4_0000 && mapped_file(from).is_some()) {
+                Some(2) => 0,
+                Some(3) if images => 1,
+                _ => continue,
+            };
+            let mut a = from;
+            while a < end {
+                let piece_end = end.min((a | (CHUNK - 1)) + 1);
+                let n = (piece_end - a) / PAGE;
+                let piece = &mut pages[..n];
+                for (i, page) in piece.iter_mut().enumerate() {
+                    *page = Page { at: a + i * PAGE, flags: 0 };
+                }
+                a = piece_end;
+                if !query(piece) {
+                    continue;
+                }
+                let held = hot.skip(piece[0].at / CHUNK, now);
+                for p in piece.iter() {
+                    match file_page(p.flags) {
+                        FilePage::Out => {}
+                        FilePage::Take if held => trim.left[HELD] += PAGE as u64,
+                        FilePage::Take => {}
+                        left => trim.left[left as usize] += PAGE as u64,
+                    }
+                }
+                if held {
+                    continue;
+                }
+                let (mut stats, mut from, mut bytes) = (Stats::default(), 0, 0u64);
+                while let Some((start, len)) = run_where(piece, from, take_page) {
+                    unlock(&piece[start..start + len], &mut stats);
+                    trim.note(kind, &piece[start..start + len]);
+                    bytes += (len * PAGE) as u64;
+                    from = start + len;
+                }
+                trim.taken[kind] += bytes;
+                trim.calls += stats.calls;
+                trim.longest_us = trim.longest_us.max(stats.longest_us);
+                since_pause += bytes;
+                if since_pause >= PAUSE_EVERY {
+                    since_pause = 0;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        trim.took_ms = began.elapsed().as_millis() as u64;
+        trim
     }
 
     /// What `QueryWorkingSetEx` says of `pages` (their `at` set); false: it failed.
@@ -919,21 +1266,26 @@ mod trim {
     /// Takes the releasable pages of `pages` (consecutive, queried) out of the working set.
     /// How many.
     fn release(pages: &[Page], stats: &mut Stats) -> u32 {
-        use windows_sys::Win32::System::Memory::VirtualUnlock;
         let (mut from, mut released) = (0, 0);
         while let Some((start, len)) = next_run(pages, from) {
-            let began = std::time::Instant::now();
-            // SAFETY: pages of our own process that `QueryWorkingSetEx` just showed as not
-            // locked: the call takes them out of the working set and changes nothing they
-            // hold (it fails with ERROR_NOT_LOCKED, as documented for such pages).
-            let unlocked = unsafe { VirtualUnlock(pages[start].at as *const _, len * PAGE) } != 0;
-            stats.longest_us = stats.longest_us.max(began.elapsed().as_micros() as u64);
-            stats.calls += 1;
-            stats.unlocked += u32::from(unlocked);
+            unlock(&pages[start..start + len], stats);
             released += len as u32;
             from = start + len;
         }
         released
+    }
+
+    /// Takes `run` (consecutive pages, queried) out of the working set with one call.
+    fn unlock(run: &[Page], stats: &mut Stats) {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        let began = std::time::Instant::now();
+        // SAFETY: pages of our own process that `QueryWorkingSetEx` just showed as not
+        // locked: the call takes them out of the working set and changes nothing they
+        // hold (it fails with ERROR_NOT_LOCKED, as documented for such pages).
+        let unlocked = unsafe { VirtualUnlock(run[0].at as *const _, run.len() * PAGE) } != 0;
+        stats.longest_us = stats.longest_us.max(began.elapsed().as_micros() as u64);
+        stats.calls += 1;
+        stats.unlocked += u32::from(unlocked);
     }
 
     /// The slices' walk over the address space.
@@ -1154,6 +1506,155 @@ mod trim {
             }
         }
 
+        /// The two tests of the files trim (it takes every file page of the process).
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// A view of a fresh file of `len` bytes (zeros) mapped with `protection` and `access`,
+        /// each page read; the file goes when the view is dropped.
+        struct View {
+            at: *mut u8,
+            len: usize,
+            path: std::path::PathBuf,
+        }
+
+        impl View {
+            fn new(len: usize, protection: u32, access: u32) -> Self {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Foundation::CloseHandle;
+                use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile};
+                static N: AtomicU64 = AtomicU64::new(0);
+                let path = std::env::temp_dir().join(format!(
+                    "victory-trim-test-{}-{}.bin",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ));
+                let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+                file.set_len(len as u64).unwrap();
+                // SAFETY: a file of ours open for reading and writing; the view holds the
+                // section once mapped, so its handle is closed, and the file's too (on drop).
+                let at = unsafe {
+                    let section = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), protection, 0, 0, std::ptr::null());
+                    assert!(!section.is_null());
+                    let at = MapViewOfFile(section, access, 0, 0, len).Value.cast::<u8>();
+                    CloseHandle(section);
+                    at
+                };
+                assert!(!at.is_null());
+                drop(file);
+                for page in 0..len / PAGE {
+                    // SAFETY: within the view.
+                    assert_eq!(unsafe { at.add(page * PAGE).read_volatile() }, 0);
+                }
+                Self { at, len, path }
+            }
+
+            fn pages(&self) -> Vec<Page> {
+                asked(self.at as usize, self.len / PAGE)
+            }
+        }
+
+        impl Drop for View {
+            fn drop(&mut self) {
+                use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+                // SAFETY: the view mapped in `new`.
+                unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at.cast() }) };
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+
+        /// The files trim takes the pages of a mapped file out of the working set and leaves
+        /// private memory written beforehand; ten seconds later (here: at once) the pages read
+        /// again are found back, their pieces hot, and the next trim leaves those alone.
+        #[test]
+        fn a_files_trim_takes_file_views_out_of_the_working_set_and_leaves_private_memory() {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            use windows_sys::Win32::System::Memory::{FILE_MAP_READ, PAGE_READONLY};
+            let private_len = 16 << 20;
+            let private = touched(private_len);
+            let len = 3 * CHUNK;
+            let view = View::new(len, PAGE_READONLY, FILE_MAP_READ);
+            let pages = view.pages();
+            // Read-only and shareable.
+            for p in &pages {
+                assert_eq!((file_page(p.flags), protection(p.flags)), (FilePage::Take, 0x02), "{:#x}", p.flags);
+            }
+            let with = census(None);
+            assert!(with.kinds[2][1] >= len as u64, "{with:?}");
+            let trim = take_files(true, &Hot::default(), 1_000);
+            assert!(view.pages().iter().all(|p| p.flags & VALID == 0), "the file's pages left the working set");
+            assert!(asked(private as usize, private_len / PAGE).iter().all(|p| releasable(p.flags)), "private memory stayed");
+            let after = census(None);
+            assert!(after.kinds[2][1] + len as u64 / 2 <= with.kinds[2][1], "{with:?} {after:?}");
+            assert!(trim.taken[0] >= len as u64 && trim.calls > 0, "{:?}", trim.taken);
+            assert_eq!(trim.released.iter().map(|t| u64::from(t.pages)).sum::<u64>() * PAGE as u64, trim.taken[0] + trim.taken[1]);
+            // Read again, they are back: at least the view's two whole pieces of 4 MB are hot.
+            for page in 0..len / PAGE {
+                // SAFETY: within the view.
+                assert_eq!(unsafe { view.at.add(page * PAGE).read_volatile() }, 0);
+            }
+            let mut hot = Hot::default();
+            let (back, newly) = trim.judge(&mut hot, 1_000 + JUDGE_MS);
+            assert!(back[0] >= len as u64 && newly >= 2, "{back:?} {newly}");
+            let held: Vec<usize> = (0..len / PAGE)
+                .map(|i| view.at as usize + i * PAGE)
+                .filter(|&at| hot.skip(at / CHUNK, 1_000 + JUDGE_MS + 1))
+                .collect();
+            assert!(held.len() >= 2 * CHUNK / PAGE, "{}", held.len());
+            let again = take_files(true, &hot, 1_000 + JUDGE_MS + 1);
+            let mut asked_again: Vec<Page> = held.iter().map(|&at| Page { at, flags: 0 }).collect();
+            assert!(query(&mut asked_again));
+            assert!(asked_again.iter().all(|p| p.flags & VALID != 0), "pieces held as hot are left alone");
+            assert!(again.left[HELD] >= (held.len() * PAGE) as u64, "{:?}", again.left);
+            // SAFETY: the allocation made above.
+            unsafe { VirtualFree(private.cast(), 0, MEM_RELEASE) };
+        }
+
+        /// Pages written in a copy-on-write view (private copies now), pages of a view that
+        /// can be written, and code are left; a read-only page of this test's own image is
+        /// taken out like a file's.
+        #[test]
+        fn written_pages_and_code_are_left_and_an_images_read_only_pages_taken() {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows_sys::Win32::System::Memory::{FILE_MAP_COPY, FILE_MAP_WRITE, PAGE_READWRITE, PAGE_WRITECOPY};
+            const SHARE_1: usize = 1 << 1;
+            let ro = |protection: usize| VALID | SHARED | SHARE_1 | protection << 4;
+            assert_eq!(file_page(0), FilePage::Out);
+            assert_eq!(file_page(ro(0x02)), FilePage::Take);
+            assert_eq!(file_page(ro(0x08)), FilePage::Take);
+            // ShareCount says nothing (7 for every shareable page here).
+            assert_eq!(file_page(ro(0x02) | 7 << 1), FilePage::Take);
+            assert_eq!(file_page(ro(0x20)), FilePage::Code);
+            assert_eq!(file_page(ro(0x80)), FilePage::Code);
+            assert_eq!(file_page(ro(0x04)), FilePage::Written);
+            assert_eq!(file_page(ro(0x02) & !SHARED), FilePage::Written);
+            assert_eq!(file_page(ro(0x202)), FilePage::Kept);
+            assert_eq!(file_page(ro(0x02) | LOCKED), FilePage::Kept);
+            // Copy-on-write: a page written is a private copy, the others still the file's.
+            let copy = View::new(4 * PAGE, PAGE_WRITECOPY, FILE_MAP_COPY);
+            // SAFETY: within the view.
+            unsafe { copy.at.write_volatile(1) };
+            let pages = copy.pages();
+            assert_eq!(file_page(pages[0].flags), FilePage::Written, "{:#x}", pages[0].flags);
+            assert_eq!((file_page(pages[1].flags), protection(pages[1].flags)), (FilePage::Take, 0x08), "{:#x}", pages[1].flags);
+            // A view that can be written may hold dirty pages: left.
+            let written = View::new(4 * PAGE, PAGE_READWRITE, FILE_MAP_WRITE);
+            assert!(written.pages().iter().all(|p| file_page(p.flags) == FilePage::Written));
+            // This test's code.
+            let code = asked(a_census_counts_what_lies_in_the_working_set_by_kind as fn() as usize & !(PAGE - 1), 1);
+            assert_eq!(file_page(code[0].flags), FilePage::Code, "{:#x}", code[0].flags);
+            // The image's headers (read-only): taken out by `VirtualUnlock` too.
+            // SAFETY: this process's own image, mapped for its whole life; its headers are read.
+            let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+            assert_eq!(unsafe { (base as *const u16).read_volatile() }, 0x5a4d);
+            let header = asked(base, 1);
+            assert_eq!(file_page(header[0].flags), FilePage::Take, "{:#x}", header[0].flags);
+            let mut stats = Stats::default();
+            unlock(&header, &mut stats);
+            assert_eq!((stats.calls, stats.unlocked), (1, 0));
+            assert_eq!(asked(base, 1)[0].flags & VALID, 0, "the image's page left the working set");
+        }
+
         /// `len` bytes of fresh private memory, each page written.
         fn touched(len: usize) -> *mut u8 {
             // SAFETY: a fresh allocation of our own, written within its length.
@@ -1272,7 +1773,7 @@ mod tests {
     }
 
     #[test]
-    fn the_trim_mode_is_last_unless_whole_gated_or_slices_is_asked_for() {
+    fn the_trim_mode_is_last_unless_whole_gated_slices_or_files_is_asked_for() {
         use super::trim::{Mode, mode_of};
         assert_eq!(mode_of(None), Mode::Last);
         assert_eq!(mode_of(Some("last")), Mode::Last);
@@ -1280,9 +1781,10 @@ mod tests {
         assert_eq!(mode_of(Some("whole")), Mode::Whole);
         assert_eq!(mode_of(Some(" slices ")), Mode::Slices);
         assert_eq!(mode_of(Some("gated")), Mode::Gated);
+        assert_eq!(mode_of(Some("files")), Mode::Files);
         assert_eq!(
-            [Mode::Last, Mode::Whole, Mode::Gated, Mode::Slices].map(Mode::name),
-            ["last", "whole", "gated", "slices"]
+            [Mode::Last, Mode::Whole, Mode::Gated, Mode::Slices, Mode::Files].map(Mode::name),
+            ["last", "whole", "gated", "slices", "files"]
         );
     }
 
@@ -1398,3 +1900,4 @@ mod tests {
         assert!(!hot.skip(9, 1));
     }
 }
+
