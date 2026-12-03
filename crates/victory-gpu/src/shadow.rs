@@ -5233,6 +5233,7 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.copy(from, to);
+        self.census_sample(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -5620,6 +5621,33 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        let taken = self.take_in(from, to, known);
+        self.census_sample(from, to);
+        taken
+    }
+
+    /// `VICTORY_MAP_CENSUS=1`: whether windows copy bytes a window copied
+    /// before, by a sampled eighth of `[from, to)`, which this copy just took.
+    fn census_sample(&self, from: usize, to: usize) {
+        if !self.window || !crate::census::on() {
+            return;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let part = crate::census::PART;
+        let mut at = from.max(start).next_multiple_of(part);
+        while at + part <= to.min(end) {
+            if crate::census::sampled(at) {
+                // SAFETY: inside the mapping of the copy's CPU side, just
+                // written by this refresh; read only.
+                let bytes = unsafe { std::slice::from_raw_parts(self.data.add(at - start), part) };
+                crate::census::window_took(at, bytes);
+            }
+            at += part;
+        }
+    }
+
+    /// [`Shadow::take`].
+    fn take_in(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };

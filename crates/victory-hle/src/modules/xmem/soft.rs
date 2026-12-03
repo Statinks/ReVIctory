@@ -2124,6 +2124,16 @@ pub(super) fn census(secs: f64) -> Option<String> {
         touch[1] as f64 / secs,
         started.elapsed().as_secs_f64() * 1000.0
     );
+    let same = victory_gpu::census_same();
+    let mb_s = |bytes: u64| bytes as f64 / 1_048_576.0 / secs;
+    text += &format!(
+        "; bytes the windows' copies took per second, by a sampled eighth of them: {:.1} MB, of them {:.1} MB a window had copied before from the same address,          {:.1} MB from another address, {:.1} MB all zeros (the rest {:.1} MB new bytes)",
+        mb_s(same[0]),
+        mb_s(same[1]),
+        mb_s(same[2]),
+        mb_s(same[3]),
+        mb_s(same[0].saturating_sub(same[1] + same[2] + same[3]))
+    );
     let names = [
         "page-mapping copies and maps, all addresses",
         "page-mapping copies and maps, the GPU-only range 0x700000000",

@@ -113,9 +113,94 @@ pub(crate) fn copied(at: usize, bytes: usize, kind: usize) {
     COPIED[shard()].0[i][kind.min(2)].fetch_add(bytes as u64, Relaxed);
 }
 
+/// Whether the census counts (`VICTORY_MAP_CENSUS=1`, after its first line).
+#[inline]
+pub(crate) fn on() -> bool {
+    ON.load(Relaxed)
+}
+
+/// A part of title memory the windows' copies are sampled by: 4 KiB.
+pub(crate) const PART: usize = 4096;
+
+/// Whether the part at `at` is one of the sampled: the fourth and the twelfth
+/// 4 KiB of each 64 KiB page, an eighth of the bytes. By the place within
+/// the page, so that a physical page shown at another address is sampled at
+/// the same parts.
+#[inline]
+pub(crate) fn sampled(at: usize) -> bool {
+    at % PART == 0 && matches!((at >> 12) & 15, 3 | 11)
+}
+
+/// How many contents are remembered (a newer one with the same place in the
+/// table replaces an older: then an old content copied again is counted as
+/// new, never the other way).
+const SEEN: usize = 1 << 18;
+/// For each remembered content, its hash (0: none) and the address it was
+/// last copied from, in parts.
+static SEEN_HASH: [AtomicU64; SEEN] = [const { AtomicU64::new(0) }; SEEN];
+static SEEN_AT: [AtomicU64; SEEN] = [const { AtomicU64::new(0) }; SEEN];
+/// Sampled parts the windows copied since the last taking: all of them, those
+/// whose bytes a window copied before from the same address, from another
+/// address, and those all zeros (counted in neither).
+static SAME: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn hash_of(part: &[u8]) -> Option<u64> {
+    let (mut h, mut any) = (0x9E37_79B9_7F4A_7C15u64, 0u64);
+    for word in part.chunks_exact(8) {
+        let w = u64::from_le_bytes(word.try_into().unwrap());
+        any |= w;
+        h = (h ^ w).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29);
+    }
+    (any != 0).then_some((h ^ (h >> 32)).max(1))
+}
+
+/// A window's copy took the sampled part at `at` in title memory, whose
+/// bytes are `part` now. Counts whether the same bytes were copied by a
+/// window before (how much of the copying a copy kept by physical page,
+/// taken once per change, would not do).
+pub(crate) fn window_took(at: usize, part: &[u8]) {
+    SAME[0].fetch_add(1, Relaxed);
+    let Some(hash) = hash_of(part) else {
+        SAME[3].fetch_add(1, Relaxed);
+        return;
+    };
+    let slot = (hash >> 20) as usize % SEEN;
+    let part_at = (at / PART) as u64;
+    if SEEN_HASH[slot].swap(hash, Relaxed) == hash {
+        let k = if SEEN_AT[slot].swap(part_at, Relaxed) == part_at { 1 } else { 2 };
+        SAME[k].fetch_add(1, Relaxed);
+    } else {
+        SEEN_AT[slot].store(part_at, Relaxed);
+    }
+}
+
+/// Since the last call, bytes the windows' copies took, estimated from the
+/// sampled eighth: all, those whose bytes a window had copied before from
+/// the same address, from another address, and those all zeros.
+pub fn census_same() -> [u64; 4] {
+    std::array::from_fn(|k| SAME[k].swap(0, Relaxed) * 8 * PART as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_a_window_copied_before_are_told_from_new_ones_and_zeros() {
+        // (The counters are the process's: other tests copy no windows with the census on.)
+        assert!(sampled(0x7_0000_3000) && sampled(0x7_0001_b000));
+        assert!(!sampled(0x7_0000_4000) && !sampled(0x7_0000_3008));
+        let (a, b, zeros) = ([7u8; PART], [9u8; PART], [0u8; PART]);
+        census_same();
+        window_took(0x7_0000_3000, &a); // new
+        window_took(0x7_0000_3000, &a); // the same bytes from the same address
+        window_took(0x7_0010_3000, &a); // the same bytes from another address
+        window_took(0x7_0000_b000, &b); // new
+        window_took(0x7_0020_3000, &zeros);
+        let unit = 8 * PART as u64;
+        assert_eq!(census_same(), [5 * unit, unit, unit, unit]);
+        assert_eq!(census_same(), [0; 4]);
+    }
 
     #[test]
     fn copies_are_counted_by_the_range_they_begin_in() {
