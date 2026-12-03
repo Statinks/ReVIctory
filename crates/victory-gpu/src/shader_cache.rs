@@ -193,20 +193,163 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// The title's batch culling programs, by the first 16 hex digits of their
+/// containers' BLAKE3: `CS_Prop_BatchCull`, `CS_Tree_BatchCull`,
+/// `CS_Tree_BatchCull_ImposterOnly` and `CS_Prop_BatchNoCull` (the four
+/// `flashrec` and `host/card_steps.rs` name too). They are translated with
+/// a floor under their stores ([`cull_floor_mb`]), which keeps the title
+/// from crashing in its own code. Ported from ReVIctory pull request #24
+/// (staticman256, RX 9070 XT); what follows is that pull request's account,
+/// not measured on this fork.
+///
+/// What they do: each dispatch is given one raw unordered-access view of
+/// the title's whole 174 MB heap ([`CULL_VIEW`]) and writes all it makes
+/// through it, at byte addresses it works out from job records it reads
+/// through other views: an interlocked add of 1 at `X + 4 + 20 * i` for an
+/// instance that passes (`X` is dword 9 of the job's record), a second add
+/// at a stride of 16 bytes, and plain stores of the instance slots. The
+/// view bounds nothing: wherever the address comes out, the card writes.
+///
+/// What went wrong there: every few minutes of play a burst of these adds
+/// landed at the heap's first bytes instead: the same amount added to
+/// every 20-byte slot over tens of KiB, every burst seen within 262 KiB of
+/// the heap's start. The records were not at fault (759,282 dispatches
+/// looked at on submission: none with a small `X`, the sampled ones 90 to
+/// 115 MB into the heap), so the address goes wrong between the host's
+/// copies and the program on the card. Where is not known, and nothing
+/// here puts it right.
+///
+/// Why the title crashed: the start of the heap is not the culling passes'
+/// to write. The title keeps there what it builds for the frame, among it
+/// its descriptor tables (the records `descriptor` leaves in the title's
+/// slots, `VIEW_TAG` first; renderer port 2 names title+0x4e9b4e2 among
+/// their writers) and the nodes of its frame allocator's lists. A count
+/// added to a node's pointer moves it; the title follows it some frames
+/// later and faults in its own code (title+0x4e9b54a, +0x4e9b4b2,
+/// +0x4e9b578, +0x1884fb: a pointer plus a small number). With the heap in
+/// place on the card (renderer port 1) nothing on the CPU side sees the
+/// adds go by.
+const CULLS: [&str; 4] = ["17af15c4015cb4b6", "55679a0547649d0b", "89d08e561897d4e5", "fdd56d97a806bcca"];
+
+/// [`CULLS`]' program `record` by hash and name, for the log.
+pub(crate) fn cull_name(record: usize) -> &'static str {
+    [
+        "17af15c4015cb4b6 CS_Prop_BatchCull",
+        "55679a0547649d0b CS_Tree_BatchCull",
+        "89d08e561897d4e5 CS_Tree_BatchCull_ImposterOnly",
+        "fdd56d97a806bcca CS_Prop_BatchNoCull",
+    ]
+    .get(record)
+    .copied()
+    .unwrap_or("?")
+}
+
+/// The byte of the title's bindless table at which the descriptor of that
+/// view sits (a raw unordered-access view of the whole heap). It is the
+/// only view the culling programs load from that byte.
+const CULL_VIEW: u32 = 5920;
+
+/// `VICTORY_CULL_FLOOR_MB` (16; `0`: off): in the culling programs
+/// ([`CULLS`]), a thread whose byte of the whole-heap view lies below this
+/// many MiB skips its store or atomic through it.
+///
+/// The check is part of the translated program
+/// (`victory_shader::emit::with_store_floor`), so it holds wherever the
+/// write would have gone: title memory in place (port 1) as much as a host
+/// copy that is landed. A stray add is dropped. What it should have counted
+/// is missing where it belonged either way; the title's records and list
+/// nodes are spared. Cost: a compare and an and per guarded store and
+/// thread, and (with [`cull_floor_hits`]) a branch nobody takes while
+/// nothing strays.
+///
+/// The floor is a line drawn between what upstream saw, not a bound the
+/// title gives: strays within 262 KiB of the start, the records' own places
+/// 90 MB in and more. A stray above the floor is not caught, and the other
+/// programs that write through the same view are left alone. Culling output
+/// the title should ever place below the floor would be dropped with the
+/// strays (plants and props gone for good there, not for a frame): the
+/// skipped ones are counted and said ([`cull_floor_hits`]), with the
+/// highest byte skipped, so that shows.
+fn cull_floor_mb() -> u32 {
+    static MB: OnceLock<u32> = OnceLock::new();
+    *MB.get_or_init(|| match std::env::var("VICTORY_CULL_FLOOR_MB") {
+        Ok(v) => v.trim().parse().unwrap_or(16).min(2047),
+        Err(_) => 16,
+    })
+}
+
+/// `VICTORY_CULL_FLOOR_HITS` (on; `0`: off): the stores the culling floor
+/// skips are counted on the card, by program, in a buffer of ours at a
+/// slot every host view heap keeps for it
+/// (`crate::descriptor::host::floor_hits_slot`), and said in the log
+/// (`crate::descriptor::host::floor_hits_look`: "VICTORY_CULL_FLOOR_MB
+/// skipped stores ..."). Off: the floor alone, as upstream has it.
+fn cull_floor_hits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CULL_FLOOR_HITS").is_none_or(|v| v != "0"))
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let hash = &blake3::hash(container).to_hex()[..16];
     // A diagnostic (`VICTORY_ZERO_MIP_LOADS=<hash>,…`): the programs named
     // read zeros from every level they load (the title's culling programs:
     // nothing in front of anything in their depth pyramid). Translated
     // anew each run, not cached.
-    if let Ok(names) = std::env::var("VICTORY_ZERO_MIP_LOADS") {
-        let hash = &blake3::hash(container).to_hex()[..16];
-        if names.split(',').any(|n| n.trim().eq_ignore_ascii_case(hash)) {
-            tracing::warn!(hash, "VICTORY_ZERO_MIP_LOADS: this program's level reads give zeros");
-            return victory_shader::emit::with_zero_mip_loads(|| translate(container));
+    let zero_mips = std::env::var("VICTORY_ZERO_MIP_LOADS")
+        .is_ok_and(|names| names.split(',').any(|n| n.trim().eq_ignore_ascii_case(hash)));
+    if zero_mips {
+        tracing::warn!(hash, "VICTORY_ZERO_MIP_LOADS: this program's level reads give zeros");
+    }
+    let translate_here = |c: &[u8]| {
+        if zero_mips {
+            victory_shader::emit::with_zero_mip_loads(|| translate(c))
+        } else {
+            translate(c)
         }
+    };
+    // The title's batch culling programs get a floor under their stores
+    // through the whole-heap view ([`CULLS`], [`cull_floor_mb`]): their
+    // stray adds at the heap's first bytes crash the title. Translated anew
+    // each run and not cached, as the diagnostic above is: an entry made
+    // without the floor, or with another one, is never served for them.
+    // (Their host pipelines are named by their code: made once.)
+    let mb = cull_floor_mb();
+    if mb != 0
+        && let Some(record) = CULLS.iter().position(|&c| c == hash)
+    {
+        let hits = cull_floor_hits()
+            .then(crate::descriptor::host::floor_hits_slot)
+            .flatten()
+            .map(|slot| (slot, record as u32));
+        let floor = victory_shader::emit::StoreFloor {
+            table_byte: CULL_VIEW,
+            floor: mb << 20,
+            hits,
+        };
+        let (shader, stores) = victory_shader::emit::with_store_floor(floor, || translate_here(container));
+        match (&shader, stores) {
+            (Err(_), _) => {}
+            // (The translation changed and the view is no longer told by
+            // its table byte: the title is not protected.)
+            (Ok(_), 0) => tracing::warn!(
+                hash,
+                "VICTORY_CULL_FLOOR_MB: no store of this culling program was found to go through the view at byte 5920 of its table: nothing keeps it from the first bytes of the title's heap"
+            ),
+            (Ok(_), stores) => tracing::info!(
+                hash,
+                stores,
+                mb,
+                counted = hits.is_some(),
+                "VICTORY_CULL_FLOOR_MB: this culling program's stores through its view of the title's whole heap are skipped below that many MiB of it"
+            ),
+        }
+        return shader;
+    }
+    if zero_mips {
+        return translate_here(container);
     }
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),

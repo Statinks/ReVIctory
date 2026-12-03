@@ -270,6 +270,74 @@ fn zero_mip_loads() -> bool {
     ZERO_MIP_LOADS.get()
 }
 
+/// A floor under the stores through one view ([`with_store_floor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreFloor {
+    /// The byte of its table (or of the heap's listing) the view's
+    /// descriptor is loaded from: what tells the view.
+    pub table_byte: u32,
+    /// The first byte of the view a store or atomic may change.
+    pub floor: u32,
+    /// Where a skipped one is counted, if anywhere: a raw view at this slot
+    /// of the host's view heap, and the record of 16 bytes in it (count,
+    /// lowest byte skipped, highest byte skipped, a dword unused).
+    pub hits: Option<(u32, u32)>,
+}
+
+std::thread_local! {
+    /// ([`with_store_floor`]) The floor while a program translates.
+    static STORE_FLOOR: std::cell::Cell<Option<StoreFloor>> = const { std::cell::Cell::new(None) };
+    /// The stores given the check since [`with_store_floor`] began.
+    static STORE_FLOOR_SITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While `f` translates, the program's raw stores and atomic operations
+/// through one view are bounded from below: the view whose descriptor the
+/// program loads from byte `floor.table_byte` of a table, at bytes of the
+/// view from `floor.floor` on. A thread whose byte lies below the floor
+/// skips the operation as a thread that is switched off does (the check
+/// joins the operation's lane guard; an atomic then gives what its register
+/// held), and counts it at `floor.hits` if that is given (the count, and
+/// the lowest and highest byte skipped, by atomics: code that only the
+/// threads below the floor run). Loads are as they were, and so is every
+/// other view.
+///
+/// It is for a program that writes through a view far wider than what it
+/// means to write, at addresses it computes, where a wrong address does
+/// harm. `victory-gpu` names the title's batch culling programs
+/// (`VICTORY_CULL_FLOOR_MB`, `shader_cache::CULLS`): their view is the
+/// title's whole heap, and adds of theirs that stray to its first bytes
+/// change the title's descriptor records and the pointers of its list
+/// nodes, which the title then crashes on. With the heap in place on the
+/// card nothing but the program itself can keep such a write out.
+///
+/// The view is told by where its descriptor is loaded from, as a program
+/// has no other name for it. Only an operation whose byte address is in
+/// hand gets the check (no index, or an index in bytes); one indexed in
+/// elements is left alone and not counted. Typed stores are left alone.
+///
+/// Also gives how many stores got the check (over every try of the
+/// translation, where it is tried more than once), so that the caller can
+/// tell when none did.
+///
+/// (Ported from ReVIctory pull request #24, staticman256; the count of
+/// skipped ones is this fork's.)
+pub fn with_store_floor<T>(floor: StoreFloor, f: impl FnOnce() -> T) -> (T, u32) {
+    STORE_FLOOR.set(Some(floor));
+    STORE_FLOOR_SITES.set(0);
+    let out = f();
+    STORE_FLOOR.set(None);
+    (out, STORE_FLOOR_SITES.get())
+}
+
+fn store_floor() -> Option<StoreFloor> {
+    STORE_FLOOR.get()
+}
+
+fn store_floor_given() {
+    STORE_FLOOR_SITES.set(STORE_FLOOR_SITES.get() + 1);
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

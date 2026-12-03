@@ -2996,6 +2996,137 @@ pub(crate) fn probe_view_limit() {
     });
 }
 
+/// The records of [`FloorHits`]: one per culling program
+/// (`crate::shader_cache` `CULLS`), 16 bytes each.
+const FLOOR_HIT_RECORDS: usize = 4;
+
+/// A buffer of ours the culling programs' floor counts the stores it
+/// skipped into (`VICTORY_CULL_FLOOR_MB`, `VICTORY_CULL_FLOOR_HITS`): per
+/// program a record of four dwords, the count, the lowest and the highest
+/// byte of the view skipped, and one unused. Shared memory, mapped: read
+/// on the CPU once a frame ([`floor_hits_look`]).
+struct FloorHits {
+    buffer: ID3D12Resource,
+    words: *const u32,
+}
+
+// SAFETY: the mapping lives as long as the buffer, which is never let go;
+// the CPU only reads it, with volatile reads.
+unsafe impl Send for FloorHits {}
+// SAFETY: as above.
+unsafe impl Sync for FloorHits {}
+
+fn floor_hits() -> Option<&'static FloorHits> {
+    static MADE: std::sync::OnceLock<Option<FloorHits>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let host = host()?;
+        let (buffer, data) = host.shared_buffer(16 * FLOOR_HIT_RECORDS as u64)?;
+        crate::host::name(&buffer, || "culling floor: stores skipped".to_owned());
+        let words = data.cast::<u32>();
+        for record in 0..FLOOR_HIT_RECORDS {
+            // SAFETY: inside the buffer's mapping (16 bytes a record).
+            unsafe {
+                words.add(4 * record).write_volatile(0);
+                words.add(4 * record + 1).write_volatile(u32::MAX);
+                words.add(4 * record + 2).write_volatile(0);
+                words.add(4 * record + 3).write_volatile(0);
+            }
+        }
+        Some(FloorHits { buffer, words })
+    })
+    .as_ref()
+}
+
+/// The slot of every host view heap that holds a raw view of [`FloorHits`]
+/// (`VICTORY_CULL_FLOOR_HITS`): the one before the null slot, which no
+/// title or dynamic slot reaches ([`HostHeap::new`] keeps it). `None`: no
+/// such slot (a host without the null slot) or no buffer; the culling
+/// programs are then translated without the count.
+pub(crate) fn floor_hits_slot() -> Option<u32> {
+    probe_view_limit();
+    let null = victory_shader::emit::view_heap_limit();
+    if null < 2 {
+        return None;
+    }
+    floor_hits()?;
+    FLOOR_HITS_ASKED.store(true, std::sync::atomic::Ordering::Release);
+    Some(null - 1)
+}
+
+/// Whether [`floor_hits_slot`] gave a slot (a culling program was
+/// translated with the count): [`floor_hits_look`] reads nothing before.
+static FLOOR_HITS_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Once a frame: the stores the culling floor skipped since the start
+/// ([`FloorHits`]), said in a warning when a program has new ones (the
+/// first 16 times its count grows, then each time it has doubled since it
+/// was last said).
+pub(crate) fn floor_hits_look() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if !FLOOR_HITS_ASKED.load(Acquire) {
+        return;
+    }
+    let Some(hits) = floor_hits() else { return };
+    static SAID: [std::sync::atomic::AtomicU32; FLOOR_HIT_RECORDS] =
+        [const { std::sync::atomic::AtomicU32::new(0) }; FLOOR_HIT_RECORDS];
+    static TIMES: [std::sync::atomic::AtomicU32; FLOOR_HIT_RECORDS] =
+        [const { std::sync::atomic::AtomicU32::new(0) }; FLOOR_HIT_RECORDS];
+    for record in 0..FLOOR_HIT_RECORDS {
+        // SAFETY: inside the buffer's mapping. The card may be writing it:
+        // a record read halfway is said right at its next growth.
+        let [count, lowest, highest] = [0, 1, 2].map(|k| unsafe { hits.words.add(4 * record + k).read_volatile() });
+        let said = SAID[record].load(Relaxed);
+        let times = TIMES[record].load(Relaxed);
+        if !floor_hits_say(count, said, times) {
+            continue;
+        }
+        SAID[record].store(count, Relaxed);
+        TIMES[record].store(times + 1, Relaxed);
+        tracing::warn!(
+            program = crate::shader_cache::cull_name(record),
+            skipped = count,
+            new = count - said,
+            lowest = format_args!("{lowest:#x}"),
+            highest = format_args!("{highest:#x}"),
+            "VICTORY_CULL_FLOOR_MB: stores of a culling program skipped below the floor of its view of the title's heap, since the start (lowest and highest byte of the view they were for): strays kept from the title's records; were the highest near the floor, culling output would be dropped"
+        );
+    }
+}
+
+/// Whether [`floor_hits_look`] says a count of `count` skipped stores when
+/// it said `said` last, `times` times so far.
+fn floor_hits_say(count: u32, said: u32, times: u32) -> bool {
+    count > said && (times < 16 || count >= said.saturating_mul(2))
+}
+
+impl HostHeap {
+    /// Puts the raw view of [`FloorHits`] at `slot` (a view heap's slot
+    /// before its null slot, [`floor_hits_slot`]).
+    fn floor_hits_view(&self, slot: u32) {
+        let (Some(host), Some(hits)) = (host(), floor_hits()) else {
+            return;
+        };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: 4 * FLOOR_HIT_RECORDS as u32,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a live buffer and a slot of our heap.
+        unsafe {
+            host.device
+                .CreateUnorderedAccessView(&hits.buffer, None::<&ID3D12Resource>, Some(&desc), self.cpu(slot))
+        };
+    }
+}
+
 /// Slots past the title's in a view heap, for tables a draw needs made
 /// afresh (constant buffers copied per draw). A list holds the slots it
 /// took until it is reset (its submissions have run) or released.
@@ -3026,7 +3157,16 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     if null < PORTABLE_VIEWS {
         return DYNAMIC;
     }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+    // (The slot before the null slot is kept: [`floor_hits_slot`].)
+    null.saturating_sub(count + 1).min(most).max(DYNAMIC)
+}
+
+/// The title's slots a view heap with null slot `null` holds of `count`,
+/// with `extra` dynamic slots after them: all, where they and the dynamic
+/// ones end before the slot before the null slot, which is kept for a view
+/// of ours ([`floor_hits_slot`]); else as many as do.
+fn fit_title_slots(count: u32, extra: u32, null: u32) -> u32 {
+    if count + extra < null { count } else { (null - 1).saturating_sub(extra) }
 }
 
 impl Drop for HostHeap {
@@ -3099,14 +3239,12 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
-                count
-            } else {
+            let fitted = fit_title_slots(count, extra, null);
+            if fitted < count {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
                 tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
-            };
+            }
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
                 Err(e) => {
@@ -3217,6 +3355,10 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+        }
+        // The culling floor's count of what it skipped (`VICTORY_CULL_FLOOR_HITS`).
+        if !sampler && null >= 2 {
+            h.floor_hits_view(null - 1);
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
@@ -3689,6 +3831,8 @@ impl HostHeap {
         // and what changed is told here before the notes are taken
         // (`crate::soft::each_frame`).
         crate::soft::each_frame();
+        // (And what the culling floor skipped, `VICTORY_CULL_FLOOR_HITS`.)
+        floor_hits_look();
         #[cfg(feature = "diagnostics")]
         crate::late::tick();
         self.texture_slots_page_written(frame);
@@ -8221,6 +8365,40 @@ mod tests {
         }
     }
     use super::*;
+
+    /// The slot before a view heap's null slot, where the culling floor
+    /// counts what it skips (`VICTORY_CULL_FLOOR_HITS`), is no title slot
+    /// and no dynamic one, whatever the title's count, on a heap capped at
+    /// the portable limit and on AMD's.
+    #[test]
+    fn the_floor_hits_slot_is_no_title_or_dynamic_slot() {
+        for null in [PORTABLE_VIEWS - 1, UNCAPPED_VIEWS - 1, RAW_TWINS - 1] {
+            for count in [4, 720_000, 1_000_000, 1_048_000, 1_048_575, 1_100_000, null - 1, null, null + 5] {
+                let extra = dynamic_slots(count, null);
+                let fitted = fit_title_slots(count, extra, null);
+                assert!(fitted + extra < null, "null {null}, count {count}: {fitted} + {extra}");
+                assert!(fitted <= count);
+            }
+        }
+        // AMD, the retail title's count: all its slots, and the most dynamic ones.
+        let null = RAW_TWINS - 1;
+        let extra = dynamic_slots(1_000_500, null);
+        assert_eq!(fit_title_slots(1_000_500, extra, null), 1_000_500);
+        assert_eq!(extra, DYNAMIC << 2);
+    }
+
+    /// The culling floor's count is said the first 16 times it grows, then
+    /// each time it has doubled since it was last said.
+    #[test]
+    fn floor_hits_are_said_at_first_then_at_doublings() {
+        assert!(!floor_hits_say(0, 0, 0));
+        assert!(floor_hits_say(1, 0, 0));
+        assert!(floor_hits_say(5, 4, 15));
+        assert!(!floor_hits_say(5, 5, 3), "nothing new");
+        assert!(!floor_hits_say(7, 4, 16));
+        assert!(floor_hits_say(8, 4, 16));
+        assert!(floor_hits_say(u32::MAX, u32::MAX - 1, 15));
+    }
 
     /// A round asks for one pass, however many slots it wrote; none where it
     /// wrote none; and what it wrote with the switch off is not asked for

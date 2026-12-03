@@ -354,6 +354,72 @@ fn a_picked_buffer_is_read_at_its_raw_twin() {
     }
 }
 
+/// A floor under the stores through one view (`with_store_floor`, the
+/// title's culling programs): stores and atomics through the view loaded
+/// from the table byte named skip the bytes below the floor, and are
+/// counted at the slot given (count, lowest byte, highest byte); those at
+/// the floor and above, and every store through a view loaded from another
+/// byte, land.
+#[test]
+fn stores_below_a_views_floor_are_skipped_and_counted() {
+    let words = [
+        TABLE,
+        &[
+            0x7E08_0287, // v_mov_b32 v4, 7
+            0xE070_0008, // buffer_store_dword v4, off, s[20:23], 0 offset:8
+            0x8005_0400,
+            0xE070_0014, // buffer_store_dword v4, off, s[20:23], 0 offset:20
+            0x8005_0400,
+            0x7E0A_0281, // v_mov_b32 v5, 1
+            0xE0C8_000C, // buffer_atomic_add v5, off, s[20:23], 0 offset:12
+            0x8005_0500,
+            0xE0C8_0018, // buffer_atomic_add v5, off, s[20:23], 0 offset:24
+            0x8005_0500,
+            0xBF81_0000, // s_endpgm
+        ],
+    ]
+    .concat();
+    let texel = [[0.0; 4]; 1];
+    let views = || {
+        [
+            View::Texture(1, 1, &texel),
+            View::Texture(1, 1, &texel),
+            View::RawUav(8),
+            View::RawUav(8),
+        ]
+    };
+    let floor = |table_byte, hits| super::StoreFloor {
+        table_byte,
+        floor: 16,
+        hits,
+    };
+    // The view's words 2 and 3 (below the floor) and 5 and 6, and record 1
+    // of the counts at slot 3: count, lowest byte, highest byte (the view
+    // starts zeroed, so the lowest stays 0).
+    let cases = [
+        (None, 0, [7, 1, 7, 1], [0, 0, 0]),
+        (Some(floor(64, Some((3, 1)))), 4, [0, 0, 7, 1], [2, 0, 12]),
+        (Some(floor(64, None)), 4, [0, 0, 7, 1], [0, 0, 0]),
+        // (Another view's byte: nothing checked.)
+        (Some(floor(0, Some((3, 1)))), 0, [7, 1, 7, 1], [0, 0, 0]),
+    ];
+    for (floor, checked, landed, counted) in cases {
+        let (shader, stores) = match floor {
+            Some(f) => super::with_store_floor(f, || build(&words, (8, 0))),
+            None => (build(&words, (8, 0)), 0),
+        };
+        assert_eq!(stores, checked, "{floor:?}");
+        let shader = shader.expect("translates");
+        for (label, got) in super::waterfall_tests::run_all(&shader, &views()) {
+            let (view, hits) = (&got[0], &got[1]);
+            let what = format!("{label}, {floor:?}");
+            assert_eq!([view[2], view[3], view[5], view[6]], landed, "{what}");
+            assert_eq!(hits[4..7], counted, "{what}");
+            assert_eq!(hits[..4], [0; 4], "{what}: other records untouched");
+        }
+    }
+}
+
 /// A table's buffer read as raw bytes is read at its raw twin too.
 #[test]
 fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
