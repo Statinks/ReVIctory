@@ -695,6 +695,20 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// `VICTORY_AUDIO_PRIORITY=1` (off unless set): the decoding thread runs at
+/// the highest priority of its class. It works 2 ms at a time and sleeps,
+/// while three kinds of our own threads run above normal (the queue's, the
+/// memory side's): on a long frame they could keep it from its turn, and the
+/// title's voices ran dry. (MiniVI #370 does the same; the code is ours.)
+fn raise_decoder() {
+    #[cfg(windows)]
+    if std::env::var_os("VICTORY_AUDIO_PRIORITY").is_some_and(|v| v == "1") {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
+        tracing::info!(set, "audio: the XMA decoding thread at the highest priority (VICTORY_AUDIO_PRIORITY=1)");
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -704,6 +718,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    raise_decoder();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
