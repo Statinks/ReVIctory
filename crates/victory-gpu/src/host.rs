@@ -761,6 +761,16 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    // The PC's memory just became short (`crate::residency::short`): the spare
+    // scratch chunks go once; from then on fewer are kept (`give_chunks`).
+    {
+        static WAS_SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let short = crate::residency::short();
+        if short != WAS_SHORT.swap(short, Ordering::Relaxed) && short {
+            trim_spare_chunks();
+            trim_batch_buffers();
+        }
+    }
     // Under the commit floor (`crate::commit`): the spare things this module
     // keeps go too. (The windows, staging buffers and host textures go by
     // their sweeps below, with shorter idle times; the empty blocks by
@@ -1622,7 +1632,7 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
         return;
     }
     // (Under the commit's low line, `crate::commit`, the fewer.)
-    let limit = if keep_freed() && !crate::commit::low() { SPARE_BATCH_MAX } else { 16 };
+    let limit = if keep_freed() && !crate::commit::low() && !crate::residency::short() { SPARE_BATCH_MAX } else { 16 };
     let mut overflow = Vec::new();
     {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -2527,7 +2537,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
                 // (Under the commit's low line, `crate::commit`, the fewer.)
-                let keep = keep_freed() && !crate::residency::limited_host_ram() && !crate::commit::low();
+                let keep = keep_freed()
+                    && !crate::residency::limited_host_ram()
+                    && !crate::commit::low()
+                    && !crate::residency::short();
                 let limit = if keep { SPARE_KEPT } else { SPARE_MOST };
                 spare.give(chunk, size, limit)
             } else {

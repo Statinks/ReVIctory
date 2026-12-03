@@ -26,6 +26,17 @@ static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The PC's free physical memory as [`refresh`] last read it, bytes (0: not yet).
 static FREE: AtomicU64 = AtomicU64::new(0);
+/// `VICTORY_TRIM_MODE=last` (the default): the PC's free memory is under the trim's line, or
+/// was and is not yet back over one and a half times it ([`trim`]).
+static SHORT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the PC's memory is short ([`trim`], mode `last`): the layer then keeps fewer spare
+/// things that lie in the PC's memory. Never with `VICTORY_TRIM=0` or another mode. Unlike
+/// [`pressured`] it holds nothing back: texture prefetch and uploads go on as usual (a 32 GB
+/// PC is short for most of a drive).
+pub(crate) fn short() -> bool {
+    SHORT.load(Ordering::Relaxed)
+}
 
 /// For `crate::hitch`: when the last trim (or sweep of slices that released something) began
 /// and ended, coarse ms (began 0: none yet; ended under began: running).
@@ -263,8 +274,22 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 /// to 122 s later: most of what is taken there is in use and comes straight back. Of the worst
 /// ten-second windows (under 15 fps) a third had a trim within 12 s. Hence the modes:
 ///
-/// * `whole` (the default until the others are measured): as above, `K32EmptyWorkingSet` on the
-///   process. Ten seconds after each, a line says how much of what was taken was back.
+/// * `last` (the default since 2026-12-03): the whole process is emptied as a last resort
+///   only. Under the line the layer first keeps fewer of its own spare things in the PC's
+///   memory ([`short`]: one empty block of staging buffers instead of 8, spare scratch chunks
+///   up to [`crate::host`]'s lower limit, 16 spare batch buffers), until free memory is back
+///   over one and a half times the line. `K32EmptyWorkingSet` runs only with less than half
+///   the line free (1,581 MB on a PC of 31.6 GB), from a thread below normal priority, and
+///   each one undone within ten seconds doubles the wait for the next (8 minutes at most;
+///   the plain rest with less than a quarter of the line free). Why: a 32 GB PC sits near the
+///   line for the whole of a drive (447-2,770 MB free in play-20261203-013050), so `whole`
+///   emptied 15-19 GB seven times in five minutes, 1.4-1.9 s each, with frames of 2.9 s and
+///   1.2 s and the audio running dry, for a median of 516-685 MB given back. TrustNo1/Darner
+///   leaves its whole-process trim off and lets go of its caches under pressure instead
+///   (its `ramtrim.rs` and `residency.rs`, read on 2026-12-03; the design, not the code).
+///   Not measured yet.
+/// * `whole` (the default until 2026-12-03): as above, `K32EmptyWorkingSet` on the process
+///   under the line. Ten seconds after each, a line says how much of what was taken was back.
 /// * `gated`: the same call from a thread at `THREAD_PRIORITY_BELOW_NORMAL`, and when more than
 ///   half of what the last one took was back in the working set ten seconds later, the next
 ///   waits twice as long, and twice again (30 s, 1, 2, 4, 8 min at most) until one is not
@@ -339,6 +364,7 @@ mod trim {
     /// `VICTORY_TRIM_MODE`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Mode {
+        Last,
         Whole,
         Gated,
         Slices,
@@ -347,6 +373,7 @@ mod trim {
     impl Mode {
         pub(super) fn name(self) -> &'static str {
             match self {
+                Mode::Last => "last",
                 Mode::Whole => "whole",
                 Mode::Gated => "gated",
                 Mode::Slices => "slices",
@@ -354,20 +381,36 @@ mod trim {
         }
     }
 
-    /// The mode `asked` for; anything else than `gated` and `slices` is `whole`.
+    /// The mode `asked` for; anything else than `whole`, `gated` and `slices` is `last`.
     pub(super) fn mode_of(asked: Option<&str>) -> Mode {
         match asked.map(str::trim) {
             Some("slices") => Mode::Slices,
             Some("gated") => Mode::Gated,
-            _ => Mode::Whole,
+            Some("whole") => Mode::Whole,
+            _ => Mode::Last,
         }
+    }
+
+    /// `last`: whether the PC's memory counts as short with `physical` bytes free and the line
+    /// at `line`, when it `was` or was not a second ago: short under the line, and until one
+    /// and a half times the line is free again.
+    pub(super) fn next_short(was: bool, physical: u64, line: u64) -> bool {
+        if was { physical < line + line / 2 } else { physical < line }
+    }
+
+    /// `last`: the rest after a whole trim that gave back `gave` bytes, the last `strikes` of
+    /// them undone: doubled for each (8 minutes at most), but the plain rest with less than a
+    /// quarter of the line free.
+    pub(super) fn rest_last(gave: u64, strikes: u64, physical: u64, line: u64) -> u64 {
+        let rest = rest(gave);
+        if physical < line / 4 { rest } else { (rest << strikes.min(4)).min(480_000) }
     }
 
     pub(super) fn mode() -> Mode {
         static MODE: OnceLock<Mode> = OnceLock::new();
         *MODE.get_or_init(|| {
             let mode = mode_of(std::env::var("VICTORY_TRIM_MODE").ok().as_deref());
-            if mode != Mode::Whole {
+            if mode != Mode::Last {
                 tracing::info!(target: "victory_gpu::memory", "the working-set trim: VICTORY_TRIM_MODE={}", mode.name());
             }
             mode
@@ -537,6 +580,26 @@ mod trim {
         let gave = LAST[1].load(Ordering::Relaxed);
         // Under what the whole process is emptied, and how long after the last time.
         let (under, rest) = match mode {
+            Mode::Last => {
+                let was = super::SHORT.load(Ordering::Relaxed);
+                let short = next_short(was, physical, line);
+                if short != was {
+                    super::SHORT.store(short, Ordering::Relaxed);
+                    tracing::info!(
+                        target: "victory_gpu::memory",
+                        "the PC's memory is {} ({} MB free, the line at {} MB): {} (VICTORY_TRIM_MODE=whole: as before)",
+                        if short { "short" } else { "no longer short" },
+                        physical / MIB,
+                        line / MIB,
+                        if short {
+                            "fewer spare staging blocks, scratch chunks and batch buffers are kept; the whole process is emptied only under half the line"
+                        } else {
+                            "the spare things are kept as usual again"
+                        }
+                    );
+                }
+                (line / 2, rest_last(gave, STRIKES.load(Ordering::Relaxed), physical, line))
+            }
             Mode::Whole => (line, rest(gave)),
             Mode::Gated => (line, rest_gated(gave, STRIKES.load(Ordering::Relaxed), physical, line)),
             Mode::Slices => {
@@ -568,7 +631,7 @@ mod trim {
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
         };
-        if mode == Mode::Gated {
+        if matches!(mode, Mode::Gated | Mode::Last) {
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         }
@@ -612,6 +675,8 @@ mod trim {
             mode.name(),
             if mode == Mode::Gated {
                 format!(": {strikes} undone in a row, the next no sooner than {} s after it", rest_gated(gave, strikes, free, line) / 1000)
+            } else if mode == Mode::Last {
+                format!(": {strikes} undone in a row, the next no sooner than {} s after it", rest_last(gave, strikes, free, line * 2) / 1000)
             } else {
                 String::new()
             }
@@ -971,14 +1036,38 @@ mod tests {
     }
 
     #[test]
-    fn the_trim_mode_is_whole_unless_gated_or_slices_is_asked_for() {
+    fn the_trim_mode_is_last_unless_whole_gated_or_slices_is_asked_for() {
         use super::trim::{Mode, mode_of};
-        assert_eq!(mode_of(None), Mode::Whole);
+        assert_eq!(mode_of(None), Mode::Last);
+        assert_eq!(mode_of(Some("last")), Mode::Last);
+        assert_eq!(mode_of(Some("1")), Mode::Last);
         assert_eq!(mode_of(Some("whole")), Mode::Whole);
-        assert_eq!(mode_of(Some("1")), Mode::Whole);
         assert_eq!(mode_of(Some(" slices ")), Mode::Slices);
         assert_eq!(mode_of(Some("gated")), Mode::Gated);
-        assert_eq!([Mode::Whole, Mode::Gated, Mode::Slices].map(Mode::name), ["whole", "gated", "slices"]);
+        assert_eq!(
+            [Mode::Last, Mode::Whole, Mode::Gated, Mode::Slices].map(Mode::name),
+            ["last", "whole", "gated", "slices"]
+        );
+    }
+
+    #[test]
+    fn memory_is_short_under_the_line_and_until_half_as_much_again_is_free() {
+        use super::trim::{line, next_short, rest_last};
+        // A PC of 31.6 GB: the line at a tenth of it.
+        let line = line(31_600 * MIB, false, None).unwrap();
+        assert_eq!(line / MIB, 3160);
+        assert!(!next_short(false, 3160 * MIB, line));
+        assert!(next_short(false, 3159 * MIB, line));
+        // Short until 4,740 MB are free again.
+        assert!(next_short(true, 4739 * MIB, line));
+        assert!(!next_short(true, 4740 * MIB, line));
+        // The whole process is emptied under half the line only, and each trim undone
+        // doubles the wait, except with under a quarter of the line free.
+        assert_eq!(rest_last(GIB, 0, 1500 * MIB, line), 30_000);
+        assert_eq!(rest_last(GIB, 2, 1500 * MIB, line), 120_000);
+        assert_eq!(rest_last(GIB, 9, 1500 * MIB, line), 480_000);
+        assert_eq!(rest_last(100 * MIB, 1, 1500 * MIB, line), 240_000);
+        assert_eq!(rest_last(GIB, 4, 700 * MIB, line), 30_000);
     }
 
     #[test]

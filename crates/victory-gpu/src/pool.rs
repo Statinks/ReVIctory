@@ -76,6 +76,9 @@ const STAGING_TRIMMED: usize = 4;
 
 /// How many empty blocks of staging buffers are kept.
 fn staging_kept() -> usize {
+    if crate::residency::short() {
+        return 1;
+    }
     if crate::vram::trim_idle() { STAGING_TRIMMED } else { STAGING_KEPT }
 }
 
@@ -103,6 +106,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             pool.reclaim(tick, usize::from(!pressed), true);
         }
         return;
+    }
+    // The PC's memory is short (`crate::residency::short`): one empty block of
+    // staging buffers stays, which are the PC's memory (of 8, 512 MB). The
+    // blocks of textures are the card's and stay as they are.
+    if crate::residency::short()
+        && let Ok(mut pool) = STAGING.try_lock()
+    {
+        pool.reclaim(now(), 1, true);
     }
     if !crate::residency::on() {
         if crate::vram::on() {

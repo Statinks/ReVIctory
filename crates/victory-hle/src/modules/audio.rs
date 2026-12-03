@@ -695,17 +695,27 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
-/// `VICTORY_AUDIO_PRIORITY=1` (off unless set): the decoding thread runs at
-/// the highest priority of its class. It works 2 ms at a time and sleeps,
-/// while three kinds of our own threads run above normal (the queue's, the
-/// memory side's): on a long frame they could keep it from its turn, and the
-/// title's voices ran dry. (MiniVI #370 does the same; the code is ours.)
+/// The decoding thread runs above normal priority (`VICTORY_AUDIO_PRIORITY=0`:
+/// normal, as before 2026-12-03; `=1`: the highest of its class). It works
+/// 2 ms at a time and sleeps, while three kinds of our own threads run above
+/// normal (the queue's, the memory side's): on a long frame they could keep
+/// it from its turn, and the title's voices ran dry. (MiniVI #370 and
+/// TrustNo1/Darner's `DARNER_XMA_PRIORITY` do the same; the code is ours.)
 fn raise_decoder() {
     #[cfg(windows)]
-    if std::env::var_os("VICTORY_AUDIO_PRIORITY").is_some_and(|v| v == "1") {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-        let set = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
-        tracing::info!(set, "audio: the XMA decoding thread at the highest priority (VICTORY_AUDIO_PRIORITY=1)");
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+        };
+        let asked = std::env::var("VICTORY_AUDIO_PRIORITY").ok();
+        let (priority, name) = match asked.as_deref().map(str::trim) {
+            Some("0") => return,
+            Some("1") => (THREAD_PRIORITY_HIGHEST, "the highest"),
+            _ => (THREAD_PRIORITY_ABOVE_NORMAL, "above normal"),
+        };
+        // SAFETY: this thread's own priority.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+        tracing::info!(set, "audio: the XMA decoding thread at {name} priority (VICTORY_AUDIO_PRIORITY: 0 normal, 1 the highest)");
     }
 }
 
