@@ -5636,12 +5636,16 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let part = crate::census::PART;
         let mut at = from.max(start).next_multiple_of(part);
+        // The title's bytes, read again through the kernel (a page that went
+        // meanwhile reads as zeros), not the copy's: reading the copy's own
+        // memory back took about 90 us a part (drive 041256: the budget of
+        // 100 ms was spent on some 1,100 parts), which is what made drive
+        // 035625 slow.
+        let mut bytes = [0u8; crate::census::PART];
         while at + part <= to.min(end) {
             if crate::census::sampled(at) {
-                // SAFETY: inside the mapping of the copy's CPU side, just
-                // written by this refresh; read only.
-                let bytes = unsafe { std::slice::from_raw_parts(self.data.add(at - start), part) };
-                crate::census::window_took(at, bytes);
+                crate::host::copy_mapped(bytes.as_mut_ptr(), at as *const u8, part, false);
+                crate::census::window_took(at, &bytes);
             }
             at += part;
         }

@@ -178,10 +178,12 @@ pub(crate) fn window_took(at: usize, part: &[u8]) {
 /// left out because it had taken [`BUDGET_NS`] by then.
 static SAMPLING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The sampling's time between two takings (ten seconds apart) at most:
-/// 100 ms on all threads together. (The first drive with it, 035625, ran at
-/// 80-115 ms of copies a frame against 15; whether the sampling did that is
-/// not known, so it is timed and bounded.)
-const BUDGET_NS: u64 = 100_000_000;
+/// 300 ms on all threads together. (The first drive with it, 035625, ran at
+/// 80-115 ms of copies a frame against 15: the sampling read the copies' own
+/// memory back, at about 90 us a part. It reads the title's now, and stays
+/// timed and bounded. With samplings left out the shares are wrong as well:
+/// a part counts as copied before only if its earlier copy was sampled.)
+const BUDGET_NS: u64 = 300_000_000;
 
 /// Whether a sampling may run now; if not it is counted as left out.
 #[inline]
