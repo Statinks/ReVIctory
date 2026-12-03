@@ -40,6 +40,39 @@ fn shard() -> usize {
     MINE.with(|m| *m)
 }
 
+/// Writes into title memory the layer learnt of since the last taking, by
+/// range and kind: 0 guard faults that opened a block (a first write to a
+/// 64 KiB block one of our copies lies over), 1 writes done for the writer
+/// by `crate::titlewrite`, 2 bytes written through views of the runtime's
+/// own and told (file reads into physical pages), 3 bytes of reads to
+/// plain addresses told.
+#[repr(align(128))]
+struct Writes([[AtomicU64; 4]; MOST + 1]);
+static WROTE: [Writes; SHARDS] = [const { Writes([const { [const { AtomicU64::new(0) }; 4] }; MOST + 1]) }; SHARDS];
+
+fn range_of(at: usize) -> usize {
+    let named = NAMED.load(Relaxed).min(MOST);
+    RANGES[..named]
+        .iter()
+        .position(|r| {
+            let base = r[0].load(Relaxed);
+            at >= base && at - base < r[1].load(Relaxed)
+        })
+        .unwrap_or(MOST)
+}
+
+/// A write at `at` in title memory of `kind` (see [`WROTE`]), `n` of it.
+#[inline]
+pub(crate) fn wrote(at: usize, kind: usize, n: u64) {
+    if ON.load(Relaxed) {
+        WROTE[shard()].0[range_of(at)][kind.min(3)].fetch_add(n, Relaxed);
+    }
+}
+
+fn take_writes(i: usize) -> [u64; 4] {
+    std::array::from_fn(|k| WROTE.iter().map(|c| c.0[i][k].swap(0, Relaxed)).sum())
+}
+
 fn take(i: usize) -> [u64; 3] {
     std::array::from_fn(|k| COPIED.iter().map(|c| c.0[i][k].swap(0, Relaxed)).sum())
 }
@@ -47,12 +80,13 @@ fn take(i: usize) -> [u64; 3] {
 /// Names the ranges (base, bytes) copies are counted by from now on, and
 /// gives what was counted since the last call: each range of before with its
 /// bytes by kind (card memory, title buffers, windows), and last, as range
-/// `(0, 0)`, what lay in none. (One caller at a time: the census.)
-pub fn census_ranges(ranges: &[(usize, usize)]) -> Vec<((usize, usize), [u64; 3])> {
+/// `(0, 0)`, what lay in none; with each, the writes learnt of there
+/// ([`wrote`]'s kinds). (One caller at a time: the census.)
+pub fn census_ranges(ranges: &[(usize, usize)]) -> Vec<((usize, usize), [u64; 3], [u64; 4])> {
     let before: Vec<(usize, usize)> =
         RANGES[..NAMED.load(Relaxed)].iter().map(|r| (r[0].load(Relaxed), r[1].load(Relaxed))).collect();
-    let mut out: Vec<((usize, usize), [u64; 3])> = before.iter().enumerate().map(|(i, r)| (*r, take(i))).collect();
-    out.push(((0, 0), take(MOST)));
+    let mut out: Vec<((usize, usize), [u64; 3], [u64; 4])> = before.iter().enumerate().map(|(i, r)| (*r, take(i), take_writes(i))).collect();
+    out.push(((0, 0), take(MOST), take_writes(MOST)));
     let ranges = &ranges[..ranges.len().min(MOST)];
     if ranges != before {
         NAMED.store(0, Relaxed);
@@ -75,14 +109,7 @@ pub(crate) fn copied(at: usize, bytes: usize, kind: usize) {
     if !ON.load(Relaxed) {
         return;
     }
-    let named = NAMED.load(Relaxed).min(MOST);
-    let i = RANGES[..named]
-        .iter()
-        .position(|r| {
-            let base = r[0].load(Relaxed);
-            at >= base && at - base < r[1].load(Relaxed)
-        })
-        .unwrap_or(MOST);
+    let i = range_of(at);
     COPIED[shard()].0[i][kind.min(2)].fetch_add(bytes as u64, Relaxed);
 }
 
@@ -97,9 +124,12 @@ mod tests {
         copied(0x5fff, 7, 1);
         copied(0x6000, 3, 2);
         copied(0x0fff, 4, 0);
+        wrote(0x4100, 0, 2);
+        wrote(0x4100, 2, 65536);
         let got = census_ranges(&[]);
-        assert_eq!(got[0], ((0x1000, 0x1000), [0, 0, 10]));
-        assert_eq!(got[1], ((0x4000, 0x2000), [0, 7, 0]));
+        assert_eq!((got[0].0, got[0].1), ((0x1000, 0x1000), [0, 0, 10]));
+        assert_eq!((got[1].0, got[1].1), ((0x4000, 0x2000), [0, 7, 0]));
+        assert_eq!(got[1].2, [2, 0, 65536, 0]);
         // What lay in no range is last (other tests' copies may be in it too).
         assert_eq!(got[2].0, (0, 0));
         assert!(got[2].1[0] >= 4 && got[2].1[2] >= 3);

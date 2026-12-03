@@ -5724,6 +5724,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         return;
     }
     note_our_write(at, len);
+    crate::census::wrote(at, if pages { 2 } else { 3 }, len as u64);
     let mode = page_writes();
     let end = at.saturating_add(len);
     // The runtime's table's pages there and at other addresses of the same
@@ -6295,6 +6296,7 @@ pub(crate) fn install() {
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
+            crate::census::wrote(at, 1, 1);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Another thread may have opened the block since this one faulted
@@ -6317,6 +6319,7 @@ pub(crate) fn install() {
             #[cfg(feature = "diagnostics")]
             let waited = _waited;
             if opened != 0 {
+                crate::census::wrote(at, 0, 1);
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]

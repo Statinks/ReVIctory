@@ -2037,6 +2037,11 @@ pub(super) fn census(secs: f64) -> Option<String> {
     let which = |at: usize| reserved.iter().position(|&(base, len, _)| at >= base && at - base < len).unwrap_or(reserved.len());
     let mut held = vec![Census::default(); reserved.len() + 1];
     let mut shown: Vec<((usize, usize), usize, usize)> = Vec::new();
+    // For the alias tally: a page, an address of it outside the pools, and
+    // whether that address is mapped now (a view, or a table page touched).
+    let mut alias: Vec<((usize, usize), usize, bool)> = Vec::new();
+    // The views outside the pools, for their layout: address, section, index.
+    let mut layout: Vec<(usize, usize, usize)> = Vec::new();
     {
         let physical = super::physical_raw();
         for (&at, (len, slice)) in &physical.views {
@@ -2051,6 +2056,8 @@ pub(super) fn census(secs: f64) -> Option<String> {
             if !reserved.get(i).is_some_and(|r| r.2) {
                 let section = slice.section.handle as usize;
                 shown.extend((0..pages.min(SHOWN_MOST)).map(|k| ((section, slice.index + k), at + k * PAGE, i)));
+                alias.extend((0..pages.min(SHOWN_MOST)).map(|k| ((section, slice.index + k), at + k * PAGE, true)));
+                layout.extend((0..pages.min(SHOWN_MOST)).map(|k| (at + k * PAGE, section, slice.index + k)));
             }
         }
     }
@@ -2062,12 +2069,14 @@ pub(super) fn census(secs: f64) -> Option<String> {
             held[i].mapped += entry.mapped as u64;
             held[i].span(at, PAGE);
             shown.push(((entry.slice.section.handle as usize, entry.slice.index), at, i));
+            alias.push(((entry.slice.section.handle as usize, entry.slice.index), at, entry.mapped));
         }
     }
     let [once, twice, more, across] = shown_census(shown);
     let copied = victory_gpu::census_ranges(&reserved.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>());
     let mb_s = |bytes: u64| bytes as f64 / 1e6 / secs;
     let copied_of = |base: usize, len: usize| copied.iter().find(|c| c.0 == (base, len)).map(|c| c.1).unwrap_or([0; 3]);
+    let wrote_of = |base: usize, len: usize| copied.iter().find(|c| c.0 == (base, len)).map(|c| c.2).unwrap_or([0; 4]);
     let mut text = format!(
         "map census (VICTORY_MAP_CENSUS), {} reservations of the title's, over {secs:.1} s:",
         reserved.len()
@@ -2075,7 +2084,8 @@ pub(super) fn census(secs: f64) -> Option<String> {
     for (i, h) in held.iter().enumerate() {
         let (base, len, pool) = reserved.get(i).copied().unwrap_or((0, 0, false));
         let c = if i < reserved.len() { copied_of(base, len) } else { copied_of(0, 0) };
-        if h.views + h.entries == 0 && c == [0; 3] {
+        let w = if i < reserved.len() { wrote_of(base, len) } else { wrote_of(0, 0) };
+        if h.views + h.entries == 0 && c == [0; 3] && w == [0; 4] {
             continue;
         }
         let name = if i == reserved.len() {
@@ -2094,7 +2104,18 @@ pub(super) fn census(secs: f64) -> Option<String> {
             mb_s(c[1]),
             mb_s(c[0]),
         );
+        text += &format!(
+            " {{writes there per second: {:.0} blocks opened by a guard fault, {:.0} writes done for the writer, {:.1} MB told as written through our own views, {:.1} MB told as read to plain addresses}}",
+            w[0] as f64 / secs,
+            w[1] as f64 / secs,
+            mb_s(w[2]),
+            mb_s(w[3]),
+        );
     }
+    let [with_alias, alias_mapped, two_mapped, gpu_twice] = alias_census(alias);
+    let (view_runs, view_sections, view_hash) = layout_census(layout);
+    static LAYOUT_BEFORE: AtomicU64 = AtomicU64::new(0);
+    let layout_same = LAYOUT_BEFORE.swap(view_hash, Ordering::Relaxed) == view_hash;
     let touch: [u64; 2] = std::array::from_fn(|i| TITLE_TOUCH[i].swap(0, Ordering::Relaxed));
     text += &format!(
         "; physical pages by how many addresses outside the page pools show them: {once} at one, {twice} at two, {more} at three or more, {across} in more than one reservation; \
@@ -2109,6 +2130,11 @@ pub(super) fn census(secs: f64) -> Option<String> {
         "scattered maps, all addresses",
         "scattered maps, the GPU-only range 0x700000000",
     ];
+    text += &format!(
+        "; aliases the processors can use: {with_alias} physical pages have an address outside the pools and outside the GPU-only range ({alias_mapped} of them mapped now, {two_mapped} mapped at two or more such addresses); {gpu_twice} pages are shown at two or more addresses of the GPU-only range; \
+         the views outside the pools lie in {view_runs} runs of addresses and pages side by side, of {view_sections} sections, {} the census before",
+        if layout_same { "the same as at" } else { "CHANGED since" }
+    );
     for (name, tally) in names.iter().zip(&MAP_RUNS) {
         let [calls, pages, same, by_address, by_both]: [u64; 5] = std::array::from_fn(|i| tally[i].swap(0, Ordering::Relaxed));
         text += &format!(
@@ -2121,6 +2147,53 @@ pub(super) fn census(secs: f64) -> Option<String> {
         );
     }
     Some(text)
+}
+
+/// For [`census`]: of the pages with an address outside the pools, how many
+/// have one outside the GPU-only range too (one the processors can use
+/// beside the pool's own), how many of those have such an address mapped
+/// now, how many have two or more mapped; and how many pages the GPU-only
+/// range shows at two or more of its addresses.
+fn alias_census(mut alias: Vec<((usize, usize), usize, bool)>) -> [u64; 4] {
+    alias.sort_unstable();
+    alias.dedup();
+    let mut out = [0u64; 4];
+    let mut i = 0;
+    while i < alias.len() {
+        let page = alias[i].0;
+        let n = alias[i..].iter().take_while(|a| a.0 == page).count();
+        let of = &alias[i..i + n];
+        let cpu = of.iter().filter(|a| !GPU_ONLY.contains(&a.1)).count();
+        let mapped = of.iter().filter(|a| !GPU_ONLY.contains(&a.1) && a.2).count();
+        out[0] += (cpu > 0) as u64;
+        out[1] += (mapped > 0) as u64;
+        out[2] += (mapped > 1) as u64;
+        out[3] += (n - cpu > 1) as u64;
+        i += n;
+    }
+    out
+}
+
+/// For [`census`]: the runs the views outside the pools fall into (addresses
+/// side by side showing pages side by side of one section), how many
+/// sections they show, and a number that changes when any of it does.
+fn layout_census(mut layout: Vec<(usize, usize, usize)>) -> (u64, u64, u64) {
+    layout.sort_unstable();
+    let mut runs = 0u64;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut sections = std::collections::BTreeSet::new();
+    for (i, v) in layout.iter().enumerate() {
+        let follows = i > 0 && {
+            let b = layout[i - 1];
+            b.0 + PAGE == v.0 && b.1 == v.1 && b.2 + 1 == v.2
+        };
+        runs += !follows as u64;
+        sections.insert(v.1);
+        for word in [v.0, v.1, v.2] {
+            hash = (hash ^ word as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    (runs, sections.len() as u64, hash)
 }
 
 /// For [`census`]: what the table's changes would cost as tile mappings of
@@ -2181,6 +2254,31 @@ const SHOWN_MOST: usize = 4096;
 #[cfg(test)]
 mod census_tests {
     use super::shown_census;
+
+    #[test]
+    fn aliases_and_layout_are_told_apart() {
+        let page = |n: usize| (7usize, n);
+        let gpu = super::GPU_ONLY.start;
+        let alias = vec![
+            // Page 1: one processor address, mapped; one GPU address.
+            (page(1), 0x1_0000_0000, true),
+            (page(1), gpu, false),
+            // Page 2: two processor addresses, both mapped.
+            (page(2), 0x1_0001_0000, true),
+            (page(2), 0x1_0002_0000, true),
+            // Page 3: one processor address, not touched; two GPU addresses.
+            (page(3), 0x1_0003_0000, false),
+            (page(3), gpu + 0x10000, false),
+            (page(3), gpu + 0x20000, false),
+            // Page 4: GPU addresses alone.
+            (page(4), gpu + 0x30000, false),
+        ];
+        assert_eq!(super::alias_census(alias), [3, 2, 1, 1]);
+        let p = super::PAGE;
+        let (runs, sections, hash) = super::layout_census(vec![(0x1000 * p, 7, 4), (0x1001 * p, 7, 5), (0x1002 * p, 7, 9), (0x2000 * p, 8, 0)]);
+        assert_eq!((runs, sections), (3, 2));
+        assert_ne!(hash, super::layout_census(vec![(0x1000 * p, 7, 4)]).2);
+    }
 
     #[test]
     fn pages_are_counted_by_the_addresses_that_show_them() {
