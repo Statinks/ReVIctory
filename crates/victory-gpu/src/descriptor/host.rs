@@ -4331,11 +4331,20 @@ impl HostHeap {
     /// books, posters and sleeves for 0.3 to 2 s). Only when it is still
     /// away `AWAY_MS` after it was first found away
     /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
+    ///
+    /// Unless that is set, a second while the card is over the policy's line
+    /// (ReVIctory 5c47b6d, `VICTORY_MEMCUT_TEXTURE_AWAY`, on; `0`: three
+    /// seconds always): the copy goes sooner where its room is wanted.
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
         const AWAY_MS: u64 = 3000;
-        static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let wait = *WAIT.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
+        const AWAY_PRESSED_MS: u64 = 1000;
+        static WAIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let set = *WAIT.get_or_init(|| std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()));
+        let wait = set.unwrap_or_else(|| {
+            // (By a look a quarter of a second old at most: this is asked
+            // for every slot found away.)
+            let pressed = crate::memcut!("TEXTURE_AWAY") && crate::vram::over_line_lately();
+            if pressed { AWAY_PRESSED_MS } else { AWAY_MS }
         });
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
@@ -5175,6 +5184,28 @@ impl HostHeap {
         if !away.is_empty() {
             away.remove(&index);
         }
+    }
+
+    /// The memory of the buffer title slot `index` views is not mapped any
+    /// more (the title's streamer let it go): the host slot becomes null, and
+    /// lets go of the window it kept, so that dead windows of gigabytes are
+    /// not held and refreshed for good (`crate::draw`'s pass over the heap's
+    /// buffer views, `VICTORY_MEMCUT_DEAD_BUFFERS`, ReVIctory 5c47b6d). A
+    /// draw that names the slot again makes it anew. True if it was made.
+    pub(crate) fn buffer_slot_gone(&self, index: u32) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        // (Without its lock first: most such are unmade already.)
+        if !self.keeps(index) && self.made.get(index) == Some(0) {
+            return false;
+        }
+        let _made = self.made.lock(index);
+        if self.made.get(index).is_some_and(|key| key != 0) {
+            self.unmake(index);
+            return true;
+        }
+        false
     }
 
     /// Makes host slot `index` as it is before its view is made: a null
@@ -6527,6 +6558,32 @@ impl HostHeap {
             self.made.set(index, 0);
             self.changed.put(index);
             n += 1;
+        }
+        n
+    }
+
+    /// Unmakes the title slots that keep one of `buffers` (raw pointers):
+    /// [`HostHeap::unmake`], which retires what the slot kept
+    /// (`crate::descriptor::unpin_idle_buffers`). Under each slot's lock.
+    pub(crate) fn unpin_buffers(&self, buffers: &std::collections::HashSet<usize>) -> u64 {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.sampler || buffers.is_empty() {
+            return 0;
+        }
+        let mut n = 0;
+        for index in 0..self.count {
+            let Some(p) = self.kept.get(index as usize) else {
+                break;
+            };
+            let raw = p.load(Relaxed);
+            if raw.is_null() || !buffers.contains(&(raw as usize)) {
+                continue;
+            }
+            let _made = self.made.lock(index);
+            if p.load(Acquire) == raw && self.made.get(index).is_some_and(|key| key != 0) {
+                self.unmake(index);
+                n += 1;
+            }
         }
         n
     }

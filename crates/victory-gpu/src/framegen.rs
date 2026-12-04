@@ -1306,6 +1306,15 @@ impl Swap {
             return None;
         }
         let texture = texture?;
+        // In the ledger of the card's memory (ReVIctory 5c47b6d): a
+        // committed target of the output's size, not counted before.
+        if crate::ledger::on() {
+            static UI: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+            crate::ledger::note(&texture, crate::ledger::slot_in(&UI, "framegen UI texture", true), bytes, || {
+                format!("FSR-FG UI {}x{} f{}", size.0, size.1, format.0)
+            });
+        }
         self.ui = Some((texture.clone(), size, format));
         Some(texture)
     }

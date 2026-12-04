@@ -45,9 +45,35 @@ const BLOCK: u64 = 64 << 20;
 /// texture that lives long holds its whole block; in a smaller block it
 /// holds less (`tests::smaller_blocks_leave_fewer_holes` models it).
 /// Textures larger than a block ([`ahead`] on) have memory of their own.
+///
+/// With [`memcut`] 16 unless set: ReVIctory 5c47b6d found less fragmentation
+/// with them (`play.ps1 -Memory` and the launcher's memory set still say 32).
 pub(crate) fn block() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| block_for(std::env::var("VICTORY_POOL_BLOCK_MB").ok().and_then(|v| v.trim().parse().ok())))
+    *SIZE.get_or_init(|| {
+        let asked = std::env::var("VICTORY_POOL_BLOCK_MB").ok().and_then(|v| v.trim().parse().ok());
+        if memcut() { block_cut(asked) } else { block_for(asked) }
+    })
+}
+
+/// Whether the pool keeps less and smaller (ReVIctory 5c47b6d,
+/// `VICTORY_MEMCUT_POOL`, on; `0`: as before): blocks of textures of 16 MiB
+/// unless set ([`block`]); 128 MiB of empty blocks kept while the card has
+/// room, where it was 4 GiB ([`SPARE_KEPT_CUT`]); a piece given back used
+/// again after half a second, where it was 2.5 ([`REST_CUT`]); and two
+/// blocks made ahead, none on a card of 8 GB, where it was twelve
+/// ([`ahead`]). Fewer empty blocks kept means more blocks made while an area
+/// streams in.
+fn memcut() -> bool {
+    crate::memcut!("POOL")
+}
+
+/// [`block_for`] with [`memcut`]: 16 for anything else.
+fn block_cut(mb: Option<u64>) -> u64 {
+    match mb {
+        Some(mb @ (16 | 32 | 64)) => mb << 20,
+        _ => 16 << 20,
+    }
 }
 
 /// [`block`] for a setting in MiB: 16, 32 or 64, 32 for anything else.
@@ -58,7 +84,9 @@ fn block_for(mb: Option<u64>) -> u64 {
     }
 }
 
-/// [`SPARE_KEPT`] in blocks of `size`: the same bytes (4 GiB).
+/// [`SPARE_KEPT`] in blocks of `size`: the same bytes (4 GiB). (What runs
+/// asks [`spare_kept_of`].)
+#[cfg(test)]
 fn spare_kept(size: u64) -> usize {
     (SPARE_KEPT as u64 * BLOCK / size.max(1)) as usize
 }
@@ -66,6 +94,19 @@ fn spare_kept(size: u64) -> usize {
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
+/// [`SPARE_KEPT`] with [`memcut`]: 128 MiB of them (8 blocks of 16 MiB, 4 of
+/// 32, 2 of 64).
+const SPARE_KEPT_CUT: usize = 2;
+
+/// [`SPARE_KEPT`] as it is now ([`memcut`]), in blocks of [`BLOCK`].
+fn spare_kept_now() -> usize {
+    if memcut() { SPARE_KEPT_CUT } else { SPARE_KEPT }
+}
+
+/// [`spare_kept`] as it is now ([`memcut`]).
+fn spare_kept_of(size: u64) -> usize {
+    (spare_kept_now() as u64 * BLOCK / size.max(1)) as usize
+}
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
@@ -73,6 +114,15 @@ const STAGING_KEPT: usize = 8;
 /// play-20261128-164643-fast-softpages for 74 MB of staging alive and what
 /// rested for [`REST`] (some 85 MB uploaded a second).
 const STAGING_TRIMMED: usize = 4;
+
+/// Bytes of a block of staging buffers: [`BLOCK`], or 4 MiB (ReVIctory
+/// 5c47b6d, `VICTORY_MEMCUT_STAGING`, on; `0`: as before), so that a few
+/// long-lived pieces do not hold whole blocks of the PC's memory. A piece of
+/// more than half a block is not pooled: one of more than 2 MiB then gets an
+/// upload buffer of its own, made for it and let go after it.
+fn staging_block() -> u64 {
+    if crate::memcut!("STAGING") { 4 << 20 } else { BLOCK }
+}
 
 /// How many empty blocks of staging buffers are kept.
 fn staging_kept() -> usize {
@@ -121,20 +171,28 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             // the line the policy aims for, and those past that let go now,
             // not at the pool's next allocation.)
             if let Ok(mut pool) = TEXTURES.try_lock() {
-                let limit = spares_under(memory, crate::host::keep_freed(), pool.empty_blocks(), crate::vram::target_percent(), pool.size);
+                let size = pool.size;
+                let limit = spares_under_most(
+                    memory,
+                    crate::host::keep_freed(),
+                    pool.empty_blocks(),
+                    crate::vram::target_percent(),
+                    size,
+                    spare_kept_of(size),
+                );
                 SPARES.store(limit, Ordering::Relaxed);
                 pool.reclaim(now(), limit, true);
             }
             return;
         }
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+        SPARES.store(spares_most(memory, crate::host::keep_freed(), spare_kept_now()), Ordering::Relaxed);
         return;
     }
     // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
     // spares while the system is short of memory, and idle blocks let go now,
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let limit = spares_most(memory, crate::host::keep_freed() && !pressure, spare_kept_now());
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
@@ -152,9 +210,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+#[cfg(test)]
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    spares_most(memory, keep, SPARE_KEPT)
+}
+
+/// [`spares`] with `most` kept while there is room ([`spare_kept_now`]).
+fn spares_most(memory: Option<[u64; 4]>, keep: bool, most: usize) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => most,
         _ => SPARE,
     }
 }
@@ -165,13 +229,19 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// least [`SPARE`] and at most [`SPARE_KEPT`]. The budget falls by 4 GB and
 /// more while the title runs (other programs take the card: 15.4 to 11.4 GB
 /// in session play-20261127-022645), and 64 empty blocks are 4 GiB of it.
+#[cfg(test)]
 fn spares_under(memory: Option<[u64; 4]>, keep: bool, empty: usize, percent: u64, size: u64) -> usize {
+    spares_under_most(memory, keep, empty, percent, size, spare_kept(size))
+}
+
+/// [`spares_under`] with at most `most` ([`spare_kept_of`]).
+fn spares_under_most(memory: Option<[u64; 4]>, keep: bool, empty: usize, percent: u64, size: u64, most: usize) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && budget > 0 => {
             let line = budget / 100 * percent;
             let ours = used.saturating_sub(empty as u64 * size);
             let room = line.saturating_sub(ours);
-            ((room / 2 / size.max(1)) as usize).clamp(SPARE, spare_kept(size))
+            ((room / 2 / size.max(1)) as usize).clamp(SPARE, most.max(SPARE))
         }
         _ => SPARE,
     }
@@ -216,6 +286,15 @@ fn tight(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC, len: u64) -> u64 {
 /// frames, a tenth of a second while the title shows a loading screen at 30
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
+/// [`REST`] with [`memcut`] (ReVIctory 5c47b6d): a texture's piece comes back
+/// only when its last reference goes, after `crate::host::retire` and its
+/// lag; a staging piece with the last list that names it.
+const REST_CUT: u64 = 500;
+
+/// [`REST`] as it is now ([`memcut`]).
+fn rest_now() -> u64 {
+    if memcut() { REST_CUT } else { REST }
+}
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -238,9 +317,18 @@ pub(crate) fn on() -> bool {
 /// `indirect::tests::new_blocks_under_readers` never loses it). A block that
 /// every submission begun before its making has left behind ([`Ripe`]) has
 /// no such lists: pieces are cut from those first.
+///
+/// With [`memcut`] two unless set, none on a card of 8 GB or less.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        let default = match (memcut(), crate::host::dedicated_vram_mb()) {
+            (false, _) => 12,
+            (true, 1..=8192) => 0,
+            (true, _) => 2,
+        };
+        std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -407,6 +495,8 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Milliseconds a piece given back rests ([`REST`], [`rest_now`]).
+    rest: u64,
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
@@ -438,6 +528,7 @@ impl<B: Clone> Pool<B> {
             resting: VecDeque::new(),
             spare: 0,
             most,
+            rest: REST,
             retry_growth_at: 0,
             grow_aside: false,
             wants_ahead: false,
@@ -591,7 +682,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now + self.rest, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -718,7 +809,8 @@ pub(crate) fn texture_room() -> u64 {
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (block() >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let staging = lock(&STAGING);
+    [lock(&TEXTURES).blocks() as u64 * (block() >> 20), staging.blocks() as u64 * (staging.size >> 20)]
 }
 
 /// Bytes of a block of textures.
@@ -782,6 +874,11 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let mut pool = lock(&STAGING);
+    let size = staging_block();
+    if pool.size != size && pool.blocks() == 0 {
+        pool.size = size;
+    }
+    pool.rest = rest_now();
     pool.fullest = fullest_first();
     pool.most = staging_kept();
     let (piece, memory, again) = pool.take(bytes, 512, now(), || {
@@ -791,7 +888,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        let (buffer, data) = host.upload_buffer(size)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
@@ -1188,10 +1285,11 @@ pub(crate) unsafe fn texture(
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let taken = {
         let mut pool = lock(&TEXTURES);
-        if pool.size != block() && pool.blocks() == 0 {
+        if pool.blocks() == 0 && (pool.size != block() || pool.most != spare_kept_of(block())) {
             pool.size = block();
-            pool.most = spare_kept(pool.size);
+            pool.most = spare_kept_of(pool.size);
         }
+        pool.rest = rest_now();
         pool.grow_aside = ripener_on();
         pool.fullest = fullest_first();
         let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || texture_block(device));

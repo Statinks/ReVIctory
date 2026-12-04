@@ -1652,6 +1652,33 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
+/// Whether the buffer the title's record at `handle` views lies in title
+/// memory that is no longer committed (ReVIctory 5c47b6d,
+/// `VICTORY_MEMCUT_DEAD_BUFFERS`, on; `0`: such slots are made and refreshed
+/// as before): its first 256 KiB, and then all of it. The slot is then
+/// unmade ([`crate::descriptor::host::HostHeap::buffer_slot_gone`]) and lets
+/// go of the window it kept, which the sweep can then let go of in turn.
+///
+/// Not with the table of streamed pages (`VICTORY_SOFT_PAGES`), whose pages
+/// are mapped when first touched, so one not touched yet reads as gone (as
+/// `crate::resource`'s dead sweep); not in memory only the GPU uses
+/// (`VICTORY_GPU_ONLY`), which may have no committed pages at all. A look of
+/// the pages for each buffer slot the pass looks at (`crate::texture`'s
+/// cached `mapped_bytes`).
+fn dead_buffer(handle: u64) -> bool {
+    if !crate::memcut!("DEAD_BUFFERS") || crate::soft::soft_pages_level() != 0 {
+        return false;
+    }
+    let Some((address, len)) = crate::descriptor::view(handle).and_then(|v| crate::descriptor::host::buffer_range(&v)) else {
+        return false;
+    };
+    const FIRST: u64 = 256 << 10;
+    len > 0
+        && !crate::watch::gpu_only(address as usize, (address + len) as usize)
+        && crate::texture::mapped_bytes(address as *const u8, len.min(FIRST) as usize) == 0
+        && (len <= FIRST || crate::texture::mapped_bytes(address as *const u8, len as usize) == 0)
+}
+
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
     // Per host heap: the host copy and range each slot's buffer view
@@ -1736,12 +1763,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
+        let handle = heap.handle(index)?;
+        // The buffer's title memory is gone: the slot is unmade and leaves the
+        // pass's ranges (`VICTORY_MEMCUT_DEAD_BUFFERS`).
+        if dead_buffer(handle) {
+            host.buffer_slot_gone(index);
+            return None;
+        }
         // (`VICTORY_CPU_CUTS`: the slot is not put back in `changed`, the
         // pass records its range itself.)
         let view = if crate::switch::cpu_cuts() {
-            host.mirror_for_pass(index, heap.handle(index)?)?
+            host.mirror_for_pass(index, handle)?
         } else {
-            host.mirror(index, heap.handle(index)?, true)?
+            host.mirror(index, handle, true)?
         };
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.

@@ -3152,6 +3152,14 @@ pub(crate) fn gpu_only(start: usize, end: usize) -> bool {
     ANY_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) && GPU_ONLY.all(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// Whether all of `[start, end)` is title memory left to the GPU alone
+/// ([`title_memory_gpu_only`], `VICTORY_GPU_ONLY=1`), in whole blocks: for
+/// `victory_hle`, which then leaves its pages uncommitted
+/// (`VICTORY_MEMCUT_GPU_ONLY_COMMIT`, ReVIctory 5c47b6d).
+pub fn title_memory_is_gpu_only(start: usize, end: usize) -> bool {
+    gpu_only(start, end)
+}
+
 /// `[at, at + len)` was freed (`len` 0: the whole reservation at `at`): no
 /// longer GPU-only.
 fn gpu_only_freed(at: usize, len: usize) {

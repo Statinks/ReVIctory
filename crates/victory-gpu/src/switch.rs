@@ -47,6 +47,21 @@ macro_rules! toggled {
     }};
 }
 
+/// A piece of ReVIctory 5c47b6d ("memory/vram: cut Working Set by ~10 GiB,
+/// Private Commit by ~7.5 GiB, and add 8-12 GB VRAM tier scaling") and its
+/// follow-ups 208967f and 264c5f8, ported by hand: on unless
+/// `VICTORY_MEMCUT_<PIECE>` is `0`, read once. Off, the piece does exactly
+/// what mega did before. Not A/B-able on purpose: some pieces size pools
+/// and caches, which must not change their mind while the title runs.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! memcut {
+    ($piece:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os(concat!("VICTORY_MEMCUT_", $piece)).is_none_or(|v| v != "0"))
+    }};
+}
+
 /// Whether an off-by-default switch's value turns it on: `1`, spaces around
 /// it allowed (as [`cpu_cuts`] reads its own).
 pub(crate) fn asked_value(value: Option<&str>) -> bool {

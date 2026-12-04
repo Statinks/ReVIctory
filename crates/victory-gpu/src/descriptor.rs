@@ -150,6 +150,31 @@ pub(crate) fn unmake_showing(buffers: &std::collections::HashSet<usize>) -> u64 
     n
 }
 
+/// Unmakes the host slots of every shader-visible view heap that keep one of
+/// `buffers` (raw pointers of idle windows, `crate::shadow::let_go_idle`): a
+/// null view, and the window let go of when what runs now has finished, so
+/// that the sweep after can let go of the window itself (ReVIctory 5c47b6d,
+/// `VICTORY_MEMCUT_UNPIN`). Unlike [`unmake_showing`], which leaves what the
+/// slot keeps. A draw that names the slot again makes it anew. Returns how
+/// many.
+#[cfg(windows)]
+pub(crate) fn unpin_idle_buffers(buffers: &std::collections::HashSet<usize>) -> u64 {
+    if buffers.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // the `SHADER_HEAPS` lock held here.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            n += host.unpin_buffers(buffers);
+        }
+    }
+    n
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.

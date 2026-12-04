@@ -25,7 +25,8 @@ pub(crate) const BIG: usize = 1 << 20;
 const GRANULE: usize = 64 << 10;
 
 /// Bit 0: decided; bit 1: blocks asked directly; bit 2: kept for reuse
-/// ([`kept`]). Decided once, at the first allocation that asks.
+/// ([`kept`]); bit 3: fewer kept, and given back now and then ([`memcut`]).
+/// Decided once, at the first allocation that asks.
 static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn state() -> u8 {
@@ -40,6 +41,9 @@ fn state() -> u8 {
         if !switched_off("VICTORY_BIG_KEEP") {
             decided |= 4;
         }
+    }
+    if !switched_off("VICTORY_MEMCUT_BIGALLOC") {
+        decided |= 8;
     }
     // The first reader decides; every later call sees that.
     let _ = ON.compare_exchange(0, decided, Relaxed, Relaxed);
@@ -100,6 +104,19 @@ const KEPT_LARGEST: usize = 64 << 20;
 /// Places for kept blocks.
 const KEPT_PLACES: usize = 128;
 
+/// Whether fewer big blocks are kept, and what is kept is given back now and
+/// then (ReVIctory 5c47b6d, `VICTORY_MEMCUT_BIGALLOC`, on; `0`: as before):
+/// at most [`CUT_BYTES`] in [`CUT_PLACES`] places, none over [`CUT_LARGEST`],
+/// all of them given back every 15 s ([`trim_periodic`]) and when the commit
+/// valve engages ([`trim`]). Kept blocks are committed memory the process
+/// holds for nothing until a block of their class is asked for again.
+fn memcut() -> bool {
+    state() & 8 != 0
+}
+const CUT_BYTES: usize = 64 << 20;
+const CUT_LARGEST: usize = 32 << 20;
+const CUT_PLACES: usize = 64;
+
 /// Kept blocks (address and size; 0: a free place) and their bytes, under a
 /// lock of its own that never allocates.
 struct Kept {
@@ -128,14 +145,16 @@ fn take_kept(size: usize) -> Option<*mut u8> {
 
 /// Keeps the block at `at` of `size` bytes if there is room; whether it did.
 fn keep(at: *mut u8, size: usize) -> bool {
-    if size > KEPT_LARGEST {
+    let (largest, most, places) =
+        if memcut() { (CUT_LARGEST, CUT_BYTES, CUT_PLACES) } else { (KEPT_LARGEST, KEPT_BYTES, KEPT_PLACES) };
+    if size > largest {
         return false;
     }
     let mut kept = kept();
-    if kept.bytes + size > KEPT_BYTES {
+    if kept.bytes + size > most {
         return false;
     }
-    let Some(place) = kept.blocks.iter().position(|&(at, _)| at == 0) else {
+    let Some(place) = kept.blocks.iter().take(places).position(|&(at, _)| at == 0) else {
         return false;
     };
     kept.blocks[place] = (at as usize, size);
@@ -171,6 +190,46 @@ fn let_go(at: *mut u8, size: usize) {
     }
     KEPT_COUNTS[3].fetch_add(1, Relaxed);
     system_free(at);
+}
+
+/// Gives every kept block back to the system now ([`memcut`]; the commit
+/// valve, `crate::host`'s sweep). Freed outside the lock, which never waits
+/// for the system.
+pub(crate) fn trim() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !memcut() {
+        return;
+    }
+    let mut gone = [(0usize, 0usize); KEPT_PLACES];
+    let mut n = 0;
+    {
+        let mut kept = kept();
+        for place in &mut kept.blocks {
+            if place.0 != 0 {
+                gone[n] = std::mem::take(place);
+                n += 1;
+            }
+        }
+        kept.bytes = 0;
+    }
+    for &(at, _) in &gone[..n] {
+        KEPT_COUNTS[3].fetch_add(1, Relaxed);
+        system_free(at as *mut u8);
+    }
+}
+
+/// [`trim`] every 15 s at most, so that a burst's blocks do not stay
+/// committed for good (`crate::host`'s idle trim, on the sweep's thread).
+#[cfg(windows)]
+pub(crate) fn trim_periodic() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 15_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    trim();
 }
 
 /// Whether a block of `layout` is asked of the system directly.

@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MEM_MAPPED, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
@@ -219,6 +219,41 @@ pub extern "system" fn XMemVirtualAlloc(
 const GPU_ONLY_PROTECTION: u32 = 0x2404;
 const GPU_ONLY_KIND: u32 = 0x2040_2000;
 const GPU_ONLY_FLAGS: u64 = 0x23;
+/// Whether the pages of title memory only the GPU uses are left uncommitted
+/// when physical pages are mapped there (ReVIctory 5c47b6d,
+/// `VICTORY_MEMCUT_GPU_ONLY_COMMIT`, on; `0`: committed as any, as before):
+/// the render-target aliasing pool, about 1 GiB of the PC's commit that
+/// nothing of ours reads or writes (`victory_gpu::title_memory_gpu_only`;
+/// only with `VICTORY_GPU_ONLY=1`, in whole blocks of it). Only while the
+/// fault handler of streamed pages is there ([`soft::faults_handled`]): an
+/// access there all the same commits its page then
+/// ([`commit_gpu_only_fault`]).
+fn gpu_only_uncommitted(base: usize, len: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMCUT_GPU_ONLY_COMMIT").is_none_or(|v| v != "0"))
+        && soft::faults_handled()
+        && victory_gpu::title_memory_is_gpu_only(base, base.saturating_add(len))
+}
+
+/// An access faulted at `at`: if it is a page [`gpu_only_uncommitted`] left
+/// uncommitted (a view's page, reserved), it is committed now and the access
+/// runs again. Anything else is left to the other handlers.
+pub(super) fn commit_gpu_only_fault(at: usize) -> bool {
+    let page = at - at % PAGE;
+    if !gpu_only_uncommitted(page, PAGE) {
+        return false;
+    }
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query of our own process into a sized structure.
+    let asked = unsafe {
+        VirtualQueryEx(GetCurrentProcess(), page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+    };
+    if asked == 0 || info.State != MEM_RESERVE || info.Type != MEM_MAPPED {
+        return false;
+    }
+    commit(page, PAGE)
+}
+
 /// The console protection's bit for memory the CPU reaches write-combined.
 const WRITE_COMBINED: u32 = 0x400;
 
@@ -3058,7 +3093,8 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
         );
         return false;
     }
-    if !slice.section.commit_shown(slice.index, base, len) {
+    // (Not the pages of memory only the GPU uses, `VICTORY_MEMCUT_GPU_ONLY_COMMIT`.)
+    if !gpu_only_uncommitted(base, len) && !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
