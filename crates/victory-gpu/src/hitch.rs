@@ -7,8 +7,8 @@
 //! line of its own under `victory_gpu::hitch` with what went on over it:
 //!
 //! * a working-set trim (`crate::residency`'s `trim`) running over the frame
-//!   or ended up to two seconds before it began, and what its slices released
-//!   over the frame;
+//!   or ended up to two seconds before it began, and what it released piece by
+//!   piece (modes `slices` and `files`) over the frame;
 //! * the process's page faults over the frame (`GetProcessMemoryInfo`'s
 //!   `PageFaultCount`: soft and hard together; Windows has no cheap count of
 //!   the hard ones of a process, so none is given) and its working set;
@@ -169,7 +169,7 @@ pub(crate) fn presented() {
                 tracing::warn!(
                     "hitch: a frame of {ms:.0} ms (frame {}): {}; {} page faults, working set {} MB; {} pipelines made ({} waiting); \
                      {:.1} MB of textures uploaded; landing {:.1} ms, asking {:.1} ms; {} MB of the PC's memory free (the trim's \
-                     line {} MB, mode {}), {} MB released by its slices over the frame",
+                     line {} MB, mode {}), {} MB released by its slices over the frame (or by the files trim)",
                     crate::frame::current(),
                     match trim {
                         None => "no trim near".to_string(),
