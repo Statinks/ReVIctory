@@ -294,6 +294,36 @@ pub fn pool_check_code() -> Vec<u8> {
     c
 }
 
+/// +0x1d488b1 in +0x1d488a0: `mov esi, 0x2c60`, the Series X pool of 64 KiB
+/// units the title's transient (aliased) render targets are placed in:
+/// 11,360 units, 710 MiB, sized for the console's 2560x1440 scene. Its
+/// array of one 8-byte entry a unit (+0x75eaee0) has room for 0x4000. The
+/// check at +0x2473e7f (`shl rcx, 10h; cmp rax, rcx; jbe +1; int3`) stops
+/// the title when a frame's plan asks for more: run 20261204-070415 (21:9,
+/// 3440x1440 output) asked 0x2c6e0000 bytes, 896 KiB over, and ended in
+/// that `int3` after 76 minutes. From ReTerryDavis/ReVIctory
+/// (`RT_ALIAS_POOL`, there for outputs over 4K; TrustNo1/Darner names the
+/// same pool and check, `DARNER_SCENE_POOL_MB`). Grown to 0x4000 units
+/// (1,024 MiB, the array's own size, nothing written past it) for any output
+/// wider or taller than 2560x1440; `VICTORY_RT_ALIAS_POOL=0` leaves it.
+pub const RT_ALIAS_POOL: Site = Site {
+    at: 0x1d488b1,
+    what: "Series X render-target alias pool size",
+    bytes: &[0xbe, 0x60, 0x2c, 0x00, 0x00], // mov esi, 0x2c60
+};
+
+/// What goes at [`RT_ALIAS_POOL`] for `units` of 64 KiB (at most 0x4000).
+pub fn rt_alias_pool_code(units: u32) -> Vec<u8> {
+    let mut c = vec![0xbe];
+    c.extend(units.min(0x4000).to_le_bytes());
+    c
+}
+
+/// Whether an output of `w`x`h` gets the larger alias pool ([`RT_ALIAS_POOL`]).
+pub fn rt_alias_pool_wanted(w: u32, h: u32, asked: Option<&std::ffi::OsStr>) -> bool {
+    asked.is_none_or(|v| v != "0") && (w > 2560 || h > 1440)
+}
+
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
 /// 2/3` (the scale +0x7e9440 renders at).
 pub const OWN_SCALE: Site = Site {
@@ -516,6 +546,9 @@ pub unsafe fn apply_asked(base: usize, size: usize, pc_fsr: bool) {
                 asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
             }
         }
+        if rt_alias_pool_wanted(w, h, std::env::var_os("VICTORY_RT_ALIAS_POOL").as_deref()) {
+            asked.push((&RT_ALIAS_POOL, rt_alias_pool_code(0x4000), format!("1024 MiB for {w}x{h} (VICTORY_RT_ALIAS_POOL=0 leaves 710)")));
+        }
     }
     if !pc_fsr {
         if let Some(s) = asked_render_scale() {
@@ -546,6 +579,19 @@ pub unsafe fn apply_asked(base: usize, size: usize, pc_fsr: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_alias_pool_grows_past_2560x1440_up_to_its_array() {
+        assert_eq!(rt_alias_pool_code(0x4000), vec![0xbe, 0x00, 0x40, 0x00, 0x00]);
+        assert_eq!(rt_alias_pool_code(0x9000), rt_alias_pool_code(0x4000));
+        assert_eq!(RT_ALIAS_POOL.bytes.len(), rt_alias_pool_code(0x4000).len());
+        assert!(rt_alias_pool_wanted(3440, 1440, None));
+        assert!(rt_alias_pool_wanted(3840, 2160, None));
+        assert!(!rt_alias_pool_wanted(2560, 1440, None));
+        assert!(!rt_alias_pool_wanted(1920, 1080, None));
+        assert!(!rt_alias_pool_wanted(3440, 1440, Some(std::ffi::OsStr::new("0"))));
+        assert!(rt_alias_pool_wanted(3440, 1440, Some(std::ffi::OsStr::new("1"))));
+    }
 
     #[test]
     fn switches_parse() {
