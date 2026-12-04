@@ -322,7 +322,19 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 ///   quarter back ten seconds later are left alone 2-16 minutes as in `slices`.
 ///   `VICTORY_TRIM_FILES_IMAGES=0`: file views only. With free memory still under half the
 ///   line after it, the whole process is emptied as in `last`. One line per trim: "the trim
-///   of file views and images (VICTORY_TRIM_MODE=files) ...". Not measured in the game yet.
+///   of file views and images (VICTORY_TRIM_MODE=files) ...". Measured on 2026-12-04 (RX 9070
+///   XT, 31.6 GB, play-20261204-061408): the first walk took 372 MB of file views and 44 MB of
+///   images out in 1,522 ms; the next four 0 MB of file views and 7 MB of images each in
+///   1,942-2,587 ms (some 500 calls), and the whole process was emptied after each anyway. So a
+///   walk that takes out under 64 MB of both together ([`FILES_LITTLE`]: far over the 7
+///   MB of a walk that finds nothing, far under the 416 MB of one that finds the files, and what
+///   a sweep of `slices` takes at its lightest) holds back the walks that would follow: they
+///   are skipped for 2 minutes, then 4, 8, 16 at most after each further one that takes out as
+///   little, and over again after one that takes out more ([`files_back_off`]); while
+///   they are skipped a trim is as in `last` (the whole process).
+///   One line when a back-off begins: "the trim of file views and images took out ... its
+///   walks are skipped for the next ... s"; a whole trim in its place says "the trim of file
+///   views and images was skipped".
 ///
 /// # What Microsoft's reference says, and what it does not
 ///
@@ -425,6 +437,38 @@ mod trim {
         let rest = rest(gave);
         if physical < line / 4 { rest } else { (rest << strikes.min(4)).min(480_000) }
     }
+
+    /// `files`: a walk that took less than this out of the working set (file views and images
+    /// together) took out little, and the next walks are skipped for a while ([`files_back_off`]).
+    pub(super) const FILES_LITTLE: u64 = 64 * MIB;
+    /// `files`: the first back-off after a walk that took out little, and the longest, ms.
+    const FILES_BACK_FIRST: u64 = 120_000;
+    const FILES_BACK_MOST: u64 = 960_000;
+
+    /// `files`: how long the walks of file views and images are skipped after one that took
+    /// `taken` bytes out of the working set, when the back-off before it was `was` ms (0: none):
+    /// none after one that took out [`FILES_LITTLE`] or more; else 2 minutes, then twice the
+    /// last each time (4, 8, 16 minutes at most).
+    pub(super) fn files_back_off(taken: u64, was: u64) -> u64 {
+        if taken >= FILES_LITTLE {
+            0
+        } else if was == 0 {
+            FILES_BACK_FIRST
+        } else {
+            was.saturating_mul(2).clamp(FILES_BACK_FIRST, FILES_BACK_MOST)
+        }
+    }
+
+    /// `files`: at `now`, with the last walk ended at `ended` and a back-off of `back_off` ms
+    /// after it: `None`: a walk may run; `Some(ms)`: it is skipped, for that many ms more.
+    pub(super) fn files_skip(now: u64, ended: u64, back_off: u64) -> Option<u64> {
+        let left = ended.saturating_add(back_off).saturating_sub(now);
+        (back_off != 0 && left != 0).then_some(left)
+    }
+
+    /// `files`: when the last walk ended (coarse ms) and the back-off after it (ms; 0: none).
+    /// Written by the trim's thread only (one at a time, [`BUSY`]).
+    static FILES_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
     pub(super) fn mode() -> Mode {
         static MODE: OnceLock<Mode> = OnceLock::new();
@@ -645,10 +689,17 @@ mod trim {
         if last != 0 && now.saturating_sub(last) < rest {
             return;
         }
+        // `files`: the walk, unless one lately took out little (then as `last`).
+        let skipped = if mode == Mode::Files {
+            files_skip(now, FILES_BACK[0].load(Ordering::Relaxed), FILES_BACK[1].load(Ordering::Relaxed))
+        } else {
+            None
+        };
         if BUSY.swap(true, Ordering::Relaxed) {
             return;
         }
-        let spawned = std::thread::Builder::new().name("victory-trim".into()).spawn(move || empty(physical, under, mode));
+        let spawned =
+            std::thread::Builder::new().name("victory-trim".into()).spawn(move || empty(physical, under, mode, skipped));
         if spawned.is_err() {
             BUSY.store(false, Ordering::Relaxed);
         }
@@ -866,8 +917,9 @@ mod trim {
     }
 
     /// A trim, on a thread of its own: with `physical` bytes free, under `line` (`last` and
-    /// `files`: half the trim's line).
-    fn empty(physical: u64, line: u64, mode: Mode) {
+    /// `files`: half the trim's line). `skipped`: `files`, the walk of file views and images is
+    /// skipped (backing off for that many ms more).
+    fn empty(physical: u64, line: u64, mode: Mode, skipped: Option<u64>) {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         if matches!(mode, Mode::Gated | Mode::Last | Mode::Files) {
             // SAFETY: this thread's own priority.
@@ -875,15 +927,15 @@ mod trim {
         }
         // What is there to take (a second or so; `VICTORY_TRIM_CENSUS=0`: not looked at).
         let before = census_on().then(census_before);
-        if mode == Mode::Files && files(physical, line, before.as_ref()) {
+        if mode == Mode::Files && skipped.is_none() && files(physical, line, before.as_ref()) {
             return;
         }
-        whole(physical, line, mode, before);
+        whole(physical, line, mode, before, skipped);
     }
 
     /// The whole process's working set is emptied, and ten seconds later it is seen how much
-    /// of it was back.
-    fn whole(physical: u64, line: u64, mode: Mode, before: Option<Census>) {
+    /// of it was back. `skipped`: `files`, its walk was skipped (backing off that many ms more).
+    fn whole(physical: u64, line: u64, mode: Mode, before: Option<Census>, skipped: Option<u64>) {
         use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let (set, began) = (working_set(), std::time::Instant::now());
@@ -898,13 +950,22 @@ mod trim {
         tracing::warn!(
             target: "victory_gpu::memory",
             "the PC ran short of memory ({} MB free, under the line of {} MB): the process's memory it does not touch \
-             was handed back in {took} ms (VICTORY_TRIM=0: not done): {} -> {} MB in the working set, {} MB free now{}",
+             was handed back in {took} ms (VICTORY_TRIM=0: not done): {} -> {} MB in the working set, {} MB free now{}{}",
             physical / MIB,
             line / MIB,
             set / MIB,
             after / MIB,
             free / MIB,
-            if ok { "" } else { "; Windows refused" }
+            if ok { "" } else { "; Windows refused" },
+            match skipped {
+                Some(left) => format!(
+                    "; the trim of file views and images was skipped (a walk lately took out under {} MB; {} s of its back-off of {} s left)",
+                    FILES_LITTLE / MIB,
+                    left.div_ceil(1000),
+                    FILES_BACK[1].load(Ordering::Relaxed) / 1000
+                ),
+                None => String::new(),
+            }
         );
         LAST[1].store(gave, Ordering::Relaxed);
         LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
@@ -960,6 +1021,23 @@ mod trim {
         let (free, is) = (super::physical_free(), pc());
         let taken = trim.taken[0] + trim.taken[1];
         RELEASED.fetch_add(taken, Ordering::Relaxed);
+        // Little taken out: the next walks are skipped for a while (see `files_back_off`).
+        let back_off = files_back_off(taken, FILES_BACK[1].load(Ordering::Relaxed));
+        FILES_BACK[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+        FILES_BACK[1].store(back_off, Ordering::Relaxed);
+        if back_off != 0 {
+            tracing::info!(
+                target: "victory_gpu::memory",
+                "the trim of file views and images took out {} MB (under {} MB) in {} ms: its walks are skipped for the next \
+                 {} s (twice as long after each walk that takes out as little, {} s at most; over again after one that takes \
+                 out more); meanwhile, under half the line, the whole process is emptied as in VICTORY_TRIM_MODE=last",
+                taken / MIB,
+                FILES_LITTLE / MIB,
+                trim.took_ms,
+                back_off / 1000,
+                FILES_BACK_MOST / 1000
+            );
+        }
         let gave = free.saturating_sub(physical);
         let mb = |bytes: u64| bytes / MIB;
         let lists = match (was, is) {
@@ -972,7 +1050,7 @@ mod trim {
             "the trim of file views and images (VICTORY_TRIM_MODE=files) with {} MB free (under half the line, {} MB): \
              {} MB of file views and {} taken out of the working set in {} ms ({} calls, the longest {:.2} ms; left in it: \
              {} MB of code, {} MB written or in views that can be written, {} MB locked or other, {} MB in pieces of \
-             4 MB left alone as hot ({} held)); {} -> {} MB free at once; {lists}",
+             4 MB left alone as hot ({} held)); {} -> {} MB free at once; {lists}; {}",
             mb(physical),
             mb(under),
             mb(trim.taken[0]),
@@ -987,6 +1065,7 @@ mod trim {
             hot.held(now),
             mb(physical),
             mb(free),
+            if back_off == 0 { "the next walk not held back".to_string() } else { format!("the next walks skipped for {} s", back_off / 1000) },
         );
         if free < under {
             *FILES_HOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(hot);
@@ -1806,6 +1885,31 @@ mod tests {
         assert_eq!(rest_last(GIB, 9, 1500 * MIB, line), 480_000);
         assert_eq!(rest_last(100 * MIB, 1, 1500 * MIB, line), 240_000);
         assert_eq!(rest_last(GIB, 4, 700 * MIB, line), 30_000);
+    }
+
+    #[test]
+    fn a_files_walk_that_took_out_little_holds_back_the_next_twice_as_long_each_time() {
+        use super::trim::{FILES_LITTLE, files_back_off, files_skip};
+        // play-20261204-061408: 372 MB of file views and 44 of images, then 0 and 7 four times.
+        assert_eq!(files_back_off(416 * MIB, 0), 0);
+        let mut back = 0;
+        for minutes in [2, 4, 8, 16, 16] {
+            back = files_back_off(7 * MIB, back);
+            assert_eq!(back, minutes * 60_000);
+        }
+        // One that takes out enough ends it; the next little one begins at 2 minutes again.
+        assert_eq!(files_back_off(416 * MIB, back), 0);
+        assert_eq!(files_back_off(0, 0), 120_000);
+        // The line itself counts as a lot; just under it as little.
+        assert_eq!(files_back_off(FILES_LITTLE, 480_000), 0);
+        assert_eq!(files_back_off(FILES_LITTLE - 1, 480_000), 960_000);
+        // No back-off: always due; a back-off: skipped until it is over, with how long is left.
+        assert_eq!(files_skip(5_000, 1_000, 0), None);
+        assert_eq!(files_skip(1_000, 1_000, 120_000), Some(120_000));
+        assert_eq!(files_skip(100_000, 1_000, 120_000), Some(21_000));
+        assert_eq!(files_skip(120_999, 1_000, 120_000), Some(1));
+        assert_eq!(files_skip(121_000, 1_000, 120_000), None);
+        assert_eq!(files_skip(u64::MAX, u64::MAX, 960_000), None);
     }
 
     #[test]
