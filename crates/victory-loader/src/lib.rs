@@ -27,6 +27,8 @@ pub mod constant_ring;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+#[cfg(windows)]
+pub mod first_person;
 pub mod frame_rate;
 pub mod glass_ssr;
 #[cfg(windows)]

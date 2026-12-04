@@ -481,6 +481,14 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
     }
+    // First person as a fourth View step (VICTORY_FIRST_PERSON=1; off: the
+    // title is not touched). Villain-GH/victory-mods first-person 0001.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::first_person::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
