@@ -5531,6 +5531,38 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// ([`super::with_store_floor`]) The lanes (of those `guard` lets run)
+    /// whose `byte` lies below `floor` count themselves in record `record`
+    /// of the raw view at host heap slot `slot`: one added to its first
+    /// dword, their bytes into the lowest (second dword) and the highest
+    /// (third). Code only those lanes run: nothing for the others but the
+    /// compare and the branch. Leaves the current block at the join.
+    fn count_below_floor(&mut self, guard: Option<V>, byte: V, floor: V, slot: u32, record: u32) {
+        let c = self.cur;
+        let below = self.s.m.cmp(c, pred::IULT, byte, floor);
+        let below = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, below),
+            None => below,
+        };
+        let at = self.begin_guarded(Some(below));
+        let index = self.s.m.i32(slot);
+        // (A raw unordered view; a slot past the heap reads its null slot.)
+        let h = self
+            .s
+            .heap_handle_at(self.cur, index, false, false, (11 | 0x1000, 0), false);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let i32t = self.s.t.i32;
+        let one = self.s.m.i32(1);
+        // DXIL atomic operations: 0 add, 6 unsigned min, 7 unsigned max.
+        for (op, word, value) in [(0u32, 0u32, one), (6, 1, byte), (7, 2, byte)] {
+            let at = self.s.m.i32(16 * record + 4 * word);
+            let op = self.s.m.i32(op);
+            self.s
+                .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, op, at, iu, iu, value]);
+        }
+        self.end_guarded(at, &[]);
+    }
+
     /// Starts code only the lanes where `guard` holds run (a store under a
     /// lane guard): returns where it started and the join block.
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
@@ -9273,6 +9305,22 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::LShr, at, shift))
     }
 
+    /// The byte of its table (or of the heap's listing) the descriptor `src`
+    /// names is loaded from, when the load gives it as a constant: what
+    /// [`Self::heap_index`] adds to the table's address
+    /// (`super::with_store_floor`).
+    fn table_byte(&self, src: &Source) -> Option<u32> {
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { offset, soffset, .. } = &li.fields else {
+            return None;
+        };
+        matches!(soffset, Operand::Scalar { code: NULL, .. })
+            .then_some((*offset as u32).wrapping_add(4 * u32::from(*first)))
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
@@ -10692,6 +10740,42 @@ impl<'a> Lower<'a> {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
+        // A floor under the stores through one view
+        // (`super::with_store_floor`, the title's culling programs): the
+        // threads whose byte of the view lies below it skip the store, by
+        // the lane guard, which also keeps an atomic's register as it was.
+        // The byte is the offset alone, or index plus offset where the
+        // view is indexed in bytes; indexed in elements there is no byte
+        // address here, and the store stays as it is.
+        let guard = match super::store_floor() {
+            Some(floor)
+                if (store || atomic.is_some()) && !typed && self.table_byte(src) == Some(floor.table_byte) =>
+            {
+                let byte = match index {
+                    None => Some(off),
+                    Some(i) if used.is_some_and(|u| u.stride == 1) => Some(self.s.m.bin(c, Bin::Add, i, off)),
+                    Some(_) => None,
+                };
+                match byte {
+                    Some(byte) => {
+                        super::store_floor_given();
+                        let k = self.s.m.i32(floor.floor);
+                        let above = self.s.m.cmp(c, pred::IUGE, byte, k);
+                        if let Some((slot, record)) = floor.hits {
+                            self.count_below_floor(guard, byte, k, slot, record);
+                        }
+                        Some(match guard {
+                            Some(g) => self.s.m.bin(self.cur, Bin::And, g, above),
+                            None => above,
+                        })
+                    }
+                    None => guard,
+                }
+            }
+            _ => guard,
+        };
+        // (Counting the skipped ones may have begun a new block.)
+        let c = self.cur;
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
