@@ -604,6 +604,27 @@ fn window_mapped_most() -> u64 {
     })
 }
 
+/// Up to what share of the card's budget, in percent, windows are made in
+/// card memory the CPU maps ([`window_mapped_for`]): [`mapped_share_for`] the
+/// residency policy's line (`crate::vram::target_percent`).
+///
+/// ReVIctory #48 (61845ab): there it was a fixed 90 %, above the policy's line
+/// (85 % by default), so the windows' bytes made the policy let go of textures
+/// the title was drawing with (117 to 176 a five-second look at 2560x1440 with
+/// 3,072 MB of windows, 38 to 47 with the share under the line). Here it was a
+/// fixed 80 %, which is what the default line gives; the share now follows
+/// `VICTORY_VRAM_TARGET_PERCENT` when that is set.
+fn window_mapped_share() -> u64 {
+    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| mapped_share_for(crate::vram::target_percent()))
+}
+
+/// The windows' share for the residency policy's line at `target` percent:
+/// five points under it, at most 90.
+fn mapped_share_for(target: u64) -> u64 {
+    target.saturating_sub(5).clamp(10, 90)
+}
+
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -616,7 +637,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_mapped_share()
     {
         return None;
     }
@@ -8643,5 +8664,18 @@ mod held_tests {
         assert_eq!(lent(), before, "looked up again, not lent");
         let_go_held();
         crate::list::thin::translate_here(false);
+    }
+}
+#[cfg(test)]
+mod mapped_share_tests {
+    use super::mapped_share_for;
+
+    #[test]
+    fn the_windows_stop_under_the_texture_line() {
+        assert_eq!(mapped_share_for(85), 80);
+        assert_eq!(mapped_share_for(70), 65);
+        // Never above 90, never under 10.
+        assert_eq!(mapped_share_for(97), 90);
+        assert_eq!(mapped_share_for(12), 10);
     }
 }
