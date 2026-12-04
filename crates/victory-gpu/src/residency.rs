@@ -57,10 +57,10 @@ pub(crate) fn free_and_line() -> (u64, u64) {
     (FREE.load(Ordering::Relaxed), trim::LINE.load(Ordering::Relaxed))
 }
 
-/// For `crate::hitch`: `VICTORY_TRIM_MODE` as taken.
+/// For `crate::hitch`: `VICTORY_TRIM_MODE` as taken (", whole off": `VICTORY_TRIM_WHOLE=0`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn trim_mode() -> &'static str {
-    trim::mode().name()
+    trim::mode().label(trim::whole_on())
 }
 
 /// The PC's free physical memory now, bytes (0 if it cannot be read).
@@ -322,7 +322,37 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 ///   quarter back ten seconds later are left alone 2-16 minutes as in `slices`.
 ///   `VICTORY_TRIM_FILES_IMAGES=0`: file views only. With free memory still under half the
 ///   line after it, the whole process is emptied as in `last`. One line per trim: "the trim
-///   of file views and images (VICTORY_TRIM_MODE=files) ...". Not measured in the game yet.
+///   of file views and images (VICTORY_TRIM_MODE=files) ...". Measured on 2026-12-04 (RX 9070
+///   XT, 31.6 GB, play-20261204-061408): the first walk took 372 MB of file views and 44 MB of
+///   images out in 1,522 ms; the next four 0 MB of file views and 7 MB of images each in
+///   1,942-2,587 ms (some 500 calls), and the whole process was emptied after each anyway. So a
+///   walk that takes out under 64 MB of both together ([`FILES_LITTLE`]: far over the 7
+///   MB of a walk that finds nothing, far under the 416 MB of one that finds the files, and what
+///   a sweep of `slices` takes at its lightest) holds back the walks that would follow: they
+///   are skipped for 2 minutes, then 4, 8, 16 at most after each further one that takes out as
+///   little, and over again after one that takes out more ([`files_back_off`]); while
+///   they are skipped a trim is as in `last` (the whole process).
+///   One line when a back-off begins: "the trim of file views and images took out ... its
+///   walks are skipped for the next ... s"; a whole trim in its place says "the trim of file
+///   views and images was skipped".
+///
+/// `VICTORY_TRIM_WHOLE=0` (off unless set; 2026-12-04): in `last`, `gated`, `slices` and `files`
+/// `K32EmptyWorkingSet` is never called. Why: in play-20261204-070415 (76 minutes, `files`) the
+/// whole process was emptied 17 times, 1.5-3.7 s each, 22,454 -> 2,249 MB in the working set,
+/// leaving 1.2-2.8 GB free and the working set back at 12-20 GB within 40 s to 20 minutes, and
+/// the audio crackled: while `EmptyWorkingSet` runs it holds the working set's lock, every
+/// thread's page faults wait, and the title's audio thread runs dry. What stays: [`short`]'s
+/// smaller caches under the line (`last`, `files`), the walk of `files` (judged and rested after
+/// as a whole trim would be, also when free memory is still under half the line after it; its
+/// back-off then leaves nothing done in its place) and the slices; `gated` does nothing at all.
+/// No thread starts and no census is taken where only a whole trim would have run, so
+/// `crate::hitch` sees no trim there. One line at the start: "the whole-process trim: off
+/// (VICTORY_TRIM_WHOLE=0) ..." (or "on"); where a whole trim would have run, a warning (one a
+/// minute at most): "the whole-process trim would have run (... MB free, under ... MB) but is
+/// off ...", with the working set and how many of the looks (one a second) since the last such
+/// line found free memory under that mark. `VICTORY_TRIM_MODE=whole` is that trim and nothing
+/// else: it wins over `VICTORY_TRIM_WHOLE=0`, and says so (`VICTORY_TRIM=0` turns every trim off).
+/// TrustNo1/Darner leaves its whole-process trim off by default in the same way.
 ///
 /// # What Microsoft's reference says, and what it does not
 ///
@@ -398,6 +428,19 @@ mod trim {
                 Mode::Files => "files",
             }
         }
+
+        /// For `crate::hitch`: the name, and whether the whole-process trim is off (`whole`:
+        /// it is that trim, never off).
+        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+        pub(super) fn label(self, whole: bool) -> &'static str {
+            match (self, whole) {
+                (Mode::Last, false) => "last, whole off",
+                (Mode::Gated, false) => "gated, whole off",
+                (Mode::Slices, false) => "slices, whole off",
+                (Mode::Files, false) => "files, whole off",
+                _ => self.name(),
+            }
+        }
     }
 
     /// The mode `asked` for; anything else than `whole`, `gated`, `slices` and `files` is `last`.
@@ -409,6 +452,100 @@ mod trim {
             Some("whole") => Mode::Whole,
             _ => Mode::Last,
         }
+    }
+
+    /// Whether `K32EmptyWorkingSet` may be called in `mode` with `VICTORY_TRIM_WHOLE` as
+    /// `asked`: not with `0`, except in `whole`, which is that call and nothing else and so wins
+    /// over it (`VICTORY_TRIM=0` turns every trim off).
+    pub(super) fn whole_of(mode: Mode, asked: Option<&str>) -> bool {
+        mode == Mode::Whole || asked.map(str::trim) != Some("0")
+    }
+
+    /// [`whole_of`] for this run.
+    pub(super) fn whole_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| whole_of(mode(), std::env::var("VICTORY_TRIM_WHOLE").ok().as_deref()))
+    }
+
+    /// One line, at the first look, saying whether the whole-process trim may run.
+    fn say_whole(mode: Mode) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if SAID.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if whole_on() {
+            let asked_off = std::env::var("VICTORY_TRIM_WHOLE").is_ok_and(|v| v.trim() == "0");
+            tracing::info!(
+                target: "victory_gpu::memory",
+                "the whole-process trim: on (VICTORY_TRIM_WHOLE=0: off), VICTORY_TRIM_MODE={}{}",
+                mode.name(),
+                if asked_off {
+                    ": VICTORY_TRIM_MODE=whole wins over VICTORY_TRIM_WHOLE=0, being that trim and nothing else \
+                     (VICTORY_TRIM=0: no trim at all)"
+                } else {
+                    ""
+                }
+            );
+            return;
+        }
+        tracing::info!(
+            target: "victory_gpu::memory",
+            "the whole-process trim: off (VICTORY_TRIM_WHOLE=0): K32EmptyWorkingSet is never called; VICTORY_TRIM_MODE={}: {}; \
+             where it would have run a line says so (one a minute at most)",
+            mode.name(),
+            match mode {
+                Mode::Last => "under the line fewer spare staging blocks, scratch chunks and batch buffers are kept, nothing more",
+                Mode::Files => {
+                    "under the line fewer spare staging blocks, scratch chunks and batch buffers are kept, and under half \
+                     of it file views and images are taken out of the working set"
+                }
+                Mode::Slices => "the slices only",
+                Mode::Gated | Mode::Whole => "nothing is done",
+            }
+        );
+    }
+
+    /// `VICTORY_TRIM_WHOLE=0`: looks (one a second) that found free memory under where the
+    /// whole process would be emptied, since the last line of [`would_have`]; and when that
+    /// line was written (coarse ms; 0: none yet).
+    static WOULD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// `VICTORY_TRIM_WHOLE=0`: whether a line saying a whole trim would have run is due at
+    /// `now`, the last written at `last` (0: none yet): one a minute at most.
+    pub(super) fn would_due(now: u64, last: u64) -> bool {
+        last == 0 || now.saturating_sub(last) >= 60_000
+    }
+
+    /// `VICTORY_TRIM_WHOLE=0`: the whole process would have been emptied now, with `physical`
+    /// bytes free, under `under`; `skipped`: `files`, its walk skipped (that many ms more).
+    fn would_have(physical: u64, under: u64, mode: Mode, skipped: Option<u64>) {
+        let now = crate::host::coarse_ms().max(1);
+        let last = WOULD[1].load(Ordering::Relaxed);
+        if !would_due(now, last) || WOULD[1].compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let looks = WOULD[0].swap(0, Ordering::Relaxed);
+        tracing::warn!(
+            target: "victory_gpu::memory",
+            "the whole-process trim would have run ({} MB free, under {} MB) but is off (VICTORY_TRIM_WHOLE=0): working set \
+             {} MB; free memory under {} MB at {looks} looks (one a second) {}; VICTORY_TRIM_MODE={}{}; one such line a \
+             minute at most",
+            physical / MIB,
+            under / MIB,
+            working_set() / MIB,
+            under / MIB,
+            if last == 0 { "since the start".to_string() } else { format!("in the {} s since the last line of this kind", (now - last) / 1000) },
+            mode.name(),
+            match skipped {
+                Some(left) => format!(
+                    "; the trim of file views and images skipped ({} s of its back-off of {} s left)",
+                    left.div_ceil(1000),
+                    FILES_BACK[1].load(Ordering::Relaxed) / 1000
+                ),
+                None if mode == Mode::Files => "; after the trim of file views and images".to_string(),
+                None => String::new(),
+            }
+        );
     }
 
     /// `last`: whether the PC's memory counts as short with `physical` bytes free and the line
@@ -425,6 +562,38 @@ mod trim {
         let rest = rest(gave);
         if physical < line / 4 { rest } else { (rest << strikes.min(4)).min(480_000) }
     }
+
+    /// `files`: a walk that took less than this out of the working set (file views and images
+    /// together) took out little, and the next walks are skipped for a while ([`files_back_off`]).
+    pub(super) const FILES_LITTLE: u64 = 64 * MIB;
+    /// `files`: the first back-off after a walk that took out little, and the longest, ms.
+    const FILES_BACK_FIRST: u64 = 120_000;
+    const FILES_BACK_MOST: u64 = 960_000;
+
+    /// `files`: how long the walks of file views and images are skipped after one that took
+    /// `taken` bytes out of the working set, when the back-off before it was `was` ms (0: none):
+    /// none after one that took out [`FILES_LITTLE`] or more; else 2 minutes, then twice the
+    /// last each time (4, 8, 16 minutes at most).
+    pub(super) fn files_back_off(taken: u64, was: u64) -> u64 {
+        if taken >= FILES_LITTLE {
+            0
+        } else if was == 0 {
+            FILES_BACK_FIRST
+        } else {
+            was.saturating_mul(2).clamp(FILES_BACK_FIRST, FILES_BACK_MOST)
+        }
+    }
+
+    /// `files`: at `now`, with the last walk ended at `ended` and a back-off of `back_off` ms
+    /// after it: `None`: a walk may run; `Some(ms)`: it is skipped, for that many ms more.
+    pub(super) fn files_skip(now: u64, ended: u64, back_off: u64) -> Option<u64> {
+        let left = ended.saturating_add(back_off).saturating_sub(now);
+        (back_off != 0 && left != 0).then_some(left)
+    }
+
+    /// `files`: when the last walk ended (coarse ms) and the back-off after it (ms; 0: none).
+    /// Written by the trim's thread only (one at a time, [`BUSY`]).
+    static FILES_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
     pub(super) fn mode() -> Mode {
         static MODE: OnceLock<Mode> = OnceLock::new();
@@ -603,6 +772,8 @@ mod trim {
         let Some(line) = asked(total) else { return };
         LINE.store(line, Ordering::Relaxed);
         let mode = mode();
+        say_whole(mode);
+        let whole = whole_on();
         let gave = LAST[1].load(Ordering::Relaxed);
         // Under what the whole process is emptied, and how long after the last time.
         let (under, rest) = match mode {
@@ -619,10 +790,17 @@ mod trim {
                         line / MIB,
                         if !short {
                             "the spare things are kept as usual again"
+                        } else if mode == Mode::Files && !whole {
+                            "fewer spare staging blocks, scratch chunks and batch buffers are kept; under half the line file views \
+                             and images are taken out of the working set (VICTORY_TRIM_MODE=files), never the whole process \
+                             (VICTORY_TRIM_WHOLE=0)"
                         } else if mode == Mode::Files {
                             "fewer spare staging blocks, scratch chunks and batch buffers are kept; under half the line file views \
                              and images are taken out of the working set (VICTORY_TRIM_MODE=files), the whole process only if that \
                              is not enough"
+                        } else if !whole {
+                            "fewer spare staging blocks, scratch chunks and batch buffers are kept; the whole process is never emptied \
+                             (VICTORY_TRIM_WHOLE=0)"
                         } else {
                             "fewer spare staging blocks, scratch chunks and batch buffers are kept; the whole process is emptied only under half the line"
                         }
@@ -640,15 +818,31 @@ mod trim {
         if physical >= under {
             return;
         }
+        if !whole {
+            WOULD[0].fetch_add(1, Ordering::Relaxed);
+        }
         let now = crate::host::coarse_ms();
         let last = LAST[0].load(Ordering::Relaxed);
         if last != 0 && now.saturating_sub(last) < rest {
             return;
         }
+        // `files`: the walk, unless one lately took out little (then as `last`).
+        let skipped = if mode == Mode::Files {
+            files_skip(now, FILES_BACK[0].load(Ordering::Relaxed), FILES_BACK[1].load(Ordering::Relaxed))
+        } else {
+            None
+        };
+        // `VICTORY_TRIM_WHOLE=0`: nothing but the walk of `files` is done here (no thread, no
+        // census, nothing for `crate::hitch` to see), and a line says a whole trim would have run.
+        if !whole && (mode != Mode::Files || skipped.is_some()) {
+            would_have(physical, under, mode, skipped);
+            return;
+        }
         if BUSY.swap(true, Ordering::Relaxed) {
             return;
         }
-        let spawned = std::thread::Builder::new().name("victory-trim".into()).spawn(move || empty(physical, under, mode));
+        let spawned =
+            std::thread::Builder::new().name("victory-trim".into()).spawn(move || empty(physical, under, mode, skipped));
         if spawned.is_err() {
             BUSY.store(false, Ordering::Relaxed);
         }
@@ -866,8 +1060,9 @@ mod trim {
     }
 
     /// A trim, on a thread of its own: with `physical` bytes free, under `line` (`last` and
-    /// `files`: half the trim's line).
-    fn empty(physical: u64, line: u64, mode: Mode) {
+    /// `files`: half the trim's line). `skipped`: `files`, the walk of file views and images is
+    /// skipped (backing off for that many ms more).
+    fn empty(physical: u64, line: u64, mode: Mode, skipped: Option<u64>) {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         if matches!(mode, Mode::Gated | Mode::Last | Mode::Files) {
             // SAFETY: this thread's own priority.
@@ -875,15 +1070,20 @@ mod trim {
         }
         // What is there to take (a second or so; `VICTORY_TRIM_CENSUS=0`: not looked at).
         let before = census_on().then(census_before);
-        if mode == Mode::Files && files(physical, line, before.as_ref()) {
+        if mode == Mode::Files && skipped.is_none() && files(physical, line, before.as_ref()) {
             return;
         }
-        whole(physical, line, mode, before);
+        if !whole_on() {
+            // Not reached: `look` and `files` see to it. Never left busy all the same.
+            BUSY.store(false, Ordering::Relaxed);
+            return;
+        }
+        whole(physical, line, mode, before, skipped);
     }
 
     /// The whole process's working set is emptied, and ten seconds later it is seen how much
-    /// of it was back.
-    fn whole(physical: u64, line: u64, mode: Mode, before: Option<Census>) {
+    /// of it was back. `skipped`: `files`, its walk was skipped (backing off that many ms more).
+    fn whole(physical: u64, line: u64, mode: Mode, before: Option<Census>, skipped: Option<u64>) {
         use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let (set, began) = (working_set(), std::time::Instant::now());
@@ -898,13 +1098,22 @@ mod trim {
         tracing::warn!(
             target: "victory_gpu::memory",
             "the PC ran short of memory ({} MB free, under the line of {} MB): the process's memory it does not touch \
-             was handed back in {took} ms (VICTORY_TRIM=0: not done): {} -> {} MB in the working set, {} MB free now{}",
+             was handed back in {took} ms (VICTORY_TRIM=0: not done): {} -> {} MB in the working set, {} MB free now{}{}",
             physical / MIB,
             line / MIB,
             set / MIB,
             after / MIB,
             free / MIB,
-            if ok { "" } else { "; Windows refused" }
+            if ok { "" } else { "; Windows refused" },
+            match skipped {
+                Some(left) => format!(
+                    "; the trim of file views and images was skipped (a walk lately took out under {} MB; {} s of its back-off of {} s left)",
+                    FILES_LITTLE / MIB,
+                    left.div_ceil(1000),
+                    FILES_BACK[1].load(Ordering::Relaxed) / 1000
+                ),
+                None => String::new(),
+            }
         );
         LAST[1].store(gave, Ordering::Relaxed);
         LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
@@ -960,6 +1169,28 @@ mod trim {
         let (free, is) = (super::physical_free(), pc());
         let taken = trim.taken[0] + trim.taken[1];
         RELEASED.fetch_add(taken, Ordering::Relaxed);
+        // Little taken out: the next walks are skipped for a while (see `files_back_off`).
+        let back_off = files_back_off(taken, FILES_BACK[1].load(Ordering::Relaxed));
+        FILES_BACK[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+        FILES_BACK[1].store(back_off, Ordering::Relaxed);
+        if back_off != 0 {
+            tracing::info!(
+                target: "victory_gpu::memory",
+                "the trim of file views and images took out {} MB (under {} MB) in {} ms: its walks are skipped for the next \
+                 {} s (twice as long after each walk that takes out as little, {} s at most; over again after one that takes \
+                 out more); meanwhile, under half the line, {}",
+                taken / MIB,
+                FILES_LITTLE / MIB,
+                trim.took_ms,
+                back_off / 1000,
+                FILES_BACK_MOST / 1000,
+                if whole_on() {
+                    "the whole process is emptied as in VICTORY_TRIM_MODE=last"
+                } else {
+                    "nothing more is done (VICTORY_TRIM_WHOLE=0: the whole process is never emptied)"
+                }
+            );
+        }
         let gave = free.saturating_sub(physical);
         let mb = |bytes: u64| bytes / MIB;
         let lists = match (was, is) {
@@ -972,7 +1203,7 @@ mod trim {
             "the trim of file views and images (VICTORY_TRIM_MODE=files) with {} MB free (under half the line, {} MB): \
              {} MB of file views and {} taken out of the working set in {} ms ({} calls, the longest {:.2} ms; left in it: \
              {} MB of code, {} MB written or in views that can be written, {} MB locked or other, {} MB in pieces of \
-             4 MB left alone as hot ({} held)); {} -> {} MB free at once; {lists}",
+             4 MB left alone as hot ({} held)); {} -> {} MB free at once; {lists}; {}",
             mb(physical),
             mb(under),
             mb(trim.taken[0]),
@@ -987,14 +1218,20 @@ mod trim {
             hot.held(now),
             mb(physical),
             mb(free),
+            if back_off == 0 { "the next walk not held back".to_string() } else { format!("the next walks skipped for {} s", back_off / 1000) },
         );
-        if free < under {
+        let still = free < under;
+        if still && whole_on() {
             *FILES_HOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(hot);
             tracing::info!(
                 target: "victory_gpu::memory",
                 "{what}; still under half the line: the whole process is emptied after all (what came back is not judged)"
             );
             return false;
+        }
+        if still {
+            // `VICTORY_TRIM_WHOLE=0`: this walk stands for the trim, judged and rested after as one.
+            would_have(free, under, Mode::Files, None);
         }
         LAST[1].store(gave, Ordering::Relaxed);
         LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
@@ -1008,13 +1245,14 @@ mod trim {
         tracing::info!(
             target: "victory_gpu::memory",
             "{what}; ten seconds later {} MB free, back in the working set {} MB of the file views ({}%) and {} MB of the \
-             images ({}%), {newly} pieces of 4 MB newly hot; {strikes} undone in a row, the next no sooner than {} s after it",
+             images ({}%), {newly} pieces of 4 MB newly hot; {strikes} undone in a row, the next no sooner than {} s after it{}",
             mb(later),
             mb(back[0]),
             back[0] * 100 / trim.taken[0].max(1),
             mb(back[1]),
             back[1] * 100 / trim.taken[1].max(1),
-            rest_last(gave, strikes, later, under * 2) / 1000
+            rest_last(gave, strikes, later, under * 2) / 1000,
+            if still { "; still under half the line after it, and the whole process is not emptied (VICTORY_TRIM_WHOLE=0)" } else { "" }
         );
         *FILES_HOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(hot);
         if let Some(before) = before {
@@ -1806,6 +2044,53 @@ mod tests {
         assert_eq!(rest_last(GIB, 9, 1500 * MIB, line), 480_000);
         assert_eq!(rest_last(100 * MIB, 1, 1500 * MIB, line), 240_000);
         assert_eq!(rest_last(GIB, 4, 700 * MIB, line), 30_000);
+    }
+
+    #[test]
+    fn a_files_walk_that_took_out_little_holds_back_the_next_twice_as_long_each_time() {
+        use super::trim::{FILES_LITTLE, files_back_off, files_skip};
+        // play-20261204-061408: 372 MB of file views and 44 of images, then 0 and 7 four times.
+        assert_eq!(files_back_off(416 * MIB, 0), 0);
+        let mut back = 0;
+        for minutes in [2, 4, 8, 16, 16] {
+            back = files_back_off(7 * MIB, back);
+            assert_eq!(back, minutes * 60_000);
+        }
+        // One that takes out enough ends it; the next little one begins at 2 minutes again.
+        assert_eq!(files_back_off(416 * MIB, back), 0);
+        assert_eq!(files_back_off(0, 0), 120_000);
+        // The line itself counts as a lot; just under it as little.
+        assert_eq!(files_back_off(FILES_LITTLE, 480_000), 0);
+        assert_eq!(files_back_off(FILES_LITTLE - 1, 480_000), 960_000);
+        // No back-off: always due; a back-off: skipped until it is over, with how long is left.
+        assert_eq!(files_skip(5_000, 1_000, 0), None);
+        assert_eq!(files_skip(1_000, 1_000, 120_000), Some(120_000));
+        assert_eq!(files_skip(100_000, 1_000, 120_000), Some(21_000));
+        assert_eq!(files_skip(120_999, 1_000, 120_000), Some(1));
+        assert_eq!(files_skip(121_000, 1_000, 120_000), None);
+        assert_eq!(files_skip(u64::MAX, u64::MAX, 960_000), None);
+    }
+
+    #[test]
+    fn trim_whole_0_turns_the_whole_process_trim_off_except_in_whole_mode() {
+        use super::trim::{Mode, whole_of, would_due};
+        for mode in [Mode::Last, Mode::Gated, Mode::Slices, Mode::Files] {
+            assert!(whole_of(mode, None));
+            assert!(whole_of(mode, Some("1")));
+            assert!(whole_of(mode, Some("")));
+            assert!(!whole_of(mode, Some("0")));
+            assert!(!whole_of(mode, Some(" 0 ")));
+            assert_eq!(mode.label(true), mode.name());
+            assert_eq!(mode.label(false), format!("{}, whole off", mode.name()));
+        }
+        // `whole` is that trim and nothing else: it wins.
+        assert!(whole_of(Mode::Whole, Some("0")));
+        assert_eq!(Mode::Whole.label(false), "whole");
+        // Where it would have run: a line at the first time, then one a minute at most.
+        assert!(would_due(5_000, 0));
+        assert!(!would_due(64_999, 5_000));
+        assert!(would_due(65_000, 5_000));
+        assert!(!would_due(1_000, 5_000));
     }
 
     #[test]
