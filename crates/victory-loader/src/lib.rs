@@ -40,6 +40,7 @@ mod minidump;
 #[cfg(test)]
 pub(crate) static LOADER_LOCK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub mod prepare;
+pub mod postfx;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;

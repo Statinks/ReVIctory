@@ -100,11 +100,12 @@ pub(super) struct Choices {
     pub extra: String,
 }
 
-pub(super) const PROFILES: [(&str, &str); 4] = [
+pub(super) const PROFILES: [(&str, &str); 5] = [
     ("off", "Game's own upscaler"),
     ("quality", "FSR Quality (1440p to 4K)"),
     ("balanced", "FSR Balanced (1270p to 4K)"),
     ("performance", "FSR Performance (1080p to 4K)"),
+    ("ultra-performance", "FSR Ultra Performance (720p to 4K)"),
 ];
 pub(super) const CAPS: [(&str, &str); 4] =
     [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];

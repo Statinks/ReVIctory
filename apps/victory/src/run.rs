@@ -242,18 +242,31 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
+    let title_data_dir = cfg.data_subdir(&format!("{:08X}", title.id))?;
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    // The save profile (VICTORY_SAVE_PROFILE; empty or "Default": the
+    // saves folder as before).
+    let raw_profile = std::env::var("VICTORY_SAVE_PROFILE").unwrap_or_default();
+    let save_profile = victory_hle::profiles::display_name(&raw_profile);
+    let saves_dir = victory_hle::profiles::saves_dir_for(&title_data_dir, &raw_profile);
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
         storage.display(),
         title.storage_bytes >> 20
     );
+    println!("save profile   {} ({})", save_profile, saves_dir.display());
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
-    victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
+    victory_hle::runtime::set_title(victory_hle::runtime::Title {
+        storage,
+        saves_dir,
+        save_profile: save_profile.clone(),
+        ..title
+    });
+    victory_hle::modules::xuser::configure_active(&title_data_dir, &save_profile);
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
@@ -450,6 +463,10 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet; the
         // hook is a function of ours of that signature.
         unsafe { victory_loader::settings_hook::apply_asked(image.base(), size, hook as usize) };
+        // Live Vignette and Depth of Field toggles (VICTORY_VIGNETTE,
+        // VICTORY_DOF, and the F1 menu's Display tab; on by default).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::install_postfx(image.base(), size) };
     }
     // The Cheats tab needs a call-in on the threads with the game's task
     // queues (VICTORY_TITLE_QUEUE_HOOK, on unless 0): its task-queue

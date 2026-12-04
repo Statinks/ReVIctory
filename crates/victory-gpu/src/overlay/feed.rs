@@ -193,15 +193,31 @@ pub enum Cheat {
     WantedUp,
     /// One star less.
     WantedDown,
+    /// Keep wanted level at zero on the game's update.
+    NeverWanted(bool),
     /// The player's vehicle repaired.
     RepairVehicle,
+    /// Keep the player's current vehicle repaired on the game's update.
+    VehicleGodMode(bool),
+    /// Flip the player's current vehicle upright.
+    FlipVehicle,
+    /// Delete the player's current (or last spawned) vehicle.
+    DeleteVehicle,
+    /// Warp the player into the driver seat of the last spawned vehicle.
+    WarpIntoLastVehicle,
     /// The next weather.
     NextWeather,
-    /// The clock moved on to this hour (0-23), as the game skips time.
+    /// Set weather immediately by table index, optionally locking it.
+    SetWeather { index: u32, lock: bool },
+    /// The clock moved on to this hour (0-23) and minute (0-59).
     SetHour(u8),
-    /// One of the game's own cheat vehicles spawned in front of the player:
-    /// the index in [`CHEAT_VEHICLES`].
-    SpawnVehicle(u8),
+    /// Set exact clock time (hour, minute).
+    SetTime { hour: u8, minute: u8 },
+    /// Pause or resume the in-game clock.
+    FreezeTime(bool),
+    /// Spawn a vehicle by its 64-bit model hash, optionally warping the
+    /// player straight into the driver seat.
+    SpawnVehicle { hash: u64, warp_in: bool },
     /// Cash added to the player's inventory by the game's own reward path.
     AddCash,
     /// God mode turned on (`true`) or off: the player's health refilled on
@@ -250,26 +266,95 @@ pub enum Cheat {
     /// Experimental: a candidate per-frame native (`+0x3cce090`) called
     /// each frame, to compare live with [`Cheat::NoIdleCam`].
     IdleByte(bool),
+    /// Stream (if needed) and equip a clothing item or full outfit live.
+    EquipClothing { hash: u32, is_outfit: bool },
+    /// Remove a clothing item or outfit from the player ped.
+    RemoveClothing { hash: u32, is_outfit: bool },
+    /// Refresh live vehicle, weather, and character clothing catalogs.
+    RefreshCatalogs,
 }
 
-/// The game's cheat vehicles the Cheats tab spawns: the number of the
-/// game's dormant cheat (7-15; 12 spawns the same model as 7 and is left
-/// out) and what the menu calls it. The model names are not in the game's
-/// code (64-bit model hashes only, `victory_hle::title_cheats`).
+/// A vehicle discovered live from the game's vehicle metadata store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VehicleEntry {
+    pub hash: u64,
+    pub name: String,
+    pub make: String,
+    pub class_name: String,
+}
+
+impl VehicleEntry {
+    /// Display label used in the dropdown (`"Vapid Dominator"` or `"Dominator"`).
+    pub fn display_label(&self) -> String {
+        if self.make.is_empty() || self.name.to_ascii_lowercase().starts_with(&self.make.to_ascii_lowercase()) {
+            self.name.clone()
+        } else {
+            format!("{} {}", self.make, self.name)
+        }
+    }
+}
+
+/// A weather type discovered live from `g_pWeatherTypeTable`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeatherEntry {
+    pub index: u32,
+    pub hash: u32,
+    pub name: String,
+}
+
+/// Live weather catalog + current active weather indices.
+#[derive(Clone, Debug, Default)]
+pub struct WeatherCatalog {
+    pub entries: Vec<WeatherEntry>,
+    pub current_from: u32,
+    pub current_to: u32,
+    pub locked: bool,
+}
+
+/// A clothing item or full outfit discovered live for the current character.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClothingEntry {
+    pub hash: u32,
+    pub name: String,
+    pub category: String,
+    pub category_hash: u32,
+    pub is_outfit: bool,
+}
+
+/// Live wardrobe catalog for the active player character.
+#[derive(Clone, Debug, Default)]
+pub struct ClothingCatalog {
+    pub bucket: u8,
+    pub character_label: String,
+    pub outfits: Vec<ClothingEntry>,
+    pub items: Vec<ClothingEntry>,
+    pub categories: Vec<String>,
+}
+
+/// Fallback cheat vehicle hashes (used if the live vehicle metadata store has
+/// not finished loading yet).
 pub const CHEAT_VEHICLES: [(u8, &str); 8] =
-    [(7, "No. 7"), (8, "No. 8"), (9, "No. 9"), (10, "No. 10"), (11, "No. 11"), (13, "No. 13"), (14, "No. 14"), (15, "No. 15")];
+    [(7, "Cheat #7"), (8, "Cheat #8"), (9, "Cheat #9"), (10, "Cheat #10"), (11, "Cheat #11"), (13, "Cheat #13"), (14, "Cheat #14"), (15, "Cheat #15")];
 
 impl Cheat {
-    /// Each kind of cheat once (a time of day stands for all hours).
-    pub const ALL: [Cheat; 24] = [
+    /// Each kind of cheat once (parameterized variants carry default values).
+    pub const ALL: [Cheat; 35] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
         Cheat::WantedDown,
+        Cheat::NeverWanted(false),
         Cheat::RepairVehicle,
+        Cheat::VehicleGodMode(false),
+        Cheat::FlipVehicle,
+        Cheat::DeleteVehicle,
+        Cheat::WarpIntoLastVehicle,
         Cheat::NextWeather,
+        Cheat::SetWeather { index: 0, lock: false },
         Cheat::SetHour(0),
-        Cheat::SpawnVehicle(0),
+        Cheat::SetTime { hour: 0, minute: 0 },
+        Cheat::FreezeTime(false),
+        Cheat::SpawnVehicle { hash: 0, warp_in: false },
         Cheat::AddCash,
         Cheat::GodMode(false),
         Cheat::NativeClock(0),
@@ -286,67 +371,22 @@ impl Cheat {
         Cheat::CamRead,
         Cheat::NoIdleCam(false),
         Cheat::IdleByte(false),
+        Cheat::EquipClothing { hash: 0, is_outfit: false },
+        Cheat::RemoveClothing { hash: 0, is_outfit: false },
+        Cheat::RefreshCatalogs,
     ];
-
-    /// A number for passing through the game's task queue: the kind in the
-    /// low byte, its value (an hour, a vehicle, on or off) above it.
-    pub fn code(self) -> u32 {
-        match self {
-            Cheat::Heal => 0,
-            Cheat::ClearWanted => 1,
-            Cheat::WantedUp => 2,
-            Cheat::WantedDown => 3,
-            Cheat::RepairVehicle => 4,
-            Cheat::NextWeather => 5,
-            Cheat::SetHour(h) => 6 | u32::from(h % 24) << 8,
-            Cheat::SpawnVehicle(i) => 7 | u32::from(i) << 8,
-            Cheat::AddCash => 8,
-            Cheat::GodMode(on) => 9 | u32::from(on) << 8,
-            Cheat::NativeClock(h) => 10 | u32::from(h % 24) << 8,
-            Cheat::SaveSpot => 11,
-            Cheat::GoToSpot => 12,
-            Cheat::GoToNamedSpot(i) => 13 | u32::from(i) << 8,
-            Cheat::SaveNamedSpot => 14,
-            Cheat::FreezeClock(on) => 15 | u32::from(on) << 8,
-            Cheat::WeatherClear(on) => 16 | u32::from(on) << 8,
-            Cheat::NoTraffic(on) => 17 | u32::from(on) << 8,
-            Cheat::Invincible(on) => 18 | u32::from(on) << 8,
-            Cheat::WeatherType(i) => 19 | u32::from(i) << 8,
-            Cheat::CamTurn(h, p) => 20 | ((h.clamp(-180, 180) + 180) as u32) << 8 | ((i16::from(p).clamp(-90, 90) + 90) as u32) << 17,
-            Cheat::CamRead => 21,
-            Cheat::NoIdleCam(on) => 22 | u32::from(on) << 8,
-            Cheat::IdleByte(on) => 23 | u32::from(on) << 8,
-        }
-    }
-
-    pub fn from_code(code: u32) -> Option<Cheat> {
-        match code & 0xff {
-            6 => Some(Cheat::SetHour(((code >> 8) % 24) as u8)),
-            7 => ((code >> 8) < CHEAT_VEHICLES.len() as u32).then_some(Cheat::SpawnVehicle((code >> 8) as u8)),
-            9 if code >> 8 <= 1 => Some(Cheat::GodMode(code >> 8 == 1)),
-            10 => Some(Cheat::NativeClock(((code >> 8) % 24) as u8)),
-            13 if code >> 8 <= 0xff => Some(Cheat::GoToNamedSpot((code >> 8) as u8)),
-            15 if code >> 8 <= 1 => Some(Cheat::FreezeClock(code >> 8 == 1)),
-            16 if code >> 8 <= 1 => Some(Cheat::WeatherClear(code >> 8 == 1)),
-            17 if code >> 8 <= 1 => Some(Cheat::NoTraffic(code >> 8 == 1)),
-            18 if code >> 8 <= 1 => Some(Cheat::Invincible(code >> 8 == 1)),
-            19 if code >> 8 <= 0xff => Some(Cheat::WeatherType((code >> 8) as u8)),
-            22 if code >> 8 <= 1 => Some(Cheat::NoIdleCam(code >> 8 == 1)),
-            23 if code >> 8 <= 1 => Some(Cheat::IdleByte(code >> 8 == 1)),
-            20 if (code >> 8 & 0x1ff) <= 360 && code >> 17 <= 180 => {
-                Some(Cheat::CamTurn((code >> 8 & 0x1ff) as i16 - 180, ((code >> 17) as i16 - 90) as i8))
-            }
-            kind if code >> 8 == 0 => Cheat::ALL.get(kind as usize).copied().filter(|c| !c.has_value()),
-            _ => None,
-        }
-    }
 
     /// The cheat without its value (what availability and outcomes are
     /// kept by).
     pub fn kind(self) -> Cheat {
         match self {
+            Cheat::NeverWanted(_) => Cheat::NeverWanted(false),
+            Cheat::VehicleGodMode(_) => Cheat::VehicleGodMode(false),
+            Cheat::SetWeather { .. } => Cheat::SetWeather { index: 0, lock: false },
             Cheat::SetHour(_) => Cheat::SetHour(0),
-            Cheat::SpawnVehicle(_) => Cheat::SpawnVehicle(0),
+            Cheat::SetTime { .. } => Cheat::SetTime { hour: 0, minute: 0 },
+            Cheat::FreezeTime(_) => Cheat::FreezeTime(false),
+            Cheat::SpawnVehicle { .. } => Cheat::SpawnVehicle { hash: 0, warp_in: false },
             Cheat::GodMode(_) => Cheat::GodMode(false),
             Cheat::NativeClock(_) => Cheat::NativeClock(0),
             Cheat::GoToNamedSpot(_) => Cheat::GoToNamedSpot(0),
@@ -358,28 +398,16 @@ impl Cheat {
             Cheat::CamTurn(..) => Cheat::CamTurn(0, 0),
             Cheat::NoIdleCam(_) => Cheat::NoIdleCam(false),
             Cheat::IdleByte(_) => Cheat::IdleByte(false),
+            Cheat::EquipClothing { .. } => Cheat::EquipClothing { hash: 0, is_outfit: false },
+            Cheat::RemoveClothing { .. } => Cheat::RemoveClothing { hash: 0, is_outfit: false },
             c => c,
         }
     }
 
-    /// Whether the cheat carries a value (its code has bits above the kind).
-    fn has_value(self) -> bool {
-        matches!(
-            self,
-            Cheat::SetHour(_)
-                | Cheat::SpawnVehicle(_)
-                | Cheat::GodMode(_)
-                | Cheat::NativeClock(_)
-                | Cheat::GoToNamedSpot(_)
-                | Cheat::FreezeClock(_)
-                | Cheat::WeatherClear(_)
-                | Cheat::NoTraffic(_)
-                | Cheat::Invincible(_)
-                | Cheat::WeatherType(_)
-                | Cheat::CamTurn(..)
-                | Cheat::NoIdleCam(_)
-                | Cheat::IdleByte(_)
-        )
+    /// Index of `self.kind()` in [`Cheat::ALL`].
+    pub fn kind_index(self) -> usize {
+        let k = self.kind();
+        Cheat::ALL.iter().position(|&c| c == k).unwrap_or(0)
     }
 
     /// What the menu calls it.
@@ -389,10 +417,18 @@ impl Cheat {
             Cheat::ClearWanted => "Clear wanted level",
             Cheat::WantedUp => "Wanted level +1",
             Cheat::WantedDown => "Wanted level −1",
+            Cheat::NeverWanted(_) => "Never wanted",
             Cheat::RepairVehicle => "Repair vehicle",
+            Cheat::VehicleGodMode(_) => "Vehicle god mode",
+            Cheat::FlipVehicle => "Flip vehicle upright",
+            Cheat::DeleteVehicle => "Delete vehicle",
+            Cheat::WarpIntoLastVehicle => "Enter last vehicle",
             Cheat::NextWeather => "Next weather",
+            Cheat::SetWeather { .. } => "Set weather",
             Cheat::SetHour(_) => "Time of day",
-            Cheat::SpawnVehicle(_) => "Spawn a cheat vehicle",
+            Cheat::SetTime { .. } => "Set clock time",
+            Cheat::FreezeTime(_) => "Freeze time",
+            Cheat::SpawnVehicle { .. } => "Spawn vehicle",
             Cheat::AddCash => "Add cash",
             Cheat::GodMode(_) => "God mode",
             Cheat::NativeClock(_) => "Clock by script native",
@@ -409,6 +445,11 @@ impl Cheat {
             Cheat::CamRead => "Camera rotation",
             Cheat::NoIdleCam(_) => "No idle camera",
             Cheat::IdleByte(_) => "Idle byte (experimental)",
+            Cheat::EquipClothing { is_outfit: true, .. } => "Equip outfit",
+            Cheat::EquipClothing { is_outfit: false, .. } => "Equip clothing",
+            Cheat::RemoveClothing { is_outfit: true, .. } => "Remove outfit",
+            Cheat::RemoveClothing { is_outfit: false, .. } => "Remove clothing",
+            Cheat::RefreshCatalogs => "Refresh catalogs",
         }
     }
 
@@ -748,12 +789,13 @@ pub fn bench_spots() -> Vec<BenchSpot> {
     }
 }
 
-/// Which holds are on ([`Cheat::is_hold`]), one bit each by the kind.
-static HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Which holds are on ([`Cheat::is_hold`]), one bit each by the kind's
+/// index in [`Cheat::ALL`] (fewer than 64 kinds).
+static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A hold is on or off now (the HLE side made it so).
 pub fn set_held(cheat: Cheat, on: bool) {
-    let bit = 1u32 << (cheat.kind().code() & 31);
+    let bit = 1u64 << (cheat.kind_index() & 63);
     if on {
         HELD.fetch_or(bit, Relaxed);
     } else {
@@ -763,9 +805,8 @@ pub fn set_held(cheat: Cheat, on: bool) {
 
 /// Whether a hold is on.
 pub fn held(cheat: Cheat) -> bool {
-    HELD.load(Relaxed) & 1u32 << (cheat.kind().code() & 31) != 0
+    HELD.load(Relaxed) & 1u64 << (cheat.kind_index() & 63) != 0
 }
-
 
 /// What the HLE side said of each cheat (whether the game's functions are
 /// the ones expected), and what came of the ones asked for.
@@ -785,14 +826,31 @@ static CHEAT_PENDING: AtomicBool = AtomicBool::new(false);
 /// thread ([`title_thread_point`]).
 static CHEAT_THREAD_POINT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// Whether the HLE side wants [`title_thread_point`] even with no cheat
-/// waiting (god mode refills the health on the game's update while on).
+/// waiting (god mode / never wanted / vehicle god mode / catalog discovery).
 static CHEAT_TICKING: AtomicBool = AtomicBool::new(false);
-/// Whether god mode is on, as the HLE side last made it (what the menu's
-/// button shows).
+/// Live toggle states reported back by the HLE side.
 static GOD_MODE: AtomicBool = AtomicBool::new(false);
+static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
+static VEHICLE_GOD_MODE: AtomicBool = AtomicBool::new(false);
+static FREEZE_TIME: AtomicBool = AtomicBool::new(false);
+/// Live game catalogs discovered on the game thread.
+static VEHICLE_CATALOG: Mutex<Vec<VehicleEntry>> = Mutex::new(Vec::new());
+static WEATHER_CATALOG: Mutex<WeatherCatalog> = Mutex::new(WeatherCatalog {
+    entries: Vec::new(),
+    current_from: 0,
+    current_to: 0,
+    locked: false,
+});
+static CLOTHING_CATALOG: Mutex<ClothingCatalog> = Mutex::new(ClothingCatalog {
+    bucket: 0,
+    character_label: String::new(),
+    outfits: Vec::new(),
+    items: Vec::new(),
+    categories: Vec::new(),
+});
 /// At most this many cheats wait (more clicks while the game is busy are
 /// refused, not stacked).
-const CHEAT_QUEUE_MAX: usize = 4;
+const CHEAT_QUEUE_MAX: usize = 8;
 
 /// Sets what [`title_thread_point`] runs while a cheat waits.
 pub fn set_cheat_thread_point(f: fn()) {
@@ -813,6 +871,62 @@ pub fn set_god_mode(on: bool) {
 /// Whether god mode is on.
 pub fn god_mode() -> bool {
     GOD_MODE.load(Relaxed)
+}
+
+pub fn set_never_wanted(on: bool) {
+    NEVER_WANTED.store(on, Relaxed);
+}
+
+pub fn never_wanted() -> bool {
+    NEVER_WANTED.load(Relaxed)
+}
+
+pub fn set_vehicle_god_mode(on: bool) {
+    VEHICLE_GOD_MODE.store(on, Relaxed);
+}
+
+pub fn vehicle_god_mode() -> bool {
+    VEHICLE_GOD_MODE.load(Relaxed)
+}
+
+pub fn set_freeze_time(on: bool) {
+    FREEZE_TIME.store(on, Relaxed);
+}
+
+pub fn freeze_time() -> bool {
+    FREEZE_TIME.load(Relaxed)
+}
+
+/// Publishes the live vehicle list discovered from the game's metadata store.
+pub fn publish_vehicles(entries: Vec<VehicleEntry>) {
+    *VEHICLE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+}
+
+pub fn vehicles() -> Vec<VehicleEntry> {
+    VEHICLE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Publishes the live weather list and active indices.
+pub fn publish_weathers(entries: Vec<WeatherEntry>, current_from: u32, current_to: u32, locked: bool) {
+    *WEATHER_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = WeatherCatalog {
+        entries,
+        current_from,
+        current_to,
+        locked,
+    };
+}
+
+pub fn weathers() -> WeatherCatalog {
+    WEATHER_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Publishes the live outfits and clothing items for the current character.
+pub fn publish_clothing(catalog: ClothingCatalog) {
+    *CLOTHING_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = catalog;
+}
+
+pub fn clothing() -> ClothingCatalog {
+    CLOTHING_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Whether the Cheats tab is on (`VICTORY_CHEATS`, else the menu's saved
@@ -914,9 +1028,21 @@ pub(crate) fn title_settings() -> Option<TitleSettings> {
     TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The menu asks for these levels (name, value); a request not taken yet
-/// is replaced.
+/// The menu asks for these levels (name, value) and forces immediate apply on
+/// the title's next frame/input callback if the game's settings update is idle.
 pub fn request_title_settings(changes: Vec<(&'static str, u32)>) {
+    tracing::info!(?changes, "menu: the title's quality levels asked for (force apply enabled)");
+    *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(changes);
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    FORCE.store(true, Relaxed);
+    PENDING.store(true, Relaxed);
+    title_settings_outcome(Outcome::Waiting, "Applying on the game's next frame...".to_owned());
+}
+
+/// Asks for these levels without forcing them: the title's next settings
+/// update takes them (the draw-distance values the menu kept, asked for
+/// again at each start, `victory_hle::title_settings`).
+pub fn ask_title_settings(changes: Vec<(&'static str, u32)>) {
     tracing::info!(?changes, "menu: the title's quality levels asked for (applied by the title's next settings update)");
     *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(changes);
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -950,6 +1076,27 @@ pub fn title_settings_forced() -> bool {
 #[inline]
 pub fn title_settings_pending() -> bool {
     PENDING.load(Relaxed)
+}
+
+/// Callback notified when the live Vignette or Depth of Field switches change
+/// in the menu (`(vignette_on, dof_on)`).
+static POSTFX_CB: std::sync::OnceLock<fn(bool, bool)> = std::sync::OnceLock::new();
+
+/// Registers the PostFX live toggle callback and returns the initial
+/// `(vignette, dof)` states from `VICTORY_VIGNETTE` / `VICTORY_DOF` or
+/// `overlay.txt`.
+pub fn set_postfx_callback(cb: fn(bool, bool)) -> (bool, bool) {
+    let _ = POSTFX_CB.set(cb);
+    let state = (crate::live::VIGNETTE.get(), crate::live::DOF.get());
+    cb(state.0, state.1);
+    state
+}
+
+/// Notifies the registered PostFX callback of updated `(vignette, dof)` states.
+pub(crate) fn notify_postfx(vignette: bool, dof: bool) {
+    if let Some(cb) = POSTFX_CB.get() {
+        cb(vignette, dof);
+    }
 }
 
 /// The change asked for, once.
@@ -1061,9 +1208,12 @@ mod tests {
         assert_eq!(weather_index("am_misty_w"), Some(54));
     }
 
-    /// The new kinds through the queue's codes, and the holds' state.
+    /// The bench kinds keep their values apart from their kinds (the HLE
+    /// side passes the cheat itself through the game's queue, by a ticket),
+    /// and the holds' state.
     #[test]
-    fn the_bench_cheats_have_codes() {
+    fn the_bench_cheats_have_kinds() {
+        assert!(Cheat::ALL.len() < 64, "the holds' bits are by kind index");
         for c in [
             Cheat::GoToNamedSpot(0),
             Cheat::GoToNamedSpot(255),
@@ -1080,12 +1230,10 @@ mod tests {
             Cheat::NoIdleCam(true),
             Cheat::IdleByte(true),
         ] {
-            assert_eq!(Cheat::from_code(c.code()), Some(c));
+            assert_eq!(Cheat::ALL[c.kind_index()], c.kind());
         }
         assert_eq!(Cheat::GoToNamedSpot(9).kind(), Cheat::GoToNamedSpot(0));
         assert_eq!(Cheat::NoTraffic(true).kind(), Cheat::NoTraffic(false));
-        assert_eq!(Cheat::from_code(0x20f), None);
-        assert_eq!(Cheat::from_code(0x10e), None);
         assert!(Cheat::FreezeClock(true).is_hold() && !Cheat::SaveNamedSpot.is_hold());
         assert!(!held(Cheat::WeatherClear(false)));
         set_held(Cheat::WeatherClear(true), true);
@@ -1105,24 +1253,15 @@ mod tests {
     #[test]
     fn a_cheat_is_asked_for_once_and_only_when_it_can_be() {
         for (i, c) in Cheat::ALL.iter().enumerate() {
-            assert_eq!(Cheat::from_code(c.code()), Some(*c));
-            assert_eq!(c.code() as usize & 0xff, i);
+            assert_eq!(c.kind(), *c);
+            assert_eq!(c.kind_index(), i);
         }
-        assert_eq!(Cheat::from_code(99), None);
-        assert_eq!(Cheat::from_code(Cheat::SetHour(20).code()), Some(Cheat::SetHour(20)));
-        assert_eq!(Cheat::from_code(Cheat::SetHour(25).code()), Some(Cheat::SetHour(1)));
-        assert_eq!(Cheat::from_code(0x105), None);
         assert_eq!(Cheat::SetHour(7).kind(), Cheat::SetHour(0));
-        assert_eq!(Cheat::from_code(Cheat::SpawnVehicle(7).code()), Some(Cheat::SpawnVehicle(7)));
-        assert_eq!(Cheat::from_code(Cheat::SpawnVehicle(8).code()), None);
-        assert_eq!(Cheat::from_code(Cheat::GodMode(true).code()), Some(Cheat::GodMode(true)));
-        assert_eq!(Cheat::from_code(0x209), None);
-        assert_eq!(Cheat::from_code(0x108), None);
-        assert_eq!(Cheat::SpawnVehicle(3).kind(), Cheat::SpawnVehicle(0));
+        assert_eq!(Cheat::SpawnVehicle { hash: 0x1234, warp_in: true }.kind(), Cheat::SpawnVehicle { hash: 0, warp_in: false });
         assert_eq!(Cheat::GodMode(true).kind(), Cheat::GodMode(false));
-        assert_eq!(Cheat::from_code(Cheat::NativeClock(19).code()), Some(Cheat::NativeClock(19)));
+        assert_eq!(Cheat::SetWeather { index: 3, lock: true }.kind(), Cheat::SetWeather { index: 0, lock: false });
+        assert_eq!(Cheat::EquipClothing { hash: 42, is_outfit: true }.kind(), Cheat::EquipClothing { hash: 0, is_outfit: false });
         assert_eq!(Cheat::NativeClock(19).kind(), Cheat::NativeClock(0));
-        assert_eq!(Cheat::from_code(0x10b), None);
 
         crate::live::CHEATS.store(false);
         request_cheat(Cheat::Heal);
@@ -1135,7 +1274,7 @@ mod tests {
         assert!(last_outcome(Cheat::Heal).unwrap().1.starts_with("Not checked yet"));
 
         let mut each: Vec<_> = Cheat::ALL.iter().map(|c| (*c, Ok(()))).collect();
-        each[Cheat::NextWeather.code() as usize].1 = Err("Not available: another build.".to_owned());
+        each[Cheat::NextWeather.kind_index()].1 = Err("Not available: another build.".to_owned());
         publish_cheats(each);
         request_cheat(Cheat::NextWeather);
         assert!(!cheats_pending());
@@ -1160,13 +1299,35 @@ mod tests {
         assert_eq!(take_cheat_request(), Some(Cheat::SetHour(21)));
         assert_eq!(take_cheat_request(), None);
 
-        for c in [Cheat::Heal, Cheat::ClearWanted, Cheat::WantedUp, Cheat::WantedDown, Cheat::RepairVehicle] {
+        for c in [
+            Cheat::Heal,
+            Cheat::ClearWanted,
+            Cheat::WantedUp,
+            Cheat::WantedDown,
+            Cheat::NeverWanted(true),
+            Cheat::RepairVehicle,
+            Cheat::VehicleGodMode(true),
+            Cheat::FlipVehicle,
+            Cheat::DeleteVehicle,
+        ] {
             request_cheat(c);
         }
-        assert_eq!(last_outcome(Cheat::RepairVehicle).unwrap().0, Outcome::Refused);
+        assert_eq!(last_outcome(Cheat::DeleteVehicle).unwrap().0, Outcome::Refused);
         crate::live::CHEATS.store(false);
         drop_cheat_requests("Cheats were turned off.");
         assert!(!cheats_pending());
         assert_eq!(last_outcome(Cheat::WantedDown), Some((Outcome::Refused, "Cheats were turned off.".to_owned())));
+
+        // The Cheats tab draws with every cheat offered (here, in this test:
+        // the tab asks for the catalogs, which goes through the shared
+        // queue), the bench scene's rows among them.
+        crate::live::CHEATS.store(true);
+        let labels = super::super::ui::tests::cheats_tab_labels();
+        crate::live::CHEATS.store(false);
+        drop_cheat_requests("Cheats were turned off.");
+        assert!(!cheats_pending());
+        for row in ["God mode", "Spawn Vehicle", "SCRIPT NATIVES", "Clock by script native", "BENCH SCENE", "Freeze clock", "Hold clear weather", "No traffic or pedestrians", "Invincible, never wanted", "Save bench spot"] {
+            assert!(labels.iter().any(|l| l.contains(row)), "{row} not drawn: {labels:?}");
+        }
     }
 }
