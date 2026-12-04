@@ -656,7 +656,7 @@ fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let asked = std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-        if !crate::memcut!("BAR_CAP") {
+        if !crate::memcut_asked!("BAR_CAP") {
             return asked << 20;
         }
         let mb = capped_mapped_mb(asked, crate::host::dedicated_vram_mb());
@@ -672,7 +672,7 @@ fn window_mapped_most() -> u64 {
 }
 
 /// [`window_mapped_most`]'s `asked_mb` on a card of `vram_mb` (ReVIctory
-/// 5c47b6d, `VICTORY_MEMCUT_BAR_CAP`, on; `0`: as asked): none on 8 GB, at
+/// 5c47b6d, `VICTORY_MEMCUT_BAR_CAP`, off; `1`: on; off by default here, see `memcut_asked!`): none on 8 GB, at
 /// most 256 MB on 10, 384 on 12, 512 on 16, as asked on more or unknown.
 /// ReVIctory capped them so under its NVIDIA mode first, then on every card,
 /// so that windows the title stopped using do not hold the card's memory.

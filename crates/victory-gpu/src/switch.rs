@@ -47,6 +47,20 @@ macro_rules! toggled {
     }};
 }
 
+/// A piece of ReVIctory 5c47b6d (as [`memcut!`]) that is off unless
+/// `VICTORY_MEMCUT_<PIECE>` is `1`, read once: the pieces that undo what this
+/// PC measured it needs (POOL: the blocks made ahead against the device
+/// losses of runs n08/n11; BAR_CAP: the 2,048 MB of windows in card memory
+/// that took the worst frame from 162-202 ms to 62 in run 000024).
+#[macro_export]
+#[doc(hidden)]
+macro_rules! memcut_asked {
+    ($piece:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os(concat!("VICTORY_MEMCUT_", $piece)).is_some_and(|v| v == "1"))
+    }};
+}
+
 /// A piece of ReVIctory 5c47b6d ("memory/vram: cut Working Set by ~10 GiB,
 /// Private Commit by ~7.5 GiB, and add 8-12 GB VRAM tier scaling") and its
 /// follow-ups 208967f and 264c5f8, ported by hand: on unless

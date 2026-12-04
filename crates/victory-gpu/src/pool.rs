@@ -57,7 +57,7 @@ pub(crate) fn block() -> u64 {
 }
 
 /// Whether the pool keeps less and smaller (ReVIctory 5c47b6d,
-/// `VICTORY_MEMCUT_POOL`, on; `0`: as before): blocks of textures of 16 MiB
+/// `VICTORY_MEMCUT_POOL`, off; `1`: on; off by default here, see `memcut_asked!`): blocks of textures of 16 MiB
 /// unless set ([`block`]); 128 MiB of empty blocks kept while the card has
 /// room, where it was 4 GiB ([`SPARE_KEPT_CUT`]); a piece given back used
 /// again after half a second, where it was 2.5 ([`REST_CUT`]); and two
@@ -65,7 +65,7 @@ pub(crate) fn block() -> u64 {
 /// ([`ahead`]). Fewer empty blocks kept means more blocks made while an area
 /// streams in.
 fn memcut() -> bool {
-    crate::memcut!("POOL")
+    crate::memcut_asked!("POOL")
 }
 
 /// [`block_for`] with [`memcut`]: 16 for anything else.
