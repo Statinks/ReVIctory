@@ -106,8 +106,21 @@ struct Made {
 
 impl Made {
     const LOCKS: u32 = 14;
-    /// Locks on lines of their own, at most (fewer for a heap of fewer slots).
-    const PADDED: u32 = 12;
+    /// Locks on lines of their own, at most (fewer for a heap of fewer slots):
+    /// 16,384, as upstream since ee24708 (4,096 before). 2 MB a view heap.
+    const PADDED: u32 = 14;
+
+    /// log2 of [`Made::PADDED`]'s locks: `VICTORY_MADE_LOCK_BITS` (6 to 16;
+    /// `12`: the 4,096 locks of before), read once.
+    fn padded_bits() -> u32 {
+        static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *BITS.get_or_init(|| {
+            std::env::var("VICTORY_MADE_LOCK_BITS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .map_or(Self::PADDED, |bits| bits.clamp(6, 16))
+        })
+    }
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
@@ -119,11 +132,25 @@ impl Made {
         // away while the lock was held (a slot is made under it) by threads
         // taking its neighbours. 128 bytes apart: the cores fetch lines in
         // pairs.
-        let (bits, spread) = if crate::toggled!("VICTORY_MADE_PADDED") {
-            (count.next_power_of_two().trailing_zeros().clamp(6, Self::PADDED), 128 / size_of::<Mutex<()>>().max(1))
+        let padded = crate::toggled!("VICTORY_MADE_PADDED");
+        let (bits, spread) = if padded {
+            (count.next_power_of_two().trailing_zeros().clamp(6, Self::padded_bits()), 128 / size_of::<Mutex<()>>().max(1))
         } else {
             (Self::LOCKS, 1)
         };
+        // Once, for the first heap of a title's size: what the slots run with.
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if count >= 1 << 12 && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "slot locks: {} for {count} slots, {} (VICTORY_MADE_LOCK_BITS={}); view looked up before the slot lock: {} \
+                 (VICTORY_VIEW_AHEAD), a new texture's submissions asked before it: {} (VICTORY_BEGUN_AHEAD)",
+                1usize << bits,
+                if padded { "on lines of their own" } else { "packed" },
+                Self::padded_bits(),
+                view_ahead(),
+                begun_ahead()
+            );
+        }
         let locks = (0..(1usize << bits) * spread).map(|_| Mutex::new(())).collect();
         Made { keys, locks, bits, spread }
     }
@@ -456,6 +483,80 @@ fn begun_before(view: &View) -> Option<u64> {
     };
     let texture = crate::resource::host_resource(resource as crate::object::This)?;
     crate::pool::begun_before(texture)
+}
+
+/// Whether [`HostHeap::mirror`] asks [`begun_before`] for a draw's texture
+/// view before the slot's lock is taken (`VICTORY_BEGUN_AHEAD`, on; `0`:
+/// under the lock, as before; A/B-able). Asking makes the host texture if it
+/// is not yet (and waits for its memory): upstream measured that at 1 to
+/// 4 ms a time under the lock (ad297b1), every translating thread that wants
+/// a slot of the same lock waiting meanwhile. The answer is taken under the
+/// lock only while the texture's host copy is still the one asked about
+/// ([`BegunAhead`]); else it is asked again there.
+fn begun_ahead() -> bool {
+    crate::toggled!("VICTORY_BEGUN_AHEAD")
+}
+
+/// Whether [`HostHeap::mirror`] looks the record's view up before the slot's
+/// lock is taken and takes it again under it while the record still names it
+/// ([`Looked`], as `VICTORY_LOOK_ONCE`) (`VICTORY_VIEW_AHEAD`, on; `0`: under
+/// the lock, as before; A/B-able). The slot's lock never guarded the views
+/// (`super::forget` changes them under the views' own lock): under it, the
+/// one-load test [`super::view_still`] is what `view_at` would test.
+fn view_ahead() -> bool {
+    crate::toggled!("VICTORY_VIEW_AHEAD")
+}
+
+/// [`begun_before`], asked before the slot's lock ([`begun_ahead`]): the
+/// title texture it was about, the generation of that texture's host copy
+/// it was asked of (`crate::resource::host_copy_at`) and the answer.
+///
+/// While the generation is the same, the copy is the same texture of ours
+/// (every making, taking and replacing of a host copy moves it on,
+/// `resource::Hosted::wrote`), and for one texture the answer only goes
+/// from "a submission begun before it may run" to "none": its entry in the
+/// pool's list is made with it, before it is shown to anyone, and only taken
+/// out once those submissions finished. A copy made again meanwhile (by
+/// `want_level` for larger levels, or let go as idle and made anew) is asked
+/// again under the lock, as before.
+struct BegunAhead {
+    this: usize,
+    generation: u64,
+    after: Option<u64>,
+}
+
+impl BegunAhead {
+    /// [`begun_before`] of `view`, noted with what it was about; `None`: not
+    /// a texture of ours with a host copy (asked again under the lock).
+    fn of(view: &View) -> Option<BegunAhead> {
+        let this = match view {
+            View::Placed(false, resource, _) if resource[0] != 1 => match placed_texture(view)? {
+                View::Shader(this, _) => this,
+                _ => return None,
+            },
+            View::Shader(this, _) => *this,
+            _ => return None,
+        };
+        use windows::core::Interface;
+        let (generation, raw) =
+            crate::resource::host_copy_at(this as crate::object::This, |host| host.texture.as_raw() as usize)?;
+        Some(BegunAhead { this, generation, after: crate::pool::begun_before_raw(raw) })
+    }
+
+    /// Whether the texture's host copy is still the one asked about.
+    fn still(&self) -> bool {
+        crate::resource::host_generation(self.this as crate::object::This) == self.generation
+    }
+
+    /// Under the slot's lock: what [`begun_before`] of `view` (the view this
+    /// was asked for) says now.
+    fn after(&self, view: &View) -> Option<u64> {
+        if !self.still() {
+            return begun_before(view);
+        }
+        let finished = crate::host::submissions().1;
+        self.after.filter(|&begun| begun > finished)
+    }
 }
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
@@ -5765,8 +5866,14 @@ impl HostHeap {
         if tag != VIEW_TAG && !for_draw && self.made.get(index) == Some(0) {
             return None;
         }
-        // (Looked up once for all that follows, `VICTORY_LOOK_ONCE`.)
-        let mut looked = Looked::new(i, generation, look_once());
+        // (Looked up once for all that follows, `VICTORY_LOOK_ONCE`; and
+        // before the slot's lock, `VICTORY_VIEW_AHEAD`: under it, only
+        // whether the record still names it.)
+        let looked_ahead = tag == VIEW_TAG && view_ahead();
+        let mut looked = Looked::new(i, generation, looked_ahead || look_once());
+        if looked_ahead {
+            let _ = looked.get();
+        }
         // A draw's buffer view about to be made: its host copy is made (or
         // found) before the slot's lock is taken, not under it
         // (`VICTORY_SLOT_PREFETCH`, on; `0`: under it, as before). Making a
@@ -5794,6 +5901,24 @@ impl HostHeap {
         {
             self.keep_safely_ahead(index, key, view, handle);
         }
+        // A draw's texture view about to be made: whether lists sent before
+        // its texture was made may still run ([`show_new_later`]) is asked
+        // before the slot's lock, making the host texture if it is not yet
+        // (`VICTORY_BEGUN_AHEAD`, [`BegunAhead`]). A draw's slot reaches that
+        // question under the lock whenever it is made from a texture view.
+        let begun = if tag == VIEW_TAG
+            && for_draw
+            && !self.sampler
+            && begun_ahead()
+            && show_new_later()
+            && self.made.get(index) != Some(key)
+            && let Some(view) = looked.get()
+            && is_texture_view(view)
+        {
+            BegunAhead::of(view)
+        } else {
+            None
+        };
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| looked.take()).flatten();
@@ -5874,7 +5999,13 @@ impl HostHeap {
                 && !self.sampler
                 && show_new_later()
                 && is_texture_view(&view)
-                && let Some(after) = begun_before(&view)
+                && let Some(after) = {
+                    let _part = crate::holds::PartTimer::new(crate::holds::Part::BegunBefore);
+                    match &begun {
+                        Some(ahead) => ahead.after(&view),
+                        None => begun_before(&view),
+                    }
+                }
             {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
@@ -9137,6 +9268,206 @@ mod tests {
         crate::descriptor::forget(0x7781_0000);
         assert_eq!(looked.get(), None, "released");
         assert_eq!(looked.take(), None);
+    }
+
+    /// A title's view heap has 16,384 slot locks on lines of their own
+    /// (`VICTORY_MADE_LOCK_BITS` unset), a small heap fewer; slots next to
+    /// each other, and slots a table apart, have locks of their own.
+    #[test]
+    fn slot_locks_are_16384_and_spread_over_the_slots() {
+        if std::env::var_os("VICTORY_MADE_LOCK_BITS").is_some() || !crate::toggled!("VICTORY_MADE_PADDED") {
+            return;
+        }
+        let made = Made::new(1 << 20);
+        assert_eq!(made.bits, 14);
+        assert_eq!(made.locks.len(), (1 << 14) * made.spread);
+        assert_eq!(Made::new(100).bits, 7, "a small heap: as many as its slots, rounded up");
+        let lock_of = |index: u32| index.wrapping_mul(0x9E37_79B1) as usize >> (32 - made.bits);
+        let used: std::collections::HashSet<usize> = (0..1u32 << 16).map(lock_of).collect();
+        assert_eq!(used.len(), 1 << 14, "every lock used by the first 65,536 slots");
+        for index in 0..4096 {
+            assert_ne!(lock_of(index), lock_of(index + 1), "neighbours {index}");
+        }
+    }
+
+    /// Many threads making slots at once (`Made::lock`): a slot's work is
+    /// done by one thread at a time, whatever lock the slot falls on.
+    #[test]
+    fn a_slot_lock_lets_one_thread_at_a_time_into_its_slot() {
+        const SLOTS: usize = 1 << 12;
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 40_000;
+        struct Counts(Vec<std::cell::UnsafeCell<u64>>);
+        // SAFETY: each count is touched under its slot's lock only.
+        unsafe impl Sync for Counts {}
+        let made = Made::new(SLOTS);
+        let counts = Counts((0..SLOTS).map(|_| std::cell::UnsafeCell::new(0)).collect());
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (made, counts) = (&made, &counts);
+                s.spawn(move || {
+                    let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (t as u64 + 1);
+                    for _ in 0..ROUNDS {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        // Half the time among 16 slots, to be fought over.
+                        let index = if seed & 1 == 0 { (seed >> 8) % 16 } else { (seed >> 8) % SLOTS as u64 } as u32;
+                        let _held = made.lock(index);
+                        let at = counts.0[index as usize].get();
+                        // SAFETY: under the slot's lock (a read, a pause, a
+                        // write: two threads in here would lose counts).
+                        unsafe {
+                            let was = at.read_volatile();
+                            std::hint::spin_loop();
+                            at.write_volatile(was + 1);
+                        }
+                        made.set(index, u64::from(index) + 1);
+                    }
+                });
+            }
+        });
+        // SAFETY: the threads are done.
+        let all: u64 = counts.0.iter().map(|c| unsafe { *c.get() }).sum();
+        assert_eq!(all, (THREADS * ROUNDS) as u64, "no count lost");
+    }
+
+    /// [`BegunAhead`]: the answer asked before the slot's lock stands while
+    /// the texture's host copy is the one asked about, and is asked again
+    /// once that copy was replaced (a larger level wanted).
+    #[test]
+    fn begun_before_asked_ahead_stands_only_for_the_same_copy() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let _one = crate::watch::one_test_at_a_time();
+        if host().is_none() || !crate::resource::held_only() {
+            return;
+        }
+        let resource = [3u32, 0, 0, 0, 512, 0, 512, 0xa_0001, 98, 1, 0, 0x105, 0, 0];
+        let len = (crate::resource::placed_bytes(&resource).unwrap() as usize).next_multiple_of(64 << 10);
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        crate::soft::title_memory_soft(at, len, true);
+        let texture = crate::resource::texture_at(at as u64, &resource).unwrap();
+        let view = |first: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[5]) = (98, 4, 5768, first, 10 - first);
+            (desc[10], desc[11]) = (at as u32, (at as u64 >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        // Asked from level 2: a copy without levels 0 and 1 is made.
+        let ahead = BegunAhead::of(&view(2)).expect("a texture of ours with a copy");
+        assert_eq!(ahead.this, texture as usize);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        assert_eq!(copy.base, 2);
+        let generation = crate::resource::host_generation(texture);
+        assert_eq!(generation, ahead.generation);
+        assert!(ahead.still());
+        // (Other tests' submissions begun before it was made: once they have
+        // run, the answer asked ahead says so too, without asking again.)
+        let began = std::time::Instant::now();
+        while crate::pool::begun_before(&copy.texture).is_some() && began.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(ahead.after(&view(2)), None);
+        assert_eq!(crate::resource::host_generation(texture), generation, "nothing made again");
+        // Level 0 wanted: the copy is replaced (made again at the next ask).
+        crate::resource::want_level(texture, 0);
+        assert_ne!(crate::resource::host_generation(texture), generation);
+        assert!(!ahead.still(), "another copy: asked again under the lock");
+        // Asked again under the lock: the new copy made, as `begun_before`
+        // makes it, and a new ask ahead is about that one.
+        let _ = ahead.after(&view(0));
+        let again = crate::resource::host_copy(texture).unwrap();
+        assert_eq!(again.base, 0);
+        let fresh = BegunAhead::of(&view(0)).unwrap();
+        assert!(fresh.still() && fresh.generation != generation);
+        assert_eq!(fresh.generation, crate::resource::host_generation(texture));
+        // Not a texture of ours: nothing asked ahead.
+        assert!(BegunAhead::of(&View::Constant(0x1000, 256)).is_none());
+        crate::soft::title_memory_soft(at, len, false);
+    }
+
+    /// Slots made by many threads at once, for draws and for the texture
+    /// pass, from records of two textures they are written with in turn: no
+    /// lock taken out of order (the test ends), every slot made from one of
+    /// its records, and made again from the one written last as it would be
+    /// alone. What `mirror` asks before the slot's lock
+    /// (`VICTORY_VIEW_AHEAD`, `VICTORY_BEGUN_AHEAD`) and under it meet here.
+    #[test]
+    fn slots_made_by_many_threads_at_once_show_the_record_written_last() {
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const SLOTS: u32 = 16;
+        const THREADS: u64 = 8;
+        const ROUNDS: u32 = 3000;
+        let _one = crate::watch::one_test_at_a_time();
+        if host().is_none() {
+            return;
+        }
+        let resource = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let len = (crate::resource::placed_bytes(&resource).unwrap() as usize).next_multiple_of(64 << 10);
+        // SAFETY: memory of our own that stays: two textures' places.
+        let a = unsafe { VirtualAlloc(std::ptr::null(), 2 * len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        crate::soft::title_memory_soft(a, 2 * len, true);
+        let places = [a, a + len];
+        let copies = places.map(|at| {
+            let texture = crate::resource::texture_at(at as u64, &resource).unwrap();
+            crate::resource::want_level(texture, 0);
+            let copy = crate::resource::host_copy(texture).unwrap();
+            // (Other tests' submissions begun before it hold its slots back.)
+            let began = std::time::Instant::now();
+            while crate::pool::begun_before(&copy.texture).is_some() && began.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            copy
+        });
+        let heap = HostHeap::new(false, 64).unwrap();
+        // The title's records: one per slot and texture, written once.
+        let mut records = vec![[0u32; 8]; 2 * SLOTS as usize];
+        for (k, record) in records.iter_mut().enumerate() {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[5]) = (98, 4, 5768, 0, 9);
+            let at = places[k % 2];
+            (desc[10], desc[11]) = (at as u32, (at as u64 >> 32) as u32);
+            crate::descriptor::record(record.as_mut_ptr() as u64, View::Placed(false, resource, desc));
+        }
+        let handle = |index: u32, which: usize| records[2 * index as usize + which].as_ptr() as u64;
+        let keys: Vec<[u64; 2]> = (0..SLOTS).map(|i| [record_key(handle(i, 0)), record_key(handle(i, 1))]).collect();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (heap, handle) = (&heap, &handle);
+                s.spawn(move || {
+                    let mut seed = 0x2545_f491_4f6c_dd1du64.wrapping_mul(t + 1);
+                    for _ in 0..ROUNDS {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let index = (seed >> 8) as u32 % SLOTS;
+                        let which = (seed >> 20) as usize & 1;
+                        // Mostly draws; now and then the texture pass's look.
+                        let for_draw = seed >> 24 & 7 != 0;
+                        let view = heap.mirror(index, handle(index, which), for_draw);
+                        assert!(view.is_some(), "a live record");
+                        let _ = heap.texture_slot_made_from(index, handle(index, 1 - which));
+                    }
+                });
+            }
+        });
+        let shows = |index: u32, which: usize| {
+            heap.made.get(index) == Some(keys[index as usize][which])
+                && heap.quick[index as usize].load(std::sync::atomic::Ordering::Acquire) == keys[index as usize][which]
+                && heap.kept_in(index).is_some_and(|k| k.as_raw() == copies[which].texture.as_raw())
+        };
+        for index in 0..SLOTS {
+            let made = heap.made.get(index).unwrap();
+            assert!(made == 0 || keys[index as usize].contains(&made), "slot {index}: made from {made:#x}");
+            for which in [1, 0, 1] {
+                heap.mirror(index, handle(index, which), true);
+                assert!(shows(index, which), "slot {index}, texture {which}");
+                assert!(heap.texture_slot_made_from(index, handle(index, which)));
+            }
+        }
+        crate::soft::title_memory_soft(a, 2 * len, false);
     }
 
     /// `VICTORY_LOOK_ONCE`, measured: the three lookups of a draw's slot
