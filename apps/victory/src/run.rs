@@ -440,6 +440,23 @@ pub fn run(
     // without it): more batches in its ring, bigger texture job lists.
     #[cfg(windows)]
     if execute {
+        // Unless VICTORY_TITLE_TEX_POOL_MB is set: the title's texture level
+        // pool by the card's and the PC's memory (`VICTORY_MEMCUT_TEXPOOL`).
+        if memcut_texpool() && std::env::var_os("VICTORY_TITLE_TEX_POOL_MB").is_none() {
+            let vram_mb = victory_hle::dedicated_vram_mb();
+            let ram_mb = total_ram_mb();
+            if let Some(mb) = title_tex_pool_tier(vram_mb, ram_mb, matches!(console, Console::SeriesS)) {
+                // SAFETY: set on the main thread before the title runs or
+                // makes any thread.
+                unsafe { std::env::set_var("VICTORY_TITLE_TEX_POOL_MB", mb.to_string()) };
+                tracing::info!(
+                    vram_mb,
+                    ram_mb,
+                    title_tex_pool_mb = mb,
+                    "texture streaming: the title's texture level pool sized by the card's and the PC's memory                      (VICTORY_MEMCUT_TEXPOOL=0: the title's own)"
+                );
+            }
+        }
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
@@ -886,6 +903,73 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+/// Whether the title's texture level pool is sized by the card's and the
+/// PC's memory when `VICTORY_TITLE_TEX_POOL_MB` is not set
+/// (`VICTORY_MEMCUT_TEXPOOL`, on; `0`: the title's own 6,236 MB, 3,977 on a
+/// Series S, as before). ReVIctory 5c47b6d with 208967f.
+#[cfg(windows)]
+fn memcut_texpool() -> bool {
+    std::env::var_os("VICTORY_MEMCUT_TEXPOOL").is_none_or(|v| v != "0")
+}
+
+/// The texture level pool's limit in MB for a card of `vram_mb` dedicated
+/// memory (0: unknown) and a PC of `ram_mb` (`None`: unknown), ReVIctory
+/// 5c47b6d and 208967f: cards of 8 to 12 GB stay out of the system's paging
+/// of the card's memory, and a 16 GB card does not hold more than the title
+/// uses (some 3 GB of levels, peak 3,474 MB in
+/// play-20261128-164643-fast-softpages, of the 6,236 it may). On a PC of 16 GB
+/// or less at most 2,048 (1,536 on a Series S) for the PC's commit. A Series
+/// X's tile heap asserts when it fills below 2,048 MB while streaming hard;
+/// a Series S's fits in 1,536. `None`: the title's own.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn title_tex_pool_tier(vram_mb: u64, ram_mb: Option<u64>, series_s: bool) -> Option<u32> {
+    let mut mb = match vram_mb {
+        1..=8192 => Some(if series_s { 1536 } else { 2048 }),
+        8193..=10240 => Some(2048),
+        10241..=12288 => Some(2560),
+        12289..=16896 => Some(if series_s { 2048 } else { 3600 }),
+        _ => None,
+    };
+    if ram_mb.is_some_and(|ram| ram <= 17_408) {
+        let cap = if series_s { 1536 } else { 2048 };
+        mb = Some(mb.map_or(cap, |mb: u32| mb.min(cap)));
+    }
+    mb
+}
+
+/// The PC's physical memory in MiB.
+#[cfg(windows)]
+fn total_ram_mb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys >> 20)
+}
+
+#[cfg(test)]
+mod tex_pool_tier_tests {
+    use super::title_tex_pool_tier as tier;
+
+    #[test]
+    fn the_texture_pool_follows_the_cards_and_the_pcs_memory() {
+        // This PC: a 16 GB card (16,304 MiB) and 31.6 GB of memory.
+        assert_eq!(tier(16_304, Some(32_359), false), Some(3600));
+        assert_eq!(tier(16_304, Some(32_359), true), Some(2048));
+        assert_eq!(tier(8_192, Some(32_768), false), Some(2048));
+        assert_eq!(tier(8_192, Some(32_768), true), Some(1536));
+        assert_eq!(tier(10_240, None, false), Some(2048));
+        assert_eq!(tier(12_288, None, false), Some(2560));
+        // 24 GB and unknown cards: the title's own, but for a small PC.
+        assert_eq!(tier(24_564, Some(65_536), false), None);
+        assert_eq!(tier(0, None, false), None);
+        assert_eq!(tier(0, Some(16_384), false), Some(2048));
+        assert_eq!(tier(24_564, Some(16_384), true), Some(1536));
+        assert_eq!(tier(16_304, Some(16_384), false), Some(2048));
     }
 }
 

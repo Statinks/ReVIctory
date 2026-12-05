@@ -1290,6 +1290,14 @@ pub(crate) fn through(
     Some(ok)
 }
 
+/// Whether faults reach the soft pages' hook ([`fault`]): the hook is set and
+/// the table has shown a page, from when on it stays so. `victory_hle` leaves
+/// pages of memory only the GPU uses uncommitted only then
+/// (`VICTORY_MEMCUT_GPU_ONLY_COMMIT`), for the hook commits one touched.
+pub fn soft_faults_dispatched() -> bool {
+    ANY.load(Ordering::Acquire) && HOOKS.get().is_some()
+}
+
 /// An access to `at` faulted (`write`: a write): whether the runtime mapped
 /// the page its table shows there, so that the access can be made again.
 /// Called first by the guards' handler.

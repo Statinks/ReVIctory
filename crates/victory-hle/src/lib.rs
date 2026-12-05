@@ -33,6 +33,10 @@ pub mod profiles;
 /// change its quality levels (`victory_loader::settings_hook`).
 #[cfg(windows)]
 pub use title_settings::update_hook as title_settings_update_hook;
+/// The card's dedicated memory in MiB (0: unknown), for the texture pool's
+/// tier (`apps/victory` run.rs, ReVIctory 5c47b6d).
+#[cfg(windows)]
+pub use victory_gpu::dedicated_vram_mb;
 
 /// Installs the live Vignette and Depth of Field PostFX hooks on the title
 /// image and wires them to the overlay's live switches (`VICTORY_VIGNETTE`,

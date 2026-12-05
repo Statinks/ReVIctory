@@ -152,7 +152,7 @@ mod texback;
 #[cfg(windows)]
 pub use cores::{title_named_processors, title_names_processors};
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{dedicated_vram_mb, on_failure};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -187,7 +187,7 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 pub use census::{census_ranges, census_same};
 #[cfg(windows)]
 pub use soft::{
-    Coming, SoftHooks, soft_counts, soft_pages_level, soft_told, title_memory_asking, title_memory_coming, title_memory_leaving, title_memory_soft,
+    Coming, SoftHooks, soft_counts, soft_faults_dispatched, soft_pages_level, soft_told, title_memory_asking, title_memory_coming, title_memory_leaving, title_memory_soft,
     title_memory_soft_mapped, title_memory_soft_shown, title_memory_there, title_memory_unchanged, use_soft_pages, use_soft_pages_batch,
 };
 /// DirectStorage's bytes are at an address the title sees them at (counts,
@@ -200,5 +200,6 @@ pub use texback::waiting_now as texback_waiting;
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    title_memory_gpu_only, title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
+    title_memory_gpu_only, title_memory_is_gpu_only, title_memory_streamed, title_memory_write_combined,
+    writing as kernel_will_write,
 };

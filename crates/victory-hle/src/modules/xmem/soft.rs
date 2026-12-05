@@ -907,6 +907,12 @@ fn hooks() {
     });
 }
 
+/// Whether faults come to [`fault`]: the GPU side's handler asks it first
+/// once the hook is set and the table has shown a page.
+pub(super) fn faults_handled() -> bool {
+    victory_gpu::soft_faults_dispatched()
+}
+
 /// The page-mapping copies `ranges` (destination, source or 0, bytes) in
 /// the table, in order, in the call; `None` if a range is not on whole
 /// pages (done as before then).
@@ -1667,6 +1673,11 @@ fn thread_name(id: u32) -> String {
 /// if it does and nothing is mapped there yet. Called first by the GPU
 /// side's exception handler.
 fn fault(at: usize, write: bool, pc: usize) -> bool {
+    // A page of memory only the GPU uses left uncommitted
+    // (`VICTORY_MEMCUT_GPU_ONLY_COMMIT`).
+    if super::commit_gpu_only_fault(at) {
+        return true;
+    }
     if CHANGING.get() || !ANY.load(Ordering::Acquire) {
         return false;
     }

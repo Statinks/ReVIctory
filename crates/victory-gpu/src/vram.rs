@@ -86,14 +86,44 @@ fn lines_for(target: Option<u64>, room: Option<u64>, gap: bool) -> (u64, u64) {
     (drain, room.map_or(93, |p| p.clamp(50, 97)).max(drain + LEAST_GAP))
 }
 
-/// [`lines_for`] with what the environment says.
+/// [`lines_for`] with what the environment says; with neither set (and the
+/// gap on), [`tier_lines`] by the card's memory.
 fn lines() -> (u64, u64) {
     static SET: OnceLock<[Option<u64>; 2]> = OnceLock::new();
     let [target, room] = *SET.get_or_init(|| {
         ["VICTORY_VRAM_TARGET_PERCENT", "VICTORY_TEXTURE_ROOM_PERCENT"]
             .map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()))
     });
+    static TIER: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    if target.is_none()
+        && room.is_none()
+        && gap_on()
+        && let Some(lines) = *TIER.get_or_init(|| {
+            crate::memcut!("VRAM_LINES").then(|| tier_lines(crate::host::dedicated_vram_mb())).flatten()
+        })
+    {
+        return lines;
+    }
     lines_for(target, room, gap_on())
+}
+
+/// The two lines for a card of `vram_mb` (ReVIctory 5c47b6d,
+/// `VICTORY_MEMCUT_VRAM_LINES`, on; `0`: 85 and 93 on every card, as
+/// before): cards of 12 GB and less begin to let go before the system pages
+/// their memory out (78 and 86 on 8 GB, 80 and 88 on 10 to 12 GB), and one of
+/// 16 GB drains to 75 % and takes new textures up to 85 %. `None` (another or
+/// an unknown card): [`lines_for`]'s.
+///
+/// Read once ([`lines`]), from the adapter's memory before the device is
+/// made if asked that early (`crate::host::dedicated_vram_mb`): the lines do
+/// not move while the title runs.
+fn tier_lines(vram_mb: u64) -> Option<(u64, u64)> {
+    match vram_mb {
+        1..=8192 => Some((78, 86)),
+        8193..=12288 => Some((80, 88)),
+        12289..=16896 => Some((75, 85)),
+        _ => None,
+    }
 }
 
 /// The share of the budget, in percent, the policy keeps what is in use
@@ -105,6 +135,27 @@ fn lines() -> (u64, u64) {
 /// system moves memory to the PC's.
 pub(crate) fn target_percent() -> u64 {
     lines().0
+}
+
+/// Whether the card's memory in use is at or over the policy's line
+/// ([`target_percent`]) by a look at most a quarter of a second old. For the
+/// pieces of the memory cut (ReVIctory 5c47b6d, `VICTORY_MEMCUT_*`) that ask
+/// on hot paths, where ReVIctory asked the system each time (two calls into
+/// it).
+pub(crate) fn over_line_lately() -> bool {
+    use std::sync::atomic::AtomicBool;
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static OVER: AtomicBool = AtomicBool::new(false);
+    let now = crate::host::now_ms();
+    let at = AT.load(Relaxed);
+    if (at != 0 && now < at + 250) || AT.compare_exchange(at, now.max(1), Relaxed, Relaxed).is_err() {
+        return OVER.load(Relaxed);
+    }
+    let over = crate::host::host().and_then(|h| h.video_memory()).is_some_and(|[budget, used, ..]| {
+        budget > 0 && u128::from(used) * 100 >= u128::from(budget) * u128::from(target_percent())
+    });
+    OVER.store(over, Relaxed);
+    over
 }
 
 /// The share of the budget, in percent, up to which new textures are made
@@ -980,7 +1031,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
             free,
             mb(free_bytes),
             crate::shadow::window_idle_s(),
-            mb(crate::shadow::WINDOWS_MANY),
+            mb(crate::shadow::windows_many()),
             crate::shadow::RULED_COUNTS[0].load(Relaxed),
             crate::shadow::RULED_COUNTS[1].load(Relaxed),
             crate::shadow::RULED_COUNTS[2].load(Relaxed) / 1000,
@@ -1050,14 +1101,23 @@ mod tests {
         }
         assert_eq!(lines_for(None, None, true), (85, 93));
         assert_eq!(lines_for(None, None, false), (90, 90));
+        // By the card (ReVIctory 5c47b6d): this PC's 16 GB card reports
+        // 16,304 MiB.
+        assert_eq!(tier_lines(8_192), Some((78, 86)));
+        assert_eq!(tier_lines(12_288), Some((80, 88)));
+        assert_eq!(tier_lines(16_304), Some((75, 85)));
+        assert_eq!(tier_lines(24_564), None);
+        assert_eq!(tier_lines(0), None);
     }
 
     #[test]
     fn under_the_line_the_rule_of_before_with_only_usable_room_free() {
         // 10,000 MB of 15,000: under 90 %; with 3,000 usable, 7,000 by the
-        // rule of before: under 85 %, kept ten minutes.
+        // rule of before: under 85 %, kept ten minutes, or sixty seconds
+        // with `VICTORY_MEMCUT_IDLE` (ReVIctory 5c47b6d and 264c5f8).
         let p = plan(15_000 * MB, 10_000 * MB, 3_000 * MB, 0, 0, 90);
-        assert_eq!(p, Plan { idle_ms: 600_000, most: u64::MAX, drain: false, empties_only: false });
+        let kept = if crate::host::memcut_idle() { 60_000 } else { 600_000 };
+        assert_eq!(p, Plan { idle_ms: kept, most: u64::MAX, drain: false, empties_only: false });
         // Holes in sparse blocks are not usable: 13,000 is past 85 % of
         // 15,000, under the line of 13,500.
         let p = plan(15_000 * MB, 13_000 * MB, 0, 0, 0, 90);

@@ -334,6 +334,9 @@ pub(crate) fn by_address_bytes() -> [u64; 2] {
 /// the card is over its budget (docs/ray-tracing-cost.md); the video memory
 /// policy aims under 90%, so 90 keeps that room for what comes later (the
 /// arenas past it are read over the bus: not measured yet).
+///
+/// With [`memcut_rt_arena`] the policy's line unless set
+/// (`crate::vram::target_percent`).
 fn by_address_share() -> u64 {
     static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SHARE.get_or_init(|| {
@@ -341,8 +344,32 @@ fn by_address_share() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|p| (1..=100).contains(p))
-            .unwrap_or(97)
+            .unwrap_or_else(|| if memcut_rt_arena() { crate::vram::target_percent() } else { 97 })
     })
+}
+
+/// Whether the copies of title memory by address (the ray-tracing
+/// structures' arenas) take less of the card (ReVIctory 5c47b6d,
+/// `VICTORY_MEMCUT_RT_ARENA`, on; `0`: as before): made there up to the
+/// policy's line where it was 97 % ([`by_address_share`]), and at most by the
+/// card's memory unless `VICTORY_MEMORY_CARD_MB` says ([`by_address_most_mb`]:
+/// 512 MB on 8 GB, 1,536 on 10 to 12, 2,048 on 16, 4,096 on more, where it
+/// was 4,096 on all). Past either an arena's copy is in the PC's memory, and
+/// every ray step through it crosses the bus.
+fn memcut_rt_arena() -> bool {
+    crate::memcut!("RT_ARENA")
+}
+
+/// [`by_address`]'s most in MB on a card of `vram_mb` unless set; `cut`:
+/// [`memcut_rt_arena`].
+fn by_address_most_mb(vram_mb: u64, cut: bool) -> u64 {
+    match (cut, vram_mb) {
+        (false, _) => 4096,
+        (true, 1..=8192) => 512,
+        (true, 8193..=12288) => 1536,
+        (true, 12289..=16384) => 2048,
+        (true, _) => 4096,
+    }
 }
 
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
@@ -409,8 +436,34 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    let most = card_limits().1.min(SEEN);
+    let taken = CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed);
+    let left = most.saturating_sub(taken);
+    if !crate::memcut!("CARD_ROOM") {
+        return left;
+    }
+    // ReVIctory 5c47b6d (`VICTORY_MEMCUT_CARD_ROOM`, on; `0`: all that is
+    // left, always): ten seconds after the copies took a quarter of it, or
+    // after the 300th frame, the burst is over and 64 MB at most stays kept;
+    // a run whose copies stay small (8 GB cards, 1080p, a Series S) held the
+    // rest as used for good.
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if taken >= most / 4 || crate::frame::current() >= 300 {
+        let since = match SINCE.compare_exchange(0, now + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => now + 1,
+            Err(was) => was,
+        };
+        if now >= since - 1 + CARD_ROOM_SETTLE_MS {
+            return left.min(CARD_ROOM_SETTLED);
+        }
+    }
+    left
 }
+
+/// [`card_room_kept`]: how long after the burst, and what stays kept then.
+const CARD_ROOM_SETTLE_MS: u64 = 10_000;
+const CARD_ROOM_SETTLED: u64 = 64 << 20;
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
@@ -597,11 +650,62 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
+///
+/// With [`capped_mapped_mb`] at most so much by the card's memory.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let asked = std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if !crate::memcut_asked!("BAR_CAP") {
+            return asked << 20;
+        }
+        let mb = capped_mapped_mb(asked, crate::host::dedicated_vram_mb());
+        if mb < asked {
+            tracing::info!(
+                asked,
+                mb,
+                "windows in card memory the CPU maps: at most {mb} MB on this card (VICTORY_MEMCUT_BAR_CAP=0: {asked} MB)"
+            );
+        }
+        mb << 20
     })
+}
+
+/// [`window_mapped_most`]'s `asked_mb` on a card of `vram_mb` (ReVIctory
+/// 5c47b6d, `VICTORY_MEMCUT_BAR_CAP`, off; `1`: on; off by default here, see `memcut_asked!`): none on 8 GB, at
+/// most 256 MB on 10, 384 on 12, 512 on 16, as asked on more or unknown.
+/// ReVIctory capped them so under its NVIDIA mode first, then on every card,
+/// so that windows the title stopped using do not hold the card's memory.
+fn capped_mapped_mb(asked_mb: u64, vram_mb: u64) -> u64 {
+    match vram_mb {
+        0 => asked_mb,
+        1..=8192 => 0,
+        8193..=10240 => asked_mb.min(256),
+        10241..=12288 => asked_mb.min(384),
+        12289..=16384 => asked_mb.min(512),
+        _ => asked_mb,
+    }
+}
+
+/// Up to what share of the card's budget, in percent, windows are made in
+/// card memory the CPU maps ([`window_mapped_for`]): [`mapped_share_for`] the
+/// residency policy's line (`crate::vram::target_percent`).
+///
+/// ReVIctory #48 (61845ab): there it was a fixed 90 %, above the policy's line
+/// (85 % by default), so the windows' bytes made the policy let go of textures
+/// the title was drawing with (117 to 176 a five-second look at 2560x1440 with
+/// 3,072 MB of windows, 38 to 47 with the share under the line). Here it was a
+/// fixed 80 %, which is what the default line gives; the share now follows
+/// `VICTORY_VRAM_TARGET_PERCENT` when that is set.
+fn window_mapped_share() -> u64 {
+    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| mapped_share_for(crate::vram::target_percent()))
+}
+
+/// The windows' share for the residency policy's line at `target` percent:
+/// five points under it, at most 90.
+fn mapped_share_for(target: u64) -> u64 {
+    target.saturating_sub(5).clamp(10, 90)
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
@@ -616,7 +720,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_mapped_share()
     {
         return None;
     }
@@ -3699,17 +3803,43 @@ fn trimmed(start: u64, len: u64, low: u64, end: u64, unsized_ask: bool) -> [u64;
 }
 
 /// With more than this many bytes of windows, those unused for
-/// [`window_idle_s`] go.
+/// [`window_idle_s`] go ([`windows_many`]).
 pub(crate) const WINDOWS_MANY: u64 = 4 << 30;
+
+/// Whether windows go sooner and more at a time (ReVIctory 5c47b6d,
+/// `VICTORY_MEMCUT_WINDOWS`, on; `0`: as before): past 1 GiB of them
+/// ([`windows_many`], where it was 4), those unused for 15 s (8 on a PC of
+/// little memory) where it was 60 ([`window_idle_s`]), and up to 128 a turn
+/// every second, stopped for a minute when more than 16 came back within ten
+/// seconds, where it was 8 every two seconds and 8 ([`Ruled`]). A window let
+/// go and asked for again is made on the asking draw's thread: a buffer, 1 to
+/// 3 ms, and its copy from title memory.
+pub(crate) fn memcut_windows() -> bool {
+    crate::memcut!("WINDOWS")
+}
+
+/// [`WINDOWS_MANY`] as it is now ([`memcut_windows`]: 1 GiB).
+pub(crate) fn windows_many() -> u64 {
+    if memcut_windows() { 1 << 30 } else { WINDOWS_MANY }
+}
 
 /// How long a window must have been unused to go while there are more than
 /// [`WINDOWS_MANY`] bytes of them, in seconds (`VICTORY_WINDOW_IDLE_S`, 60;
 /// 0: by free memory alone, as before). With 12 GB of the PC's memory free
 /// nothing went for five minutes: in the four of
 /// play-20261128-164643-fast-softpages none of 1,815 windows (8,368 MB) did.
+///
+/// With [`memcut_windows`] 15 unless set, 8 on a PC of little memory.
 pub(crate) fn window_idle_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("VICTORY_WINDOW_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60))
+    *S.get_or_init(|| {
+        let default = match (memcut_windows(), crate::residency::limited_host_ram()) {
+            (false, _) => 60,
+            (true, true) => 8,
+            (true, false) => 15,
+        };
+        std::env::var("VICTORY_WINDOW_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    })
 }
 
 /// What [`window_idle_s`] lets go is bounded. A window asked for again is
@@ -3723,6 +3853,10 @@ pub(crate) fn window_idle_s() -> u64 {
 const WINDOWS_A_TURN: usize = 8;
 const WINDOWS_TURN_MS: u64 = 2_000;
 const RETAKEN_MOST: usize = 8;
+/// The same with [`memcut_windows`] (ReVIctory 5c47b6d).
+const WINDOWS_A_TURN_CUT: usize = 128;
+const WINDOWS_TURN_MS_CUT: u64 = 1_000;
+const RETAKEN_MOST_CUT: usize = 16;
 
 /// The windows [`window_idle_s`] let go, when each did (ms), and when such
 /// were asked for again lately; until when none goes.
@@ -3732,12 +3866,15 @@ struct Ruled {
     again: std::collections::VecDeque<u64>,
     last: u64,
     paused: u64,
+    /// By the numbers of [`memcut_windows`].
+    cut: bool,
 }
 
 impl Ruled {
     /// Whether some may go at `now`.
     fn turn(&mut self, now: u64) -> bool {
-        if now < self.paused || (self.last != 0 && now < self.last + WINDOWS_TURN_MS) {
+        let turn_ms = if self.cut { WINDOWS_TURN_MS_CUT } else { WINDOWS_TURN_MS };
+        if now < self.paused || (self.last != 0 && now < self.last + turn_ms) {
             return false;
         }
         self.last = now;
@@ -3754,7 +3891,7 @@ impl Ruled {
         while self.again.front().is_some_and(|&at| at + 10_000 < now) {
             self.again.pop_front();
         }
-        if self.again.len() > RETAKEN_MOST {
+        if self.again.len() > if self.cut { RETAKEN_MOST_CUT } else { RETAKEN_MOST } {
             self.paused = now + 60_000;
             self.again.clear();
         }
@@ -3762,7 +3899,8 @@ impl Ruled {
     }
 }
 
-static RULED: std::sync::LazyLock<Mutex<Ruled>> = std::sync::LazyLock::new(Default::default);
+static RULED: std::sync::LazyLock<Mutex<Ruled>> =
+    std::sync::LazyLock::new(|| Mutex::new(Ruled { cut: memcut_windows(), ..Default::default() }));
 
 /// Since the start: windows let go by [`window_idle_s`]; of them asked for
 /// again, the microseconds their making took on the asking threads, the
@@ -3771,8 +3909,14 @@ pub(crate) static RULED_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4
 
 /// The idle time of windows (ms) with `bytes` of them, by free memory
 /// `by_ram` and [`window_idle_s`] `set`.
+#[cfg(test)]
 fn window_idle_ms(by_ram: u64, bytes: u64, set: u64) -> u64 {
-    if set == 0 || bytes <= WINDOWS_MANY { by_ram } else { by_ram.min(set.saturating_mul(1000)) }
+    window_idle_ms_past(by_ram, bytes, set, WINDOWS_MANY)
+}
+
+/// [`window_idle_ms`] past `many` bytes ([`windows_many`]).
+fn window_idle_ms_past(by_ram: u64, bytes: u64, set: u64, many: u64) -> u64 {
+    if set == 0 || bytes <= many { by_ram } else { by_ram.min(set.saturating_mul(1000)) }
 }
 
 /// Windows unused for `ms` and their bytes; of them those no list and no
@@ -3850,6 +3994,56 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Has the descriptor slots that keep idle windows let go of them
+/// (ReVIctory 5c47b6d, `VICTORY_MEMCUT_UNPIN`, on; `0`: as before), every
+/// 3 s at most while there are more than [`windows_many`] bytes of windows:
+/// those of their own key unused for `idle_ms` (15 s at least) that no list
+/// holds but a slot does. A window a slot keeps is never let go
+/// ([`held_by_map_alone`]); once unpinned the next sweeps can, and a draw that
+/// names the slot again makes it, and the window, anew. At most 256 a time.
+fn unpin_idle(idle_ms: u64) {
+    use windows::core::Interface;
+    const IDLE_FRAMES: u64 = 4;
+    if !crate::memcut!("UNPIN") {
+        return;
+    }
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = AT.load(Ordering::Relaxed);
+    if now < last + 3_000 || AT.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let wait = idle_ms.max(15_000);
+    let buffers: std::collections::HashSet<usize> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let bytes: u64 = map.iter().filter(|(key, s)| own_key(key, s)).map(|(_, s)| s.len).sum();
+        if bytes <= windows_many() {
+            return;
+        }
+        let mut buffers = std::collections::HashSet::new();
+        for (key, s) in map.iter() {
+            if !own_key(key, s) || !crate::host::long_ago(s.used.load(Ordering::Relaxed), wait, IDLE_FRAMES) {
+                continue;
+            }
+            let keys = if window_reuse() { keys_of(&map, s).len() } else { 1 };
+            if Arc::strong_count(s) == keys && crate::host::references(&s.buffer) > 1 {
+                buffers.insert(s.buffer.as_raw() as usize);
+                if buffers.len() >= 256 {
+                    break;
+                }
+            }
+        }
+        buffers
+    };
+    if !buffers.is_empty() {
+        let n = crate::descriptor::unpin_idle_buffers(&buffers);
+        UNPINNED.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Since the start: descriptor slots [`unpin_idle`] unmade.
+pub(crate) static UNPINNED: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn let_go_idle() {
     if window_move() {
         move_covered();
@@ -3893,7 +4087,7 @@ pub(crate) fn let_go_idle() {
     let mut idle_ms = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let bytes = map.iter().filter(|(key, s)| own_key(key, s)).map(|(_, s)| s.len).sum();
-        window_idle_ms(idle_ms, bytes, window_idle_s())
+        window_idle_ms_past(idle_ms, bytes, window_idle_s(), windows_many())
     };
     // (Free memory that asks for more than that goes unbounded, as before.)
     let ruled = idle_ms < by_ram && keep == u64::MAX;
@@ -3901,6 +4095,7 @@ pub(crate) fn let_go_idle() {
         idle_ms = by_ram;
     }
     let ruled = ruled && idle_ms < by_ram;
+    unpin_idle(idle_ms);
     // First check under a shared read lock whether any window is even
     // eligible to be let go; in steady state none is, so avoiding
     // `LOOSE.write()` prevents stalling concurrent list translation threads.
@@ -3978,7 +4173,7 @@ pub(crate) fn let_go_idle() {
             });
         }
         if ruled {
-            eligible.truncate(WINDOWS_A_TURN);
+            eligible.truncate(if memcut_windows() { WINDOWS_A_TURN_CUT } else { WINDOWS_A_TURN });
         }
         let victims = if keep == u64::MAX {
             (0..eligible.len()).collect()
@@ -7415,7 +7610,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        mb.unwrap_or_else(|| by_address_most_mb(crate::host::dedicated_vram_mb(), memcut_rt_arena())) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * by_address_share());
     let (staging, data) = host.shared_buffer(len)?;
@@ -8279,6 +8474,28 @@ mod window_tests {
         assert_eq!(window_victims(&entries, 40 * M), vec![0]);
     }
 
+    /// ReVIctory 5c47b6d: windows in card memory the CPU maps
+    /// (`VICTORY_MEMCUT_BAR_CAP`) and the arenas' copies on the card
+    /// (`VICTORY_MEMCUT_RT_ARENA`) by the card's memory; this PC's card
+    /// reports 16,304 MiB.
+    #[test]
+    fn mapped_windows_and_arenas_follow_the_cards_memory() {
+        use super::{by_address_most_mb, capped_mapped_mb};
+        assert_eq!(capped_mapped_mb(1024, 8 * 1024), 0);
+        assert_eq!(capped_mapped_mb(1024, 10 * 1024), 256);
+        assert_eq!(capped_mapped_mb(1024, 12 * 1024), 384);
+        assert_eq!(capped_mapped_mb(128, 12 * 1024), 128);
+        assert_eq!(capped_mapped_mb(3072, 16_304), 512);
+        assert_eq!(capped_mapped_mb(3072, 24 * 1024), 3072);
+        assert_eq!(capped_mapped_mb(3072, 0), 3072);
+        assert_eq!(capped_mapped_mb(0, 16_304), 0);
+        assert_eq!(by_address_most_mb(16_304, false), 4096);
+        assert_eq!(by_address_most_mb(16_304, true), 2048);
+        assert_eq!(by_address_most_mb(8 * 1024, true), 512);
+        assert_eq!(by_address_most_mb(12 * 1024, true), 1536);
+        assert_eq!(by_address_most_mb(24 * 1024, true), 4096);
+    }
+
     #[test]
     fn card_limits_scale_with_local_vram_budget() {
         const GIB: u64 = 1 << 30;
@@ -8383,6 +8600,15 @@ mod window_tests {
         assert!(ruled.made((8, 1), 14_001) && ruled.turn(15_000), "those of ten seconds ago do not count");
         assert!((9..17).all(|i| ruled.made((i, 1), 14_002)));
         assert!(!ruled.turn(74_001) && ruled.turn(74_002));
+        // ReVIctory 5c47b6d (`VICTORY_MEMCUT_WINDOWS`): a turn every second,
+        // sixteen borne.
+        let mut ruled = super::Ruled { cut: true, ..Default::default() };
+        assert!(ruled.turn(1_000) && !ruled.turn(1_999) && ruled.turn(2_000));
+        ruled.gone.extend((0..35).map(|i| ((i, 1), 2_000)));
+        assert!((0..16).all(|i| ruled.made((i, 1), 3_000)));
+        assert!(ruled.turn(4_000), "sixteen are borne");
+        assert!(ruled.made((16, 1), 3_001) && !ruled.turn(5_000), "seventeen are not");
+        assert_eq!(super::window_idle_ms_past(300_000, (1 << 30) + 1, 15, 1 << 30), 15_000);
     }
 
     /// A tail runs from the ask's page to the end of its 4 MiB cell, and an
@@ -8643,5 +8869,18 @@ mod held_tests {
         assert_eq!(lent(), before, "looked up again, not lent");
         let_go_held();
         crate::list::thin::translate_here(false);
+    }
+}
+#[cfg(test)]
+mod mapped_share_tests {
+    use super::mapped_share_for;
+
+    #[test]
+    fn the_windows_stop_under_the_texture_line() {
+        assert_eq!(mapped_share_for(85), 80);
+        assert_eq!(mapped_share_for(70), 65);
+        // Never above 90, never under 10.
+        assert_eq!(mapped_share_for(97), 90);
+        assert_eq!(mapped_share_for(12), 10);
     }
 }

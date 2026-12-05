@@ -291,8 +291,24 @@ pub(crate) fn available_ram() -> Option<u64> {
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
+///
+/// With [`memcut_idle`] a minute instead of ten.
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
-    const KEPT_MS: u64 = 600_000;
+    vram_keep_for(budget, used, memcut_idle())
+}
+
+/// Whether what is kept while there is room is kept for shorter (ReVIctory
+/// 5c47b6d, `VICTORY_MEMCUT_IDLE`, on; `0`: as before): host copies of
+/// textures under the line a minute instead of ten ([`vram_keep`]), and with
+/// 12 GB of the PC's memory free what is held in it 20 s instead of five
+/// minutes ([`ram_idle_ms`]). What goes is made again when it is next used.
+pub(crate) fn memcut_idle() -> bool {
+    crate::memcut!("IDLE")
+}
+
+/// [`vram_keep`]; `cut`: [`memcut_idle`].
+pub(crate) fn vram_keep_for(budget: u64, used: u64, cut: bool) -> (u64, u64) {
+    let kept_ms: u64 = if cut { 60_000 } else { 600_000 };
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 3_000;
     if budget == 0 {
@@ -300,7 +316,7 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
     let share = |percent: u64| budget / 100 * percent;
     if used < share(85) {
-        (KEPT_MS, u64::MAX)
+        (kept_ms, u64::MAX)
     } else if used < share(93) {
         (IDLE_MS, used - share(80))
     } else {
@@ -598,16 +614,23 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     // Under the commit floor (`crate::commit`): the shortest, whatever free
     // memory says.
     if crate::commit::pressed() {
-        return ram_idle_for(Some(0), false);
+        return ram_idle_cut(Some(0), false, false);
     }
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    ram_idle_cut(effective, keep_freed() && !crate::residency::limited_host_ram(), memcut_idle())
 }
 
+#[cfg(test)]
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
+    ram_idle_cut(avail_phys, keep, false)
+}
+
+/// [`ram_idle_ms`]'s rule; `cut`: [`memcut_idle`], 20 s instead of five
+/// minutes with 12 GB free (ReVIctory 5c47b6d).
+fn ram_idle_cut(avail_phys: Option<u64>, keep: bool, cut: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const KEPT_MS: u64 = 300_000;
+    let kept_ms: u64 = if cut { 20_000 } else { 300_000 };
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
-        return KEPT_MS;
+        return kept_ms;
     }
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
@@ -780,6 +803,9 @@ fn sweep() {
         trim_spare_chunks();
         trim_batch_buffers();
         preludes::trim(FINISHED.load(Ordering::Acquire));
+        // The big blocks kept for reuse (`VICTORY_MEMCUT_BIGALLOC`,
+        // ReVIctory 5c47b6d).
+        crate::bigalloc::trim();
     });
     let memory = host().and_then(|h| {
         if crate::vram::on()
@@ -869,10 +895,14 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
+///
+/// 16 unless set on a PC of little memory, and on a card of 12 GB or less
+/// with `VICTORY_MEMCUT_SMALL_CARDS` ([`memcut_small_card`]).
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        let short = crate::residency::limited_host_ram() || memcut_small_card(12_288);
+        let default = if short { 16 } else { 64 };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
@@ -1253,6 +1283,39 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// The host adapter's dedicated memory in MiB, once the device is made (0:
+/// not yet, or not known).
+static DEDICATED_VRAM_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the card has `most_mb` of dedicated memory or less, for what the
+/// memory cut does on small cards only (ReVIctory 5c47b6d,
+/// `VICTORY_MEMCUT_SMALL_CARDS`, on; `0`: as on any card, as before): objects
+/// let go wait 16 submissions instead of 64 on cards of 12 GB or less
+/// ([`bury_lag`]), and on cards of 8 GB or less texture levels step down from
+/// 72 % of the budget and to the smallest at 84 %
+/// (`crate::resource::pressure_side_now`). Nothing of it on a card of 16 GB.
+pub(crate) fn memcut_small_card(most_mb: u64) -> bool {
+    crate::memcut!("SMALL_CARDS") && (1..=most_mb).contains(&dedicated_vram_mb())
+}
+
+/// The card's dedicated memory in MiB (0: unknown), which the tiers of the
+/// memory cut read (ReVIctory 5c47b6d, `VICTORY_MEMCUT_*`): up to 8,192 a
+/// card of 8 GB, to 12,288 one of 10 to 12, to 16,384 (16,896) one of 16.
+///
+/// The host adapter's once the device is made. Before that (the title's
+/// texture pool is sized before the title runs, `apps/victory` run.rs) the
+/// adapter the device will be made on is asked, once
+/// (`victory_shader::emit::host::preferred_adapter_memory`): ReVIctory read
+/// 0 there, so its pool's tiers never applied.
+pub fn dedicated_vram_mb() -> u64 {
+    let made = DEDICATED_VRAM_MB.load(Ordering::Relaxed);
+    if made != 0 {
+        return made;
+    }
+    static ASKED: OnceLock<u64> = OnceLock::new();
+    *ASKED.get_or_init(|| victory_shader::emit::host::preferred_adapter_memory().map_or(0, |bytes| bytes >> 20))
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1380,11 +1443,13 @@ fn create() -> windows::core::Result<Host> {
         if let Some(adapter) = adapter.as_ref() {
             if let Ok(desc) = adapter.GetDesc1() {
                 let name = String::from_utf16_lossy(&desc.Description);
+                let vram_mb = (desc.DedicatedVideoMemory as u64) >> 20;
+                DEDICATED_VRAM_MB.store(vram_mb, Ordering::Relaxed);
                 tracing::info!(
                     adapter = name.trim_end_matches('\0'),
                     vendor = format_args!("{:#06x}", desc.VendorId),
                     device = format_args!("{:#06x}", desc.DeviceId),
-                    vram_mb = desc.DedicatedVideoMemory >> 20,
+                    vram_mb,
                     "host D3D12 adapter"
                 );
             }
@@ -1670,6 +1735,10 @@ fn trim_unneeded() {
     }
     upq::trim();
     send::trim();
+    // ReVIctory 5c47b6d: the big blocks kept (`VICTORY_MEMCUT_BIGALLOC`) and
+    // the heap's free pages (`VICTORY_MEMCUT_HEAP_COMPACT`) now and then.
+    crate::bigalloc::trim_periodic();
+    crate::commit::compact_heap_periodic();
 }
 
 /// Lets go of the spare batch buffers (under the commit floor,
@@ -2456,6 +2525,20 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
+/// [`SPARE_MOST`] and [`SPARE_KEPT`] with [`memcut_spares`]: 32 and 64 MB.
+const SPARE_MOST_CUT: u64 = 32 << 20;
+const SPARE_KEPT_CUT: u64 = 64 << 20;
+
+/// Whether fewer spare buffers are kept between their uses (ReVIctory
+/// 5c47b6d, `VICTORY_MEMCUT_SPARES`, on; `0`: as before): scratch chunks no
+/// list holds ([`SPARE_MOST_CUT`], [`SPARE_KEPT_CUT`]), the memory what is
+/// sent goes through (`send`: 64 MB of the card's or 128 of the PC's, where
+/// it was 256 and 768, and what is idle past 32 MB goes, where it was 64),
+/// and idle host lists (`crate::list`: 256 lists and 128 MB of upload memory,
+/// where it was 512 and 256 MB). What is not kept is made again when asked.
+pub(crate) fn memcut_spares() -> bool {
+    crate::memcut!("SPARES")
+}
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2541,7 +2624,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                     && !crate::residency::limited_host_ram()
                     && !crate::commit::low()
                     && !crate::residency::short();
-                let limit = if keep { SPARE_KEPT } else { SPARE_MOST };
+                let limit = match (keep, memcut_spares()) {
+                    (true, false) => SPARE_KEPT,
+                    (false, false) => SPARE_MOST,
+                    (true, true) => SPARE_KEPT_CUT,
+                    (false, true) => SPARE_MOST_CUT,
+                };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -7993,6 +8081,18 @@ impl HostList {
         *self.read_copies.lock().unwrap_or_else(|e| e.into_inner()) = ReadCopies::default();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // An indirect scratch buffer of more than 1 MiB goes with the reset
+        // (ReVIctory 5c47b6d, `VICTORY_MEMCUT_INDIRECT_ARGS`, on; `0`: kept
+        // for the list's life, as before): one burst's buffer is not held by
+        // every pooled list. Made again, at its size, when next asked.
+        if crate::memcut!("INDIRECT_ARGS") {
+            let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|&(_, cap)| cap > 1 << 20)
+                && let Some((buffer, _)) = slot.take()
+            {
+                retire_resource(buffer);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -14225,7 +14325,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 84 * gib).0, 600_000);
+        assert_eq!(super::vram_keep_for(100 * gib, 84 * gib, false).0, 600_000);
+        // ReVIctory 5c47b6d (`VICTORY_MEMCUT_IDLE`): a minute.
+        assert_eq!(super::vram_keep_for(100 * gib, 84 * gib, true).0, 60_000);
+        assert_eq!(super::vram_keep_for(100 * gib, 88 * gib, true), (5_000, 8 * gib));
         // Past it: the longest idle ones, enough to come down.
         assert_eq!(vram_keep(100 * gib, 88 * gib), (5_000, 8 * gib));
         assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 11 * gib));
@@ -14237,6 +14340,8 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn ram_idle_ms_scales_with_pressure() {
         let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
         assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
+        assert_eq!(super::ram_idle_cut(Some(12 << 30), true, true), 20_000);
+        assert_eq!(super::ram_idle_cut(Some((12 << 30) - 1), true, true), 10_000);
         assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
         assert_eq!(super::ram_idle_for(None, true), 10_000);
         let gib = 1024 * 1024 * 1024;

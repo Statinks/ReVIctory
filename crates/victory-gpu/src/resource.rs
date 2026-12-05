@@ -1375,6 +1375,12 @@ fn pressure_side_now(percent: u64) -> u64 {
     let on = set.unwrap_or_else(crate::vram::gap_on);
     let stop = crate::vram::room_percent();
     let line = crate::vram::on().then(crate::vram::target_percent);
+    // On cards of 8 GB or less levels step down from 72 % and to the
+    // smallest at 84 %, so that a texture budget of 1.5-2 GiB does not
+    // thrash (`VICTORY_MEMCUT_SMALL_CARDS`, ReVIctory 5c47b6d).
+    if crate::host::memcut_small_card(8192) {
+        return pressure_side(percent, Some(72), 84);
+    }
     pressure_side(percent, line.map(|line| midway(line, stop, on)), stop)
 }
 
@@ -2235,7 +2241,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
+    // (Under the floor only while the card is under 95 % of its budget,
+    // `VICTORY_MEMCUT_ROOM_CEILING`, ReVIctory 5c47b6d: past it the floor
+    // pushed the card into the system's paging.)
+    let under_ceiling = !crate::memcut!("ROOM_CEILING")
+        || memory.is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used) * 100 < u128::from(budget) * 95);
+    if filled < floor && under_ceiling {
         return true;
     }
     match memory {
@@ -2349,13 +2360,32 @@ pub(crate) static ROOM_BY_HOLES: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// loads and gets it back as the targets are made.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
+    /// ReVIctory 5c47b6d (`VICTORY_MEMCUT_TARGETS_ROOM`, on; `0`: as
+    /// before): what is kept is a quarter of the budget at most, and it
+    /// settles once the world has run 300 frames with 256 MB of targets.
+    fn memcut_targets_room() -> bool {
+        crate::memcut!("TARGETS_ROOM")
+    }
     use std::sync::atomic::Ordering::Relaxed;
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or_else(
+                || {
+                    // A quarter of the budget at most on smaller cards
+                    // (`VICTORY_MEMCUT_TARGETS_ROOM`, ReVIctory 5c47b6d).
+                    let budget = memcut_targets_room()
+                        .then(|| crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget))
+                        .flatten();
+                    match budget {
+                        Some(budget) if budget > 0 => (budget / 4).min(3072 << 20),
+                        _ => 3072 << 20,
+                    }
+                },
+                |mb| mb.min(8192) << 20,
+            )
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
@@ -2363,10 +2393,14 @@ pub(crate) fn targets_room_kept() -> u64 {
         return most.saturating_sub(targets);
     }
     // When the targets first reached half of what is kept for them, plus
-    // one (0: they are under it).
+    // one (0: they are under it). With `VICTORY_MEMCUT_TARGETS_ROOM` also
+    // 256 MB of them past the 300th frame: runs whose targets stay under
+    // half (8 GB cards, 1080p, a Series S) held the rest kept for good.
     static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
-    let since = if targets >= most / 2 {
+    let world_up =
+        targets >= most / 2 || (memcut_targets_room() && targets >= 256 << 20 && crate::frame::current() >= 300);
+    let since = if world_up {
         match SINCE.compare_exchange(0, now + 1, Relaxed, Relaxed) {
             Ok(_) => now + 1,
             Err(was) => was,
@@ -3210,6 +3244,14 @@ pub(crate) fn let_go_idle() {
     title_census();
     if title && !empties_only {
         shrink_held(most);
+    } else if crate::memcut!("SHRINK_HELD")
+        && crate::vram::title_frees()
+        && memory.is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 70)
+    {
+        // From 70 % of the budget, under the line too: 64 MB at most each
+        // half second (`VICTORY_MEMCUT_SHRINK_HELD`, ReVIctory 5c47b6d; `0`:
+        // only over the line, as before). New copies are made and uploaded.
+        shrink_held(64 << 20);
     }
     let mut by_age: Vec<(usize, Option<u64>)> = Vec::new();
     let mut as_backed: std::collections::HashMap<usize, crate::vram::Backing> = std::collections::HashMap::new();
@@ -3288,7 +3330,10 @@ pub(crate) fn let_go_idle() {
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
-    const PART: usize = 8192;
+    // (32,768 with `VICTORY_MEMCUT_TEXTURE_SWEEP`, ReVIctory 5c47b6d; `0`:
+    // 8,192, as before: the copies kept for a minute instead of ten,
+    // `crate::host::memcut_idle`, are looked at four times as often.)
+    let part_most: usize = if crate::memcut!("TEXTURE_SWEEP") { 32_768 } else { 8192 };
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
@@ -3297,9 +3342,9 @@ pub(crate) fn let_go_idle() {
     } else if whole || idle_ms < 60_000 {
         usize::MAX
     } else {
-        PART
+        part_most
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    let from = if part == part_most { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
     // Copies whose title memory is no longer committed ([`dead_sweep`]):
@@ -3342,8 +3387,8 @@ pub(crate) fn let_go_idle() {
                 return false;
             }
             looked += 1;
-            if part == PART {
-                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            if part == part_most {
+                FROM.store(if looked == part_most { at + 1 } else { 0 }, Relaxed);
             }
         }
         let idle_ms = if unmapped { dead_ms } else { idle_ms };
@@ -3352,6 +3397,36 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
+        if used != 0 && (!fills(&r.desc) || crate::texture::host_wrote(at)) && dead_target(r, used) {
+            // A placed target or unordered buffer whose title memory is gone
+            // and that nothing holds (`VICTORY_MEMCUT_DEAD_TARGETS`).
+            let gone = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let idle = made.as_ref().is_some_and(|(host, _)| {
+                    std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1
+                        && crate::host::long_ago(r.host.used.load(Relaxed), DEAD_TARGET_MS, IDLE_FRAMES)
+                });
+                if idle {
+                    crate::texture::unstage(at as This);
+                    r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.wrote();
+                    made.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                DEAD_TARGETS_GONE[0].fetch_add(1, Relaxed);
+                DEAD_TARGETS_GONE[1].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                given += gives.unwrap_or(host.bytes);
+                crate::host::retire(host);
+            }
+            return true;
+        }
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             return true;
         }
@@ -3427,6 +3502,41 @@ pub(crate) fn let_go_idle() {
 /// memory was no longer committed ([`dead_sweep`]), and their bytes.
 #[cfg(windows)]
 pub(crate) static DEAD_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How long a placed target must have been unused for [`dead_target`].
+#[cfg(windows)]
+const DEAD_TARGET_MS: u64 = 30_000;
+
+/// Since the start: host copies [`dead_target`] let go, and their bytes.
+#[cfg(windows)]
+pub(crate) static DEAD_TARGETS_GONE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether texture `r`, one the title does not fill or the host wrote (a
+/// render target, depth, an unordered buffer), placed in title memory, last
+/// used at `used`, is to be let go by [`let_go_idle`] whatever the card's
+/// room (ReVIctory 5c47b6d, `VICTORY_MEMCUT_DEAD_TARGETS`, on; `0`: such
+/// copies stay until the policy takes them, as before): unused for 30 s, and
+/// the first 64 KiB of its title memory no longer committed, so the title let
+/// it go. What [`dead_sweep`] does for textures the title fills.
+///
+/// Not with the table of streamed pages (`VICTORY_SOFT_PAGES`, as
+/// [`dead_sweep`]), and not in memory only the GPU uses (`VICTORY_GPU_ONLY`),
+/// whose pages need not be committed and whose copy is all there is.
+#[cfg(windows)]
+fn dead_target(r: &Resource, used: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    if !crate::memcut!("DEAD_TARGETS") || crate::soft::soft_pages_level() != 0 {
+        return false;
+    }
+    let at = r.data();
+    r.host.placed.load(Relaxed)
+        && !at.is_null()
+        && crate::host::long_ago(used, DEAD_TARGET_MS, IDLE_FRAMES)
+        && !crate::watch::gpu_only(at as usize, at as usize + (64 << 10))
+        && crate::texture::mapped_bytes(at.cast_const(), 64 << 10) == 0
+}
 
 /// Whether [`let_go_idle`] also lets go, whatever the card's room, the host
 /// copies of textures the title fills, the host never wrote, and nothing
@@ -4599,8 +4709,10 @@ fn texture_at_locked(address: u64, desc: &[u32; 14]) -> Option<This> {
     let shard = placed_shard(address);
     let mut map = crate::list::thin::locked(&PLACED_TEXTURES[shard], crate::list::thin::Cost::Placed);
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
-    if raw != key {
+    // the log: `placed_filler_twins`). Only builds with diagnostics log it,
+    // so only they keep the table of what was asked (ReVIctory 5c47b6d: some
+    // 255,000 entries for good otherwise).
+    if cfg!(feature = "diagnostics") && raw != key {
         let mut seen = PLACED_RAW[shard].lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {

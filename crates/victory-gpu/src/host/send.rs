@@ -120,9 +120,16 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]); a
+/// quarter of it, 64 and 128 MB, with `VICTORY_MEMCUT_SPARES` (ReVIctory
+/// 5c47b6d, [`super::memcut_spares`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    match (on_card(), super::memcut_spares()) {
+        (true, false) => 256 << 20,
+        (false, false) => 768 << 20,
+        (true, true) => 64 << 20,
+        (false, true) => 128 << 20,
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -180,7 +187,8 @@ pub(super) fn trim() {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     let now = super::now_ms();
     let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
-    let mut go = crate::vram::idle_beyond(&things, 64 << 20);
+    // (32 MB with `VICTORY_MEMCUT_SPARES`.)
+    let mut go = crate::vram::idle_beyond(&things, if super::memcut_spares() { 32 << 20 } else { 64 << 20 });
     go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
     for i in go {
         // (Not in use: its submission ran.)

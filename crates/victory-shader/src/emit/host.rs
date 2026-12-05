@@ -100,6 +100,42 @@ fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL
     Ok(sm.HighestShaderModel)
 }
 
+/// The dedicated memory, in bytes, of the adapter [`create_preferred_device`]
+/// would make its device on, asked without making one: the adapter
+/// `VICTORY_D3D12_ADAPTER` names, else the first hardware adapter by
+/// high-performance preference (without the shader model test, which needs
+/// a device). `None` if DXGI says nothing.
+pub fn preferred_adapter_memory() -> Option<u64> {
+    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = requested.trim();
+    // SAFETY: plain adapter queries.
+    unsafe {
+        if !requested.is_empty() {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            for index in 0.. {
+                let adapter = factory.EnumAdapters1(index).ok()?;
+                let desc = adapter.GetDesc1().ok()?;
+                let name = String::from_utf16_lossy(&desc.Description);
+                if !software(&desc) && adapter_matches(requested, index, name.trim_end_matches('\0')) {
+                    return Some(desc.DedicatedVideoMemory as u64);
+                }
+            }
+            return None;
+        }
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        for index in 0.. {
+            let adapter =
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()?;
+            if let Ok(desc) = adapter.GetDesc1()
+                && !software(&desc)
+            {
+                return Some(desc.DedicatedVideoMemory as u64);
+            }
+        }
+        None
+    }
+}
+
 /// Create the device used by the runtime and offline pipeline checks.
 /// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` takes priority.
 /// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's

@@ -63,13 +63,20 @@ const STEP: u64 = 8 << 20;
 /// play-20261127-182840 and -183100) and the frame took 100-140 ms instead
 /// of 50-80 from the moment it did. Without the builder six slots held
 /// 536 MB for 2 MB a frame.
+///
+/// With [`memcut`] 128 MB unless set, 64 on a card of 8 GB or less.
 fn keep() -> Option<u64> {
     static KEEP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
+        let default = match (memcut(), super::dedicated_vram_mb()) {
+            (false, _) => 256,
+            (true, 1..=8192) => 64,
+            (true, _) => 128,
+        };
         let mb = std::env::var("VICTORY_UP_QUEUE_KEEP_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256);
+            .unwrap_or(default);
         (mb > 0).then_some(mb << 20)
     })
 }
@@ -122,6 +129,17 @@ fn room(held: u64, need: u64, keep: u64, idle: &[u64]) -> Option<Vec<usize>> {
     (held + need <= keep).then_some(out)
 }
 
+/// Whether the queue keeps less of the card's memory (ReVIctory 5c47b6d,
+/// `VICTORY_MEMCUT_UPQ`, on; `0`: as before): [`keep`] 128 MB (64 on 8 GB
+/// cards) where it was 256; a buffer of 32 MB or more that no submission
+/// filled a quarter of for 10 s (2 s with the card over the policy's line)
+/// goes even while small submissions keep using it, as one made for a burst
+/// at the start and then used for 1-2 MB a frame; and what is idle goes past
+/// 16 MB (8 over the line), where it was 32 ([`trim`]).
+fn memcut() -> bool {
+    crate::memcut!("UPQ")
+}
+
 /// One submission's: a copy list and our buffer in the card's memory.
 pub(super) struct Slot {
     allocator: ID3D12CommandAllocator,
@@ -129,6 +147,8 @@ pub(super) struct Slot {
     bounce: Option<(ID3D12Resource, u64)>,
     /// When its submission came back (`crate::host::now_ms`).
     used: u64,
+    /// When a submission last filled a quarter of `bounce` or more ([`memcut`]).
+    big_used: u64,
 }
 
 // SAFETY: free-threaded D3D12 objects, used by one submission at a time.
@@ -197,7 +217,7 @@ fn make_slot(device: &ID3D12Device) -> Option<Slot> {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Slot { allocator, list, bounce: None, used: 0 })
+            Ok(Slot { allocator, list, bounce: None, used: 0, big_used: 0 })
         })()
         .ok()
     }
@@ -286,8 +306,13 @@ pub(super) unsafe fn send(
         };
         super::name(&made, || format!("copies in the card's memory: what goes up, {} MB", size >> 20));
         slot.bounce = Some((made, size));
+        slot.big_used = super::now_ms();
         q.held += size;
         HELD.store(q.held, Relaxed);
+    } else if let Some(&(_, cap)) = slot.bounce.as_ref()
+        && total >= cap / 4
+    {
+        slot.big_used = super::now_ms();
     }
     let (bounce, _) = slot.bounce.clone()?;
     // SAFETY: the slot's last submission has run (it came back with its
@@ -347,13 +372,33 @@ pub(super) fn give_back(mut slot: Slot) {
 /// MB of them (`crate::vram::trim_idle`): each is as big as the most a
 /// submission of its slot ever sent.
 pub(super) fn trim() {
+    let cut = memcut();
+    let pressured = cut && crate::vram::over_line_lately();
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(q)) = guard.as_mut() else { return };
     let now = super::now_ms();
+    if cut {
+        let oversized_ms = if pressured { 2_000 } else { 10_000 };
+        for slot in &mut q.free {
+            if let Some((_, size)) = slot.bounce
+                && size >= 32 << 20
+                && now.saturating_sub(slot.big_used) >= oversized_ms
+            {
+                slot.bounce = None;
+                q.held -= size;
+                crate::vram::TRIMMED[0].fetch_add(size, Relaxed);
+            }
+        }
+    }
+    let keep_idle = match (cut, pressured) {
+        (false, _) => 32 << 20,
+        (true, false) => 16 << 20,
+        (true, true) => 8 << 20,
+    };
     let things: Vec<(u64, u64)> =
         q.free.iter().map(|s| (s.bounce.as_ref().map_or(0, |b| b.1), now.saturating_sub(s.used))).collect();
     // (Idle slots' buffers are not in use: their submissions ran.)
-    for i in crate::vram::idle_beyond(&things, 32 << 20) {
+    for i in crate::vram::idle_beyond(&things, keep_idle) {
         if let Some((_, gone)) = q.free[i].bounce.take() {
             q.held -= gone;
             crate::vram::TRIMMED[0].fetch_add(gone, Relaxed);

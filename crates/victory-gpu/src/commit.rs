@@ -188,6 +188,26 @@ fn compact_heap() {
     unsafe { HeapCompact(GetProcessHeap(), 0) };
 }
 
+/// [`compact_heap`] every 30 s at most whatever the commit says (ReVIctory
+/// 5c47b6d, `VICTORY_MEMCUT_HEAP_COMPACT`, on; `0`: only under the floor, as
+/// before), so that what our own small blocks freed goes back to the system
+/// on PCs whose commit never comes near the floor. (ReVIctory also has
+/// `mi_collect` purge mimalloc's segments there; mega does not link mimalloc.)
+/// On the sweep's thread (`crate::host`'s idle trim): `HeapCompact` walks the
+/// heap under its lock, which every other thread's allocation then waits for.
+pub(crate) fn compact_heap_periodic() {
+    if !crate::memcut!("HEAP_COMPACT") {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 30_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    compact_heap();
+}
+
 /// Each sweep while [`pressed`]: `release` lets go of the caches the
 /// caller owns; then the heap's free pages. Said once when the valve first
 /// engages, with what it gave back.
