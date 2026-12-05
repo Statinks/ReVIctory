@@ -162,12 +162,19 @@ struct Seen {
 
 /// What a View press asks of the toggle; `next`, the title's next distance
 /// from `seen.distance`, only asked in the normal state at a distance.
+///
+/// Leaving is not held back by the phone or a forced view: the title's own
+/// toggle out of first person asks neither (only its way in does), and with
+/// them the user's drive of 2026-12-05 went into first person by View and
+/// never out of it (no `Leave` in play-20261205-020617 / -021351).
 fn step(seen: Seen, next: impl FnOnce() -> i32) -> Option<Step> {
+    if seen.state == FIRST_PERSON {
+        return Some(Step::Leave);
+    }
     if seen.phone || seen.forced {
         return None;
     }
     match seen.state {
-        FIRST_PERSON => Some(Step::Leave),
         NORMAL if !seen.fourth && (0..PAST_THREE).contains(&seen.distance) && next() >= PAST_THREE => Some(Step::Enter),
         _ => None,
     }
@@ -226,6 +233,9 @@ unsafe extern "system" fn toggle_pressed(count: u32, events: *const usize, actio
         let next: Next = unsafe { std::mem::transmute::<usize, Next>(TITLE_NEXT.load(Relaxed)) };
         unsafe { next(context, from) }
     };
+    if action == TOGGLE {
+        note_update(context, &seen, &pressed);
+    }
     let (yes, asked) = answer(action, pressed, seen, next);
     if let Some((seen, step)) = asked {
         // SAFETY: no arguments; the calling thread's id.
@@ -233,6 +243,39 @@ unsafe extern "system" fn toggle_pressed(count: u32, events: *const usize, actio
         tracing::info!(?step, ?seen, thread, context = format_args!("{context:#x}"), "first person: View asks for the title's toggle");
     }
     u8::from(yes)
+}
+
+/// The view state last seen at the toggle's call, and how many lines
+/// [`note_update`] has written.
+static LAST_STATE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+static NOTED: AtomicUsize = AtomicUsize::new(0);
+
+/// For the log (at most 200 lines): the view state each time it changes,
+/// and a View press the hook does not act on, with the bytes it reads and
+/// the title's latch (`+0xe9`) and its two holds on the way in (`+0xd3`,
+/// `+0xde`). Says whether the title still asks for its toggle in first
+/// person, and what holds a press back.
+fn note_update(context: usize, seen: &impl Fn() -> Seen, pressed: &impl Fn(u32) -> bool) {
+    if NOTED.load(Relaxed) >= 200 {
+        return;
+    }
+    let now = seen();
+    let view = VIEW.iter().any(|&v| pressed(v));
+    let changed = LAST_STATE.swap(now.state, Relaxed) != now.state;
+    let idle = view && now.state != NORMAL && step(now, || PAST_THREE - 1).is_none();
+    if !changed && !idle {
+        return;
+    }
+    NOTED.fetch_add(1, Relaxed);
+    // SAFETY: the context the title is updating on this thread.
+    let byte = |at: usize| unsafe { std::ptr::read((context + at) as *const u8) };
+    let (latch, hold_d3, hold_de) = (byte(0xe9), byte(0xd3), byte(0xde));
+    let raw = [byte(REQUEST), byte(PHONE[0]), byte(PHONE[1]), byte(FORCED)];
+    if changed {
+        tracing::info!(seen = ?now, latch, hold_d3, hold_de, ?raw, context = format_args!("{context:#x}"), "first person: view state changed");
+    } else {
+        tracing::info!(seen = ?now, latch, hold_d3, hold_de, ?raw, context = format_args!("{context:#x}"), "first person: View pressed, the hook does not act");
+    }
 }
 
 /// Patches the call when `VICTORY_FIRST_PERSON` asks for it (`None`: not
@@ -412,10 +455,15 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_asked_with_the_phone_up_or_a_view_forced() {
-        for state in [NORMAL, FIRST_PERSON] {
-            assert_eq!(step(Seen { phone: true, ..seen(state, 2) }, || 3), None);
-            assert_eq!(step(Seen { forced: true, ..seen(state, 2) }, || 3), None);
-        }
+    fn the_way_in_waits_for_the_phone_and_a_forced_view() {
+        assert_eq!(step(Seen { phone: true, ..seen(NORMAL, 2) }, || 3), None);
+        assert_eq!(step(Seen { forced: true, ..seen(NORMAL, 2) }, || 3), None);
+    }
+
+    /// As the title's own toggle out of first person, which asks neither.
+    #[test]
+    fn the_way_out_does_not_wait_for_the_phone_or_a_forced_view() {
+        assert_eq!(step(Seen { phone: true, ..seen(FIRST_PERSON, 2) }, || 3), Some(Step::Leave));
+        assert_eq!(step(Seen { forced: true, ..seen(FIRST_PERSON, 2) }, || 3), Some(Step::Leave));
     }
 }
