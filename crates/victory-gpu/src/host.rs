@@ -12173,6 +12173,93 @@ mod present_status_tests {
     }
 }
 
+/// A present's two planes, for drawing its interface apart from the scene
+/// (FSR frame generation with the interface plane: `crate::framegen::ui_over`).
+struct PlanePair<'a> {
+    /// The scene plane, its state (kept between uses) and view format.
+    scene: (&'a ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT),
+    /// The interface plane, likewise.
+    over: (&'a ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT),
+    /// The composer's slot of this present (its views of the two planes).
+    slot: usize,
+    /// The output's size.
+    size: (u32, u32),
+}
+
+impl PlanePair<'_> {
+    /// Records the interface (`part`: [`crate::compose::Part::Interface`]
+    /// alone, or `InterfaceOver` blended over what `target` holds) into
+    /// `target`, of the output's size and the swap chain's format, which is
+    /// in `held` and goes back to it; the planes from their states and back.
+    /// Whether it was recorded.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        host: &Host,
+        composer: &mut crate::compose::Composer,
+        list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource,
+        held: D3D12_RESOURCE_STATES,
+        part: crate::compose::Part,
+    ) -> bool {
+        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let mut pre = Vec::with_capacity(3);
+        let mut post = Vec::with_capacity(3);
+        for (plane, state) in [(self.scene.0, self.scene.1), (self.over.0, self.over.1)] {
+            if state != read {
+                pre.push(transition(plane, state, read));
+                post.push(transition(plane, read, state));
+            }
+        }
+        if held != target_state {
+            pre.push(transition(target, held, target_state));
+            post.push(transition(target, target_state, held));
+        }
+        // SAFETY: an open list; live planes and target, each in the state
+        // named and back to it.
+        unsafe {
+            if !pre.is_empty() {
+                list.ResourceBarrier(&pre);
+            }
+            let recorded = composer.record_part(
+                host,
+                self.slot,
+                list,
+                [(self.scene.0, self.scene.2), (self.over.0, self.over.2)],
+                target,
+                self.size,
+                part,
+            );
+            if !post.is_empty() {
+                list.ResourceBarrier(&post);
+            }
+            match recorded {
+                Ok(()) => true,
+                Err(e) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!(error = %e, ?part, "the interface plane could not be drawn apart from the scene"));
+                    false
+                }
+            }
+        }
+    }
+
+    /// Lays the interface over the scene in `back` (in the copy destination
+    /// state, and left in it): the picture the two planes composed make.
+    fn draw_into_buffer(
+        host: &Host,
+        composer: &mut Option<crate::compose::Composer>,
+        interface: Option<&PlanePair<'_>>,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+    ) {
+        if let (Some(c), Some(i)) = (composer.as_mut(), interface) {
+            i.draw(host, c, list, back, D3D12_RESOURCE_STATE_COPY_DEST, crate::compose::Part::InterfaceOver);
+        }
+    }
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
@@ -12349,6 +12436,17 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // FSR frame generation with the interface plane
+            // (`crate::framegen::ui_over`): a present likely to get a
+            // generated frame has the scene alone in the buffer, which FFX
+            // interpolates; the interface goes over it below, once the
+            // generation is known. Else both, as before.
+            let apart = planes.is_some()
+                && p.framegen.as_ref().is_some_and(|fg| {
+                    crate::framegen::interface_plane(crate::framegen::ui_over(), fg.likely_generates())
+                        == crate::framegen::InterfacePlane::Apart
+                });
+            let compose_slot = slot.map_or(0, |i| i + 1);
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
@@ -12361,14 +12459,15 @@ impl Host {
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     list.ResourceBarrier(&pre);
-                    let compose_slot = slot.map_or(0, |i| i + 1);
-                    if let Err(err) = composer.record(
+                    let part = if apart { crate::compose::Part::Scene } else { crate::compose::Part::Both };
+                    if let Err(err) = composer.record_part(
                         self,
                         compose_slot,
                         list,
                         [(texture, base_fmt), (over, over_fmt)],
                         &back,
                         (width, height),
+                        part,
                     ) {
                         copy.close();
                         drop(back);
@@ -12407,6 +12506,7 @@ impl Host {
             } else {
                 false
             };
+            let apart = apart && composed;
             if !composed {
                 let mut pre = Vec::with_capacity(2);
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
@@ -12529,21 +12629,55 @@ impl Host {
                 let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format);
                 fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
             });
+            // The interface of a present whose buffer has the scene alone:
+            // into FFX's UI texture if a frame is generated before it, else
+            // over the scene in the buffer.
+            let over = apart.then(|| crate::framegen::interface_over(generated));
+            if composed && p.framegen.is_some() {
+                let plane = if apart {
+                    crate::framegen::InterfacePlane::Apart
+                } else {
+                    crate::framegen::InterfacePlane::Composed
+                };
+                crate::framegen::log_interface(plane, over, generated);
+            }
+            let interface = planes.map(|(over, over_state, base_fmt, over_fmt)| {
+                PlanePair { scene: (texture, state, base_fmt), over: (over, over_state, over_fmt), slot: compose_slot, size: (width, height) }
+            });
+            let mut into_buffer = over == Some(crate::framegen::InterfaceOver::Buffer);
             match p.framegen.as_mut() {
                 // Generating: the overlay in a texture of its own that FFX
-                // lays over each presented frame, not interpolated.
+                // lays over each presented frame, not interpolated; with
+                // the interface plane apart, the interface under it.
                 Some(fg) if generated => {
                     let panel = &mut p.panel;
+                    let composer = &mut p.composer;
                     let showing = panel.showing();
-                    fg.overlay(&self.device, buffer_size, format, showing, |ui| {
+                    let wanted = over == Some(crate::framegen::InterfaceOver::UiTexture);
+                    let mut laid = false;
+                    fg.overlay(&self.device, buffer_size, format, showing || wanted, |ui| {
                         copy.keep(ui);
                         let held = crate::framegen::Swap::OVERLAY_STATE;
-                        panel.draw_onto(self, panel_slot, copy, ui, buffer_size, format, held, true)
+                        laid = wanted
+                            && composer.as_mut().zip(interface.as_ref()).is_some_and(|(c, i)| {
+                                i.draw(self, c, list, ui, held, crate::compose::Part::Interface)
+                            });
+                        let drawn = panel.draw_onto(self, panel_slot, copy, ui, buffer_size, format, held, !laid);
+                        laid || drawn
                     });
+                    // (No texture for it: over the buffer, interpolated, as
+                    // composed.)
+                    into_buffer |= wanted && !laid;
+                    if into_buffer {
+                        PlanePair::draw_into_buffer(self, composer, interface.as_ref(), list, &back);
+                    }
                 }
                 fg => {
                     if let Some(fg) = fg {
                         fg.no_overlay();
+                    }
+                    if into_buffer {
+                        PlanePair::draw_into_buffer(self, &mut p.composer, interface.as_ref(), list, &back);
                     }
                     p.panel.draw(self, panel_slot, copy, &back, buffer_size, format);
                 }

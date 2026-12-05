@@ -31,6 +31,9 @@
 //!   interpolated. The title's HUD is kept out of interpolation by the
 //!   picture as it was before the title's UI composite, given to FFX as the
 //!   HUD-less picture ([`hudless_on`], [`capture_hudless`], [`Swap::hudless`]).
+//!   With the interface on its own plane (no UI composite in the scene, so
+//!   no HUD-less picture) the buffer gets the scene alone and the interface
+//!   goes into the overlay's texture under our overlay ([`ui_over`]).
 //!
 //! The FFI below is written by hand after the public API headers of AMD's
 //! FidelityFX SDK v2.4.0 (`ffx_api.h`, `ffx_api_types.h`,
@@ -1018,6 +1021,85 @@ fn generates(
     switched_on && has_context && (prepared_for == frame || prepares > 0)
 }
 
+/// [`generates`] as [`Swap::before_present`] will find it, told before it
+/// (the presenter must know while it records the buffer's picture): the
+/// prepares since the last present only grow until then, so `true` holds
+/// unless the context goes or the configuration is refused (`refused`: the
+/// last one was).
+fn likely(switched_on: bool, display: bool, has_context: bool, prepares: u64, refused: bool) -> bool {
+    display && !refused && generates(switched_on, has_context, u64::MAX, prepares, 0)
+}
+
+/// `VICTORY_FG_UI_OVER` (on unless `0`; with `VICTORY_AB` or `VICTORY_LIVE`
+/// naming it, on and off while the title runs): with the interface on its
+/// own plane (`VICTORY_UI_PLANE`) and frames generated, the buffer gets the
+/// scene alone, which FFX interpolates, and the interface goes into the
+/// texture FFX lays over every presented frame, real and generated, with our
+/// overlay ([`Swap::overlay`]). Its pixels are never interpolated. (With the
+/// plane the title draws no UI into the scene, so there is no HUD-less
+/// picture to take, [`capture_hudless`], and the subtitles and icons in the
+/// composed picture were interpolated: they smeared while driving.) `0`: the
+/// planes composed into the buffer, as before.
+pub(crate) fn ui_over() -> bool {
+    crate::toggled!("VICTORY_FG_UI_OVER")
+}
+
+/// Where a present with both planes puts the interface, decided as its
+/// buffer is recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterfacePlane {
+    /// Composed with the scene into the buffer, as without frame generation.
+    Composed,
+    /// The scene alone in the buffer; the interface goes over it once the
+    /// present's generation is known ([`interface_over`]).
+    Apart,
+}
+
+/// [`InterfacePlane::Apart`] with the switch on ([`ui_over`]) and a frame
+/// likely to be generated ([`Swap::likely_generates`]); else composed.
+pub(crate) fn interface_plane(switch: bool, likely_generating: bool) -> InterfacePlane {
+    if switch && likely_generating {
+        InterfacePlane::Apart
+    } else {
+        InterfacePlane::Composed
+    }
+}
+
+/// Where the interface of an [`InterfacePlane::Apart`] present goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterfaceOver {
+    /// A frame is generated before it: into FFX's UI texture, laid over
+    /// the generated frame and the real one.
+    UiTexture,
+    /// None is (the context went, the configuration was refused): blended
+    /// over the scene in the buffer ourselves, the same picture as composed.
+    Buffer,
+}
+
+pub(crate) fn interface_over(generated: bool) -> InterfaceOver {
+    if generated { InterfaceOver::UiTexture } else { InterfaceOver::Buffer }
+}
+
+/// Logs, once each, which way the interface plane goes with frame generation.
+pub(crate) fn log_interface(plane: InterfacePlane, over: Option<InterfaceOver>, generated: bool) {
+    match (plane, over) {
+        (InterfacePlane::Apart, Some(InterfaceOver::UiTexture)) => once!(
+            info,
+            "FidelityFX frame generation with the interface plane: the buffer has the scene alone, which is interpolated; the interface goes into FFX's UI texture, laid over every presented frame, real and generated, not interpolated (VICTORY_FG_UI_OVER)"
+        ),
+        (InterfacePlane::Apart, Some(InterfaceOver::Buffer)) => once!(
+            info,
+            "FidelityFX frame generation with the interface plane: a present expected to get a generated frame got none; its interface was laid over the scene in the buffer (as composed)"
+        ),
+        (InterfacePlane::Composed, _) if generated => once!(
+            info,
+            switch = ui_over(),
+            "FidelityFX frame generation with the interface plane: the interface composed into the picture FFX interpolates (VICTORY_FG_UI_OVER=0, or the first frame after generation came on)"
+        ),
+        _ => {}
+    }
+}
+
 /// The presented frame rate from the swap chain's statistics over
 /// `seconds`, if they are plausible for `real` frames: at least as many,
 /// at most four times as many.
@@ -1026,6 +1108,20 @@ fn presented_rate(before: u32, after: u32, real: u32, seconds: f64) -> Option<f6
     (seconds > 0.0 && real > 0 && shown >= real && shown <= real * 4)
         .then(|| f64::from(shown) / seconds)
 }
+
+/// How the swap chain takes our UI texture (the overlay, and the interface
+/// plane under it: [`ui_over`]). Premultiplied: composed as
+/// `ui + frame * (1 - ui.a)`, as `crate::compose` composes the planes.
+/// Double-buffered: at each `Present` FFX copies the texture, on the queue
+/// we present on, into a buffer of its own (the copy waits on the card for
+/// the previous present's compositing), and composes the generated frame and
+/// the real frame of that present from that one copy. So both get the
+/// interface of the real frame they are shown with, at the same pixels (the
+/// band, `ui_fit`, is the output's, the texture the buffer's size), and our
+/// next present's lists may draw the texture again (they run after that
+/// copy on the same queue). Without it a generated frame could take the
+/// next frame's UI, and the HUD would jump between two places.
+const UI_FLAGS: u32 = ffi::UI_PREMULTIPLIED | ffi::UI_DOUBLE_BUFFERED;
 
 /// The presenter's part: the overlay's texture and the rate meter.
 pub(crate) struct Swap {
@@ -1042,9 +1138,29 @@ pub(crate) struct Swap {
     /// The HUD-less picture as FFX takes it: the swap chain's buffers' size
     /// and format, the title's picture where the presenter puts it.
     hudless_full: Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>,
+    /// FFX refused the last configuration.
+    refused: bool,
 }
 
 impl Swap {
+    /// Whether the present being recorded will get a generated frame, as far
+    /// as can be told before [`Self::before_present`] ([`likely`]). On the
+    /// presenting thread, before it.
+    pub(crate) fn likely_generates(&self) -> bool {
+        if API.get().is_none() {
+            return false;
+        }
+        let guard = state();
+        let Some(state) = guard.as_ref() else { return false };
+        likely(
+            crate::live::FRAMEGEN.get(),
+            state.display.is_some(),
+            state.current.is_some(),
+            PREPARES.load(Relaxed),
+            self.refused,
+        )
+    }
+
     /// Makes the swap chain through FFX in place of `CreateSwapChainForHwnd`;
     /// `None` (said why) leaves it to the caller.
     pub(crate) fn create(
@@ -1138,6 +1254,7 @@ impl Swap {
                 rate: None,
                 with_hudless: 0,
                 hudless_full: None,
+                refused: false,
             },
             swap_chain,
         ))
@@ -1244,7 +1361,7 @@ impl Swap {
         let mut register = ffi::RegisterUi {
             header: ffi::Header::new(ffi::SWAPCHAIN_REGISTER_UI),
             ui,
-            flags: ffi::UI_PREMULTIPLIED | ffi::UI_DOUBLE_BUFFERED,
+            flags: UI_FLAGS,
         };
         // SAFETY: a configuration of the live swap chain context; the
         // texture is ours and the swap chain copies it at the present.
@@ -1397,6 +1514,7 @@ impl Swap {
         // SAFETY: a configuration of a live context; the callback's context
         // is its handle slot, which lives as long as it.
         let code = serialized(|| unsafe { (api.configure)(g.slot(), &mut c.header) });
+        self.refused = code != ffi::OK;
         if code != ffi::OK {
             once!(
                 warn,
@@ -1976,6 +2094,48 @@ mod tests {
         assert!(!generates(true, true, 40, 0, 41)); // menus: no upscaling
         assert!(!generates(false, true, 41, 1, 41));
         assert!(!generates(true, false, 41, 1, 41));
+    }
+
+    /// What the presenter is told before the present matches what
+    /// `before_present` finds then: every way a frame is generated is
+    /// foreseen, and a foreseen one is missed only by a refusal (or the
+    /// context going), which the presenter covers by laying the interface
+    /// over the buffer itself.
+    #[test]
+    fn a_generated_frame_is_foreseen() {
+        for switched_on in [false, true] {
+            for has_context in [false, true] {
+                for prepares in [0, 1, 3] {
+                    let will = generates(
+                        switched_on,
+                        has_context,
+                        if prepares > 0 { 9 } else { u64::MAX },
+                        prepares,
+                        9,
+                    );
+                    assert_eq!(likely(switched_on, true, has_context, prepares, false), will);
+                    assert!(!likely(switched_on, false, has_context, prepares, false));
+                    assert!(!likely(switched_on, true, has_context, prepares, true));
+                }
+            }
+        }
+    }
+
+    /// The interface plane goes apart from the scene only with the switch
+    /// on and a frame to be generated; apart, into FFX's UI texture when one
+    /// is, over the buffer when it is not after all.
+    #[test]
+    fn the_interface_plane_goes_over_the_generated_frames() {
+        assert_eq!(interface_plane(true, true), InterfacePlane::Apart);
+        assert_eq!(interface_plane(false, true), InterfacePlane::Composed);
+        assert_eq!(interface_plane(true, false), InterfacePlane::Composed);
+        assert_eq!(interface_plane(false, false), InterfacePlane::Composed);
+        assert_eq!(interface_over(true), InterfaceOver::UiTexture);
+        assert_eq!(interface_over(false), InterfaceOver::Buffer);
+        // One UI copy per present, taken by FFX at the present, for the
+        // generated frame and the real one alike; premultiplied as composed.
+        assert_eq!(UI_FLAGS, ffi::UI_PREMULTIPLIED | ffi::UI_DOUBLE_BUFFERED);
+        assert_eq!(UI_FLAGS, 0b11);
     }
 
     #[test]
