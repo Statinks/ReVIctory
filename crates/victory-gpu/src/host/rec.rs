@@ -86,11 +86,42 @@ pub(crate) struct Rec {
     held: Mutex<Held>,
 }
 
+/// Whether the device `list` belongs to takes enhanced barriers
+/// (`D3D12_OPTIONS12`), asked once; not when it cannot be asked.
+fn enhanced_barriers(list: &ID3D12GraphicsCommandList) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a live list; the out pointer is a local.
+        if unsafe { list.GetDevice(&mut device) }.is_err() {
+            return false;
+        }
+        let Some(device) = device else { return false };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        let on = known.is_ok() && o.EnhancedBarriersSupported.as_bool();
+        tracing::info!(on, "enhanced barriers taken by the device (D3D12_OPTIONS12)");
+        on
+    })
+}
+
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         let list1 = windows::core::Interface::cast::<ID3D12GraphicsCommandList1>(&list).ok();
         let list6 = windows::core::Interface::cast::<ID3D12GraphicsCommandList6>(&list).ok();
-        let list7 = windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(&list).ok();
+        // Only where the device takes enhanced barriers: the cast succeeds
+        // without them, and the first `Barrier` through it then fails
+        // (debug layer id 1343; ReVIctory PR #175).
+        let list7 = enhanced_barriers(&list)
+            .then(|| windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(&list).ok())
+            .flatten();
         Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
     }
 

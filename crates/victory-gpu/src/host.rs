@@ -486,6 +486,13 @@ pub(crate) fn mapped_at(device: &ID3D12Device, caller: &'static std::panic::Loca
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        // The one recorded list runs again only once its previous run has
+        // ended (D3D12 debug layer id 553 otherwise: two threads making
+        // card memory at once, a device removal on AMD; ReVIctory PR #175).
+        // Waited for under the lock, so no other thread sends it meanwhile.
+        if a.value > 0 && a.fence.GetCompletedValue() < a.value {
+            a.fence.SetEventOnCompletion(a.value, windows::Win32::Foundation::HANDLE::default())?;
+        }
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
