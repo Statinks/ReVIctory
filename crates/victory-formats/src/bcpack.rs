@@ -1968,8 +1968,8 @@ mod tests {
                 r
             })
             .collect();
-        let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
-        let mut slow = bc7(&t, &mut history);
+        // (Mega's lane decoder keeps its history itself.)
+        let mut slow = bc7(&t);
         let mut fast = packed_bc7(&t);
         let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
         for (i, record) in records.iter().enumerate() {
