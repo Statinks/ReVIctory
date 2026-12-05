@@ -82,6 +82,20 @@ const PRESSED_HEAD: [u8; 8] = [0x85, 0xc9, 0x74, 0x27, 0x89, 0xc8, 0x45, 0x31];
 const NEXT: usize = 0x422_4870;
 const NEXT_HEAD: [u8; 8] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83];
 
+/// The title's actions (a pointer at this image offset, the one the window
+/// reads), and the update's first list of them (count `+0xbf4`, actions
+/// `+0xbf8`), which it asks about View at +0x422417b through its own
+/// function (+0xbc3240: the same scan of `+0x24` hashes, then the action's
+/// own +0x4a8 asked). In first person the title leaves View out of the
+/// window's list (`+0xe94`; its prompt "CAMERA" greyed, and no press of it
+/// in play-20261205-023006 / -030626 after the way in); this list is the
+/// way out's other place to find it.
+const ACTIONS: usize = 0xa9b_3e18;
+const EARLY: usize = 0xbc_3240;
+const EARLY_HEAD: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x85, 0xc9];
+const EARLY_COUNT: usize = 0xbf4;
+const EARLY_LIST: usize = 0xbf8;
+
 /// The actions: the first-person toggle and View's two.
 const TOGGLE: u32 = 0x5596_a781;
 const VIEW: [u32; 2] = [0xbd4a_4d8d, 0xb363_75c2];
@@ -182,28 +196,82 @@ fn step(seen: Seen, next: impl FnOnce() -> i32) -> Option<Step> {
 
 /// The toggle's answer: the title's own (`pressed`, always asked first),
 /// else whether View asks for it; `seen` and `next` are only asked then.
+///
+/// `early`: View newly pressed in the update's first list; it asks only for
+/// the way out (in first person the window's list has no View at all).
 fn answer(
     action: u32,
     pressed: impl Fn(u32) -> bool,
+    early: bool,
     seen: impl FnOnce() -> Seen,
     next: impl FnOnce(i32) -> i32,
 ) -> (bool, Option<(Seen, Step)>) {
     if pressed(action) {
         return (true, None);
     }
-    if action != TOGGLE || !VIEW.iter().any(|&v| pressed(v)) {
+    if action != TOGGLE {
+        return (false, None);
+    }
+    let view = VIEW.iter().any(|&v| pressed(v));
+    if !view && !early {
         return (false, None);
     }
     let seen = seen();
+    if !view {
+        // (Not with the phone up: the title's phone camera is state 2 too,
+        // phone bytes set, in every such row of tonight's logs.)
+        return if seen.state == FIRST_PERSON && !seen.phone { (true, Some((seen, Step::Leave))) } else { (false, None) };
+    }
     match step(seen, || next(seen.distance)) {
         Some(s) => (true, Some((seen, s))),
         None => (false, None),
     }
 }
 
-/// The title's functions, set before the call is patched.
+/// The title's functions, set before the call is patched (`TITLE_EARLY`
+/// and `TITLE_ACTIONS` 0 when its bytes differ: no first list then).
 static TITLE_PRESSED: AtomicUsize = AtomicUsize::new(0);
 static TITLE_NEXT: AtomicUsize = AtomicUsize::new(0);
+static TITLE_EARLY: AtomicUsize = AtomicUsize::new(0);
+static TITLE_ACTIONS: AtomicUsize = AtomicUsize::new(0);
+/// View held in the first list at the last update (a press is its edge).
+static EARLY_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The update's first list of actions: count and actions, if known.
+fn early_list() -> Option<(u32, *const usize)> {
+    let at = TITLE_ACTIONS.load(Relaxed);
+    if at == 0 || TITLE_EARLY.load(Relaxed) == 0 {
+        return None;
+    }
+    // SAFETY: the title's pointer to its actions, in its image; read on its
+    // thread inside the update that reads it the same way (+0x422416e).
+    let actions = unsafe { std::ptr::read_unaligned(at as *const usize) };
+    if actions == 0 {
+        return None;
+    }
+    // SAFETY: as above, the title's own fields of its actions.
+    unsafe {
+        Some((
+            std::ptr::read_unaligned((actions + EARLY_COUNT) as *const u32),
+            std::ptr::read_unaligned((actions + EARLY_LIST) as *const usize) as *const usize,
+        ))
+    }
+}
+
+/// The hashes (`+0x24` of each action) of a list, at most 24.
+fn hashes(count: u32, list: *const usize) -> Vec<u32> {
+    if list.is_null() {
+        return Vec::new();
+    }
+    (0..count.min(24) as usize)
+        // SAFETY: the title's list of `count` actions, read as its own scan
+        // reads it, in the update that scans it.
+        .filter_map(|i| unsafe {
+            let action = std::ptr::read_unaligned(list.add(i));
+            (action != 0).then(|| std::ptr::read_unaligned((action + 0x24) as *const u32))
+        })
+        .collect()
+}
 
 type Pressed = unsafe extern "system" fn(u32, *const usize, u32) -> u8;
 type Next = unsafe extern "system" fn(usize, i32) -> i32;
@@ -233,10 +301,29 @@ unsafe extern "system" fn toggle_pressed(count: u32, events: *const usize, actio
         let next: Next = unsafe { std::mem::transmute::<usize, Next>(TITLE_NEXT.load(Relaxed)) };
         unsafe { next(context, from) }
     };
+    let mut early = false;
     if action == TOGGLE {
-        note_update(context, &seen, &pressed);
+        let list = early_list();
+        let early_pressed = |a: u32| {
+            list.is_some_and(|(n, at)| {
+                // SAFETY: set with the list (bytes checked); the title's own
+                // function, called as its update calls it.
+                let f: Pressed = unsafe { std::mem::transmute::<usize, Pressed>(TITLE_EARLY.load(Relaxed)) };
+                let down = unsafe { f(n, at, a) };
+                down != 0
+            })
+        };
+        let held = VIEW.iter().any(|&v| early_pressed(v));
+        early = held && !EARLY_HELD.swap(held, Relaxed);
+        if !held {
+            EARLY_HELD.store(false, Relaxed);
+        }
+        note_update(context, &seen, &pressed, early, || {
+            let (n, at) = list.unwrap_or((0, std::ptr::null()));
+            (hashes(count, events), hashes(n, at))
+        });
     }
-    let (yes, asked) = answer(action, pressed, seen, next);
+    let (yes, asked) = answer(action, pressed, early, seen, next);
     if let Some((seen, step)) = asked {
         // SAFETY: no arguments; the calling thread's id.
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -255,11 +342,28 @@ static NOTED: AtomicUsize = AtomicUsize::new(0);
 /// the title's latch (`+0xe9`) and its two holds on the way in (`+0xd3`,
 /// `+0xde`). Says whether the title still asks for its toggle in first
 /// person, and what holds a press back.
-fn note_update(context: usize, seen: &impl Fn() -> Seen, pressed: &impl Fn(u32) -> bool) {
+///
+/// In first person also, at most 80 lines: the update going on there (after
+/// 90 updates in it), and the actions of both lists whenever they change
+/// and are not empty (`lists`: the window's, the first), with whether View
+/// was newly pressed in the first (`early`). Says what a View press is
+/// there if neither list has it.
+fn note_update(
+    context: usize,
+    seen: &impl Fn() -> Seen,
+    pressed: &impl Fn(u32) -> bool,
+    early: bool,
+    lists: impl FnOnce() -> (Vec<u32>, Vec<u32>),
+) {
+    let now = seen();
+    if now.state == FIRST_PERSON && !now.phone {
+        note_first_person(early, lists);
+    } else {
+        FP_UPDATES.store(0, Relaxed);
+    }
     if NOTED.load(Relaxed) >= 200 {
         return;
     }
-    let now = seen();
     let view = VIEW.iter().any(|&v| pressed(v));
     let changed = LAST_STATE.swap(now.state, Relaxed) != now.state;
     let idle = view && now.state != NORMAL && step(now, || PAST_THREE - 1).is_none();
@@ -276,6 +380,31 @@ fn note_update(context: usize, seen: &impl Fn() -> Seen, pressed: &impl Fn(u32) 
     } else {
         tracing::info!(seen = ?now, latch, hold_d3, hold_de, ?raw, context = format_args!("{context:#x}"), "first person: View pressed, the hook does not act");
     }
+}
+
+/// Updates in first person in a row, lines [`note_first_person`] wrote,
+/// and the lists it last wrote.
+static FP_UPDATES: AtomicUsize = AtomicUsize::new(0);
+static FP_NOTED: AtomicUsize = AtomicUsize::new(0);
+static FP_LAST: std::sync::Mutex<(Vec<u32>, Vec<u32>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+fn note_first_person(early: bool, lists: impl FnOnce() -> (Vec<u32>, Vec<u32>)) {
+    if FP_NOTED.load(Relaxed) >= 80 {
+        return;
+    }
+    if FP_UPDATES.fetch_add(1, Relaxed) == 90 {
+        FP_NOTED.fetch_add(1, Relaxed);
+        tracing::info!("first person: the view update goes on in first person (90 updates)");
+    }
+    let now = lists();
+    let mut last = FP_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if (now.0.is_empty() && now.1.is_empty()) || *last == now {
+        return;
+    }
+    FP_NOTED.fetch_add(1, Relaxed);
+    let hex = |v: &[u32]| v.iter().map(|h| format!("{h:#010x}")).collect::<Vec<_>>().join(" ");
+    tracing::info!(window = %hex(&now.0), first = %hex(&now.1), early, "first person: actions in this update");
+    *last = now;
 }
 
 /// Patches the call when `VICTORY_FIRST_PERSON` asks for it (`None`: not
@@ -327,6 +456,14 @@ unsafe fn apply(base: usize, size: usize) -> Hooked {
     }
     TITLE_PRESSED.store(base + PRESSED, Relaxed);
     TITLE_NEXT.store(base + NEXT, Relaxed);
+    // The first list's function, only if its bytes are the ones read (the
+    // actions' pointer is the window's own, checked with it).
+    if EARLY + EARLY_HEAD.len() <= size && bytes(EARLY, EARLY_HEAD.len()) == EARLY_HEAD {
+        TITLE_EARLY.store(base + EARLY, Relaxed);
+        TITLE_ACTIONS.store(base + ACTIONS, Relaxed);
+    } else {
+        tracing::warn!("first person: the first list's function differs; View leaves first person only by the window's list");
+    }
     let at = base + WINDOW + CALL;
     // Room for the stub within a rel32 of the call (as the other hooks of
     // this tree: settings_hook, queue_hook).
@@ -401,6 +538,11 @@ mod tests {
 
     /// The title's answer with `down` the actions pressed; how often asked.
     fn ask(action: u32, down: &[u32], seen_now: Seen, next_is: i32) -> (bool, Option<Step>, usize, bool) {
+        ask_early(action, down, false, seen_now, next_is)
+    }
+
+    /// As [`ask`], with `early` View's press in the update's first list.
+    fn ask_early(action: u32, down: &[u32], early: bool, seen_now: Seen, next_is: i32) -> (bool, Option<Step>, usize, bool) {
         let asks = Cell::new(0);
         let looked = Cell::new(false);
         let (yes, step) = answer(
@@ -409,6 +551,7 @@ mod tests {
                 asks.set(asks.get() + 1);
                 down.contains(&a)
             },
+            early,
             || {
                 looked.set(true);
                 seen_now
@@ -465,5 +608,19 @@ mod tests {
     fn the_way_out_does_not_wait_for_the_phone_or_a_forced_view() {
         assert_eq!(step(Seen { phone: true, ..seen(FIRST_PERSON, 2) }, || 3), Some(Step::Leave));
         assert_eq!(step(Seen { forced: true, ..seen(FIRST_PERSON, 2) }, || 3), Some(Step::Leave));
+    }
+
+    #[test]
+    fn view_in_the_first_list_only_leaves_first_person() {
+        // In first person the window's list has no View: the first list's press leaves.
+        assert_eq!(ask_early(TOGGLE, &[], true, seen(FIRST_PERSON, 2), 3), (true, Some(Step::Leave), 3, true));
+        // Not with the phone up (the phone's camera is state 2 too).
+        assert_eq!(ask_early(TOGGLE, &[], true, Seen { phone: true, ..seen(FIRST_PERSON, 2) }, 3).0, false);
+        // Anywhere else it asks nothing: the way in stays the window's View.
+        assert_eq!(ask_early(TOGGLE, &[], true, seen(NORMAL, 2), 3), (false, None, 3, true));
+        // Without it, nothing is read.
+        assert_eq!(ask_early(TOGGLE, &[], false, seen(FIRST_PERSON, 2), 3), (false, None, 3, false));
+        // Only the toggle's call asks.
+        assert_eq!(ask_early(VIEW[0], &[], true, seen(FIRST_PERSON, 2), 3), (false, None, 1, false));
     }
 }

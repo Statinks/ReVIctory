@@ -14,12 +14,17 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=2, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 // The share of the output's width the interface fills (its aspect over the
 // output's, `ui_band`): 0 leaves both planes full-frame exactly as before;
 // below 1 the interface is kept at its own aspect in the middle and the
 // scene alone shows beside it.
-cbuffer Fit : register(b0) { float ui_fit; };
+// no_bars above 0: the cutscene bars the interface draws (opaque black rows
+// at its top and bottom, reaching both its sides, while the middle of the
+// interface is not opaque black, so fades to black stay) are left out and
+// the scene shows there (`cinema_bars_off`).
+cbuffer Fit : register(b0) { float ui_fit; float no_bars; };
+bool opaque_black(float4 c) { return c.a > 0.98 && max(c.r, max(c.g, c.b)) < 0.02; }
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -43,6 +48,14 @@ float4 ps(V v) : SV_Target {
         inside = (ouv.x >= 0.0 && ouv.x <= 1.0) ? 1.0 : 0.0;
     }
     float4 o = over.SampleLevel(smooth_, ouv, 0) * inside;
+    if (no_bars > 0.0 && inside > 0.0 && (ouv.y < 0.2 || ouv.y > 0.8) && opaque_black(o)) {
+        float4 l = over.SampleLevel(smooth_, float2(0.003, ouv.y), 0);
+        float4 r = over.SampleLevel(smooth_, float2(0.997, ouv.y), 0);
+        float4 c = over.SampleLevel(smooth_, float2(0.5, 0.5), 0);
+        if (opaque_black(l) && opaque_black(r) && !opaque_black(c)) {
+            o = float4(0, 0, 0, 0);
+        }
+    }
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
@@ -70,6 +83,39 @@ pub(crate) fn ui_aspect() -> Option<f32> {
         }
         aspect
     })
+}
+
+/// Whether the cutscene bars the interface draws are left out of the
+/// picture (the shader's `no_bars`): `VICTORY_CINEMA_BARS=1` keeps them,
+/// `0` leaves them out on any output; unset, they are left out when the
+/// interface is kept in a band (`banded`: 21:9 with `VICTORY_UI_LETTERBOX`),
+/// where they stopped at the band's sides with the scene beside them (the
+/// user's screenshot of 2026-12-05 04:30). Read once.
+pub(crate) fn cinema_bars_off(banded: bool) -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let asked = parse_bars(std::env::var("VICTORY_CINEMA_BARS").ok().as_deref());
+        tracing::info!(?asked, "cutscene bars: Some(true) kept, Some(false) left out, None left out only in the 21:9 band (VICTORY_CINEMA_BARS)");
+        asked
+    });
+    bars_off(asked, banded)
+}
+
+/// `VICTORY_CINEMA_BARS`: `1` keep (Some(true)), `0` leave out (Some(false)),
+/// anything else as unset.
+fn parse_bars(v: Option<&str>) -> Option<bool> {
+    match v.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+fn bars_off(asked: Option<bool>, banded: bool) -> bool {
+    match asked {
+        Some(keep) => !keep,
+        None => banded,
+    }
 }
 
 /// `16x9` or a bare ratio; a zero, negative, NaN or infinite one is none.
@@ -264,6 +310,8 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRoot32BitConstant(0, fit.to_bits(), 0);
+            let no_bars: f32 = if cinema_bars_off(fit > 0.0) { 1.0 } else { 0.0 };
+            list.SetGraphicsRoot32BitConstant(0, no_bars.to_bits(), 1);
             list.SetGraphicsRootDescriptorTable(1, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -495,7 +543,7 @@ mod tests {
 
 #[cfg(test)]
 mod band_tests {
-    use super::{band, fit, parse_aspect};
+    use super::{band, bars_off, fit, parse_aspect, parse_bars};
 
     const WIDE: f32 = 16.0 / 9.0;
 
@@ -512,6 +560,18 @@ mod band_tests {
         assert_eq!(band(WIDE, 1920, 1440), None);
         assert_eq!(fit(band(WIDE, 2560, 1440), 2560), 0.0);
         assert_eq!(fit(None, 3440), 0.0);
+    }
+
+    #[test]
+    fn the_cutscene_bars_go_in_the_band_unless_asked() {
+        assert_eq!(parse_bars(None), None);
+        assert_eq!(parse_bars(Some(" 1 ")), Some(true));
+        assert_eq!(parse_bars(Some("0")), Some(false));
+        assert_eq!(parse_bars(Some("yes")), None);
+        assert!(bars_off(None, true));
+        assert!(!bars_off(None, false));
+        assert!(!bars_off(Some(true), true));
+        assert!(bars_off(Some(false), false));
     }
 
     #[test]
